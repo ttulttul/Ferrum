@@ -10,56 +10,56 @@ CI writes this section from its measurements. It refreshes the section at most o
 
 From the latest CI run, on a GitHub-hosted runner. A ratio above 1× favors Ferrum.
 
-- Installed size: **2.7×** in Ferrum's favor (74.8 MiB against 203 MiB).
-- Start to first RPC: **27.8×** in Ferrum's favor (69.1 ms <sub>(64.3–73.0)</sub> against 1919 ms <sub>(1900–2095)</sub>).
-- Memory at idle (RSS): **12.3×** in Ferrum's favor (41.5 MiB <sub>(40.8–41.6)</sub> against 513 MiB <sub>(510–514)</sub>).
-- CPU while idle (per 10 s): **2.0×** in Ferrum's favor (10.0 ms <sub>(0.00–20.0)</sub> against 20.0 ms <sub>(20.0–30.0)</sub>).
-- CPU while idle, large database with clients (per 10 s): **9.0×** in Ferrum's favor (15.0 ms <sub>(10.0–20.0)</sub> against 135 ms <sub>(20.0–250)</sub>).
-- Memory at idle, large database: **3.3×** in Ferrum's favor (156 MiB <sub>(156–157)</sub> against 514 MiB <sub>(513–514)</sub>).
-- Peak memory, 3 clients opening long threads: **3.4×** in Ferrum's favor (380 MiB against 1284 MiB).
-- GET / p99 while 3 clients open long threads: **30.1×** in Ferrum's favor (1.56 ms against 47.1 ms).
-- Peak memory, Codex turns: **11.1×** in Ferrum's favor (58.9 MiB <sub>(58.7–60.4)</sub> against 651 MiB <sub>(633–653)</sub>).
-- Peak memory, Claude turns: **11.2×** in Ferrum's favor (58.1 MiB <sub>(57.9–58.2)</sub> against 651 MiB <sub>(649–655)</sub>).
-- Codex turns per second: **1.1×** in the reference's favor (6.09 /s <sub>(5.97–6.25)</sub> against 6.64 /s <sub>(6.21–7.04)</sub>).
-- Claude turns per second: **1.1×** in the reference's favor (4.91 /s <sub>(4.88–5.00)</sub> against 5.19 /s <sub>(5.17–5.65)</sub>).
-- CPU per Codex turn: **1.3×** in Ferrum's favor (188 ms <sub>(182–196)</sub> against 245 ms <sub>(230–261)</sub>).
-- CPU per Claude turn: **1.2×** in Ferrum's favor (265 ms <sub>(260–266)</sub> against 328 ms <sub>(300–329)</sub>).
-- RPC latency (p50 and p95 of 6 RPCs): from **1.4×** to **13.3×** (above 1× favors Ferrum).
+- Installed size: **2.7×** in Ferrum's favor (75.4 MiB against 203 MiB).
+- Start to first RPC: **33.8×** in Ferrum's favor (59.8 ms <sub>(57.9–66.2)</sub> against 2019 ms <sub>(1967–2030)</sub>).
+- Memory at idle (RSS): **12.2×** in Ferrum's favor (41.8 MiB <sub>(41.1–42.1)</sub> against 512 MiB <sub>(511–513)</sub>).
+- CPU while idle (per 10 s): **2.0×** in Ferrum's favor (10.0 ms <sub>(10.0–20.0)</sub> against 20.0 ms <sub>(20.0–30.0)</sub>).
+- CPU while idle, large database with clients (per 10 s): **1.0×** in the reference's favor (20.0 ms <sub>(20.0–20.0)</sub> against 20.0 ms <sub>(20.0–20.0)</sub>).
+- Memory at idle, large database: **3.5×** in Ferrum's favor (151 MiB <sub>(142–159)</sub> against 520 MiB <sub>(517–522)</sub>).
+- Peak memory, 3 clients opening long threads: **3.2×** in Ferrum's favor (386 MiB against 1233 MiB).
+- GET / p99 while 3 clients open long threads: **55.9×** in Ferrum's favor (1.50 ms against 83.7 ms).
+- Peak memory, Codex turns: **11.0×** in Ferrum's favor (59.3 MiB <sub>(58.7–59.6)</sub> against 650 MiB <sub>(645–661)</sub>).
+- Peak memory, Claude turns: **11.3×** in Ferrum's favor (57.9 MiB <sub>(57.5–58.4)</sub> against 656 MiB <sub>(648–675)</sub>).
+- Codex turns per second: **1.3×** in the reference's favor (5.57 /s <sub>(5.43–5.70)</sub> against 7.27 /s <sub>(7.18–7.40)</sub>).
+- Claude turns per second: **1.3×** in the reference's favor (4.62 /s <sub>(4.59–4.72)</sub> against 5.92 /s <sub>(5.89–5.93)</sub>).
+- CPU per Codex turn: **1.0×** in Ferrum's favor (216 ms <sub>(211–225)</sub> against 221 ms <sub>(218–228)</sub>).
+- CPU per Claude turn: **1.0×** in Ferrum's favor (289 ms <sub>(285–293)</sub> against 290 ms <sub>(290–291)</sub>).
+- RPC latency (p50 and p95 of 6 RPCs): from **1.3×** to **13.9×** (above 1× favors Ferrum).
 
-Commit `3f40760c7898`, reference `2e830d77`, 2026-11-29T08:56:04Z, AMD EPYC 9V45 96-Core Processor (4 CPUs), Linux 7.0.0-1020-azure.
+Commit `9f77551c30ae`, reference `2e830d77`, 2026-11-30T10:06:47Z, Intel(R) Xeon(R) 6975P-C (4 CPUs), Linux 7.0.0-1018-aws.
 
 Ratio: how many times smaller, faster or lighter the Rust server is (the reference's median over Rust's, or Rust's over the reference's for turns per second). Medians, with the range in brackets.
 
 | Measure | Rust | Reference | Ratio |
 | --- | ---: | ---: | ---: |
-| Installed size | 74.8 MiB | 203 MiB | **2.7×** |
-| Start to first RPC | 69.1 ms <sub>(64.3–73.0)</sub> | 1919 ms <sub>(1900–2095)</sub> | **27.8×** |
-| Memory at idle (RSS) | 41.5 MiB <sub>(40.8–41.6)</sub> | 513 MiB <sub>(510–514)</sub> | **12.3×** |
-| CPU while idle (per 10 s) | 10.0 ms <sub>(0.00–20.0)</sub> | 20.0 ms <sub>(20.0–30.0)</sub> | **2.0×** |
-| CPU while idle, large database with clients (per 10 s) | 15.0 ms <sub>(10.0–20.0)</sub> | 135 ms <sub>(20.0–250)</sub> | **9.0×** |
-| Memory at idle, large database | 156 MiB <sub>(156–157)</sub> | 514 MiB <sub>(513–514)</sub> | **3.3×** |
-| Peak memory, 3 clients opening long threads | 380 MiB | 1284 MiB | **3.4×** |
-| GET / p99 while 3 clients open long threads | 1.56 ms | 47.1 ms | **30.1×** |
-| Peak memory, Codex turns | 58.9 MiB <sub>(58.7–60.4)</sub> | 651 MiB <sub>(633–653)</sub> | **11.1×** |
-| Peak memory, Claude turns | 58.1 MiB <sub>(57.9–58.2)</sub> | 651 MiB <sub>(649–655)</sub> | **11.2×** |
-| Codex turns per second | 6.09 /s <sub>(5.97–6.25)</sub> | 6.64 /s <sub>(6.21–7.04)</sub> | **0.9×** |
-| Claude turns per second | 4.91 /s <sub>(4.88–5.00)</sub> | 5.19 /s <sub>(5.17–5.65)</sub> | **0.9×** |
-| CPU per Codex turn | 188 ms <sub>(182–196)</sub> | 245 ms <sub>(230–261)</sub> | **1.3×** |
-| CPU per Claude turn | 265 ms <sub>(260–266)</sub> | 328 ms <sub>(300–329)</sub> | **1.2×** |
-| server.getConfig p50 | 2.13 ms <sub>(2.04–2.25)</sub> | 3.04 ms <sub>(2.96–3.05)</sub> | **1.4×** |
-| server.getConfig p95 | 2.22 ms <sub>(2.18–2.28)</sub> | 3.91 ms <sub>(3.52–4.17)</sub> | **1.8×** |
-| server.getSettings p50 | 0.28 ms <sub>(0.26–0.30)</sub> | 0.40 ms <sub>(0.39–0.42)</sub> | **1.4×** |
-| server.getSettings p95 | 0.32 ms <sub>(0.30–0.32)</sub> | 0.57 ms <sub>(0.54–0.57)</sub> | **1.8×** |
-| orchestration.subscribeShell p50 | 1.07 ms <sub>(1.06–1.15)</sub> | 2.27 ms <sub>(2.20–2.49)</sub> | **2.1×** |
-| orchestration.subscribeShell p95 | 1.18 ms <sub>(1.09–1.18)</sub> | 4.19 ms <sub>(3.98–4.56)</sub> | **3.6×** |
-| orchestration.subscribeThread p50 | 2.80 ms <sub>(2.78–2.97)</sub> | 10.5 ms <sub>(9.67–11.1)</sub> | **3.8×** |
-| orchestration.subscribeThread p95 | 2.92 ms <sub>(2.91–3.12)</sub> | 12.6 ms <sub>(12.1–13.2)</sub> | **4.3×** |
-| orchestration.getThreadProjection p50 | 1.73 ms <sub>(1.60–1.81)</sub> | 7.52 ms <sub>(7.26–8.04)</sub> | **4.3×** |
-| orchestration.getThreadProjection p95 | 1.79 ms <sub>(1.63–1.84)</sub> | 8.78 ms <sub>(8.57–9.69)</sub> | **4.9×** |
-| orchestration.getTurnDiff p50 | 1.39 ms <sub>(1.36–1.44)</sub> | 16.9 ms <sub>(15.9–18.5)</sub> | **12.2×** |
-| orchestration.getTurnDiff p95 | 1.43 ms <sub>(1.40–1.54)</sub> | 19.0 ms <sub>(17.6–21.2)</sub> | **13.3×** |
+| Installed size | 75.4 MiB | 203 MiB | **2.7×** |
+| Start to first RPC | 59.8 ms <sub>(57.9–66.2)</sub> | 2019 ms <sub>(1967–2030)</sub> | **33.8×** |
+| Memory at idle (RSS) | 41.8 MiB <sub>(41.1–42.1)</sub> | 512 MiB <sub>(511–513)</sub> | **12.2×** |
+| CPU while idle (per 10 s) | 10.0 ms <sub>(10.0–20.0)</sub> | 20.0 ms <sub>(20.0–30.0)</sub> | **2.0×** |
+| CPU while idle, large database with clients (per 10 s) | 20.0 ms <sub>(20.0–20.0)</sub> | 20.0 ms <sub>(20.0–20.0)</sub> | **1.0×** |
+| Memory at idle, large database | 151 MiB <sub>(142–159)</sub> | 520 MiB <sub>(517–522)</sub> | **3.5×** |
+| Peak memory, 3 clients opening long threads | 386 MiB | 1233 MiB | **3.2×** |
+| GET / p99 while 3 clients open long threads | 1.50 ms | 83.7 ms | **55.9×** |
+| Peak memory, Codex turns | 59.3 MiB <sub>(58.7–59.6)</sub> | 650 MiB <sub>(645–661)</sub> | **11.0×** |
+| Peak memory, Claude turns | 57.9 MiB <sub>(57.5–58.4)</sub> | 656 MiB <sub>(648–675)</sub> | **11.3×** |
+| Codex turns per second | 5.57 /s <sub>(5.43–5.70)</sub> | 7.27 /s <sub>(7.18–7.40)</sub> | **0.8×** |
+| Claude turns per second | 4.62 /s <sub>(4.59–4.72)</sub> | 5.92 /s <sub>(5.89–5.93)</sub> | **0.8×** |
+| CPU per Codex turn | 216 ms <sub>(211–225)</sub> | 221 ms <sub>(218–228)</sub> | **1.0×** |
+| CPU per Claude turn | 289 ms <sub>(285–293)</sub> | 290 ms <sub>(290–291)</sub> | **1.0×** |
+| server.getConfig p50 | 2.82 ms <sub>(2.81–2.90)</sub> | 3.85 ms <sub>(3.85–3.86)</sub> | **1.4×** |
+| server.getConfig p95 | 3.02 ms <sub>(3.00–3.23)</sub> | 4.64 ms <sub>(4.59–4.67)</sub> | **1.5×** |
+| server.getSettings p50 | 0.40 ms <sub>(0.38–0.42)</sub> | 0.56 ms <sub>(0.54–0.61)</sub> | **1.4×** |
+| server.getSettings p95 | 0.59 ms <sub>(0.53–0.59)</sub> | 0.77 ms <sub>(0.76–0.77)</sub> | **1.3×** |
+| orchestration.subscribeShell p50 | 1.45 ms <sub>(1.44–1.48)</sub> | 2.87 ms <sub>(2.82–2.94)</sub> | **2.0×** |
+| orchestration.subscribeShell p95 | 1.52 ms <sub>(1.51–1.85)</sub> | 4.43 ms <sub>(4.39–5.21)</sub> | **2.9×** |
+| orchestration.subscribeThread p50 | 3.81 ms <sub>(3.69–3.83)</sub> | 11.4 ms <sub>(11.2–11.4)</sub> | **3.0×** |
+| orchestration.subscribeThread p95 | 4.19 ms <sub>(4.14–4.27)</sub> | 13.3 ms <sub>(13.1–13.8)</sub> | **3.2×** |
+| orchestration.getThreadProjection p50 | 2.19 ms <sub>(2.17–2.20)</sub> | 9.54 ms <sub>(9.23–9.58)</sub> | **4.3×** |
+| orchestration.getThreadProjection p95 | 2.46 ms <sub>(2.41–2.54)</sub> | 10.5 ms <sub>(10.2–11.1)</sub> | **4.3×** |
+| orchestration.getTurnDiff p50 | 1.02 ms <sub>(1.02–1.02)</sub> | 14.2 ms <sub>(14.0–14.2)</sub> | **13.9×** |
+| orchestration.getTurnDiff p95 | 1.20 ms <sub>(1.14–1.22)</sub> | 15.7 ms <sub>(15.7–16.2)</sub> | **13.1×** |
 
-Installed size: Rust is one binary (74.8 MiB). The reference is Node (143.4 MiB), its bundle (23.1 MiB) and 21 external packages (143.2 MiB), 309.6 MiB in all; the table leaves out the 106.7 MiB of packages for features Rust lacks (local speech-to-text, Cursor turns).
+Installed size: Rust is one binary (75.4 MiB). The reference is Node (143.4 MiB), its bundle (23.1 MiB) and 21 external packages (143.2 MiB), 309.6 MiB in all; the table leaves out the 106.7 MiB of packages for features Rust lacks (local speech-to-text, Cursor turns).
 
 Startup: 5 runs per server after one warm-up; idle measured over 10 s after 3 s. Latency: 3 servers each, 200 calls per RPC after 20 warm-up calls. Turns: 8 threads at once, 5 turns each, 3 runs.
 
@@ -69,6 +69,7 @@ Ratios by commit for the last 10 runs, newest first. The [`perf-data` branch](ht
 
 | Date | Commit | Installed size | Start to first RPC | Memory at idle (RSS) | CPU while idle (per 10 s) | CPU while idle, large database with clients (per 10 s) | Memory at idle, large database | Peak memory, 3 clients opening long threads | GET / p99 while 3 clients open long threads | Peak memory, Codex turns | Peak memory, Claude turns | Codex turns per second | Claude turns per second | CPU per Codex turn | CPU per Claude turn |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2026-11-30 | `9f77551c` | 2.7× | 33.8× | 12.2× | 2.0× | 1.0× | 3.5× | 3.2× | 55.9× | 11.0× | 11.3× | 0.8× | 0.8× | 1.0× | 1.0× |
 | 2026-11-29 | `3f40760c` | 2.7× | 27.8× | 12.3× | 2.0× | 9.0× | 3.3× | 3.4× | 30.1× | 11.1× | 11.2× | 0.9× | 0.9× | 1.3× | 1.2× |
 | 2026-11-28 | `26a4602c` | 2.7× | 33.5× | 12.6× | 3.0× | 0.7× | 3.2× | 2.7× | 9.8× | 10.8× | 11.5× | 0.9× | 0.9× | 1.2× | 1.1× |
 | 2026-11-27 | `ee1ce42a` | 2.7× | 35.0× | 12.4× | 3.0× | 1.5× | 3.3× | 2.7× | 23.2× | 10.5× | 11.4× | 0.8× | 0.8× | 1.1× | 1.0× |
@@ -78,7 +79,6 @@ Ratios by commit for the last 10 runs, newest first. The [`perf-data` branch](ht
 | 2026-11-24 | `1bd449a3` | 2.9× | 33.5× | 11.2× | 0.2× | – | – | – | – | 11.0× | 11.1× | 2.4× | 2.2× | 2.9× | 2.4× |
 | 2026-11-24 | `e2933272` | 3.0× | 35.5× | 11.1× | 3.1× | – | – | – | – | 10.8× | 11.2× | 1.7× | 1.8× | 2.1× | 2.0× |
 | 2026-11-24 | `4b8d262f` | 3.0× | 26.8× | 11.3× | 0.2× | – | – | – | – | 10.8× | 11.1× | 2.5× | 2.3× | 3.1× | 2.6× |
-| 2026-11-24 | `c68bda6c` | 2.9× | 35.7× | 11.1× | 2.8× | – | – | – | – | 11.3× | 11.3× | 1.8× | 1.6× | 2.2× | 1.9× |
 
 <!-- perf:end -->
 
