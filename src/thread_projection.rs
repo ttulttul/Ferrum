@@ -373,8 +373,10 @@ pub(crate) fn created(command: &Value, at: &str) -> Value {
             }
         }
     }
-    if command.get("toolOverrides").is_some_and(Value::is_object) {
-        row["toolOverrides"] = command["toolOverrides"].clone();
+    if let Some(raw_overrides) = command.get("toolOverrides") {
+        if let Ok(normalized) = crate::mcp_gateway::validate_tool_overrides(raw_overrides) {
+            row["toolOverrides"] = normalized;
+        }
     }
     row
 }

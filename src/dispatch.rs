@@ -208,7 +208,10 @@ pub(crate) fn check(
             ));
         }
     }
-    if method == "orchestration.dispatchCommand" && params["type"] == "thread.tool-overrides.set" {
+    if method == "orchestration.dispatchCommand"
+        && (params["type"] == "thread.tool-overrides.set"
+            || (params["type"] == "thread.create" && params.get("toolOverrides").is_some()))
+    {
         if let Err(defect) = crate::mcp_gateway::validate_tool_overrides(&params["toolOverrides"]) {
             return Err(Reply::defect(defect));
         }
@@ -217,13 +220,8 @@ pub(crate) fn check(
         method,
         "mcpGateway.signIn.start" | "mcpGateway.signIn.complete" | "mcpGateway.signOut"
     ) {
-        match params.get("server") {
-            Some(Value::String(server)) => {
-                if let Err(issue) = crate::mcp_gateway::validate_mcp_server_name(server) {
-                    return Err(Reply::defect(format!("{issue}\n  at [\"server\"]")));
-                }
-            }
-            _ => return Err(Reply::defect("Expected string\n  at [\"server\"]".into())),
+        if let Some(defect) = trimmed_non_blank_defect(&params["server"], "server", Some(256)) {
+            return Err(Reply::defect(defect));
         }
     }
     if method == "mcpGateway.signIn.complete" {

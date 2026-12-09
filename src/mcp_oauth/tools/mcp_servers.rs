@@ -499,6 +499,8 @@ pub(super) async fn update<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Va
     };
 
     projects::environment_writer(&**host, caller, Some(projects::NOT_LINKED_WHAT)).await?;
+    host.check_mcp_server_writable(project_id.as_deref(), &name)
+        .map_err(|(code, msg)| failure(code, msg))?;
     let current = host.mcp_tools_settings().map_err(|_| unavailable())?;
     let caller_project_id = caller.thread.as_ref().map(|t| t.project_id.as_str());
     let thread_id = caller.thread.as_ref().map(|t| t.id.clone());
@@ -936,5 +938,124 @@ mod tests {
         .await
         .unwrap_or_else(|_| panic!("remove env server failed"));
         assert_eq!(removed_env, json!({ "servers": {} }));
+    }
+
+    #[tokio::test]
+    async fn policy_locked_mcp_server_update_does_not_consume_secret_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path(), vec![]).await.unwrap();
+        state.disable_provider_status_checks();
+        let caller = thread_caller_with_live_run(&state, "proj-lock", "t-lock").await;
+        let locked = Arc::new(LockedHost {
+            inner: state.clone(),
+        });
+
+        let store = crate::secret_requests::Store::new(state.paths.secrets.clone());
+        store
+            .save("t-lock", "item-1", "proj-lock", "s3cr3t")
+            .unwrap();
+        let secret_ref = store.saved_ref("t-lock", "item-1").unwrap();
+
+        let result = call(
+            &locked,
+            &caller,
+            "t3_mcp_server_update",
+            &json!({
+                "name": "linear",
+                "server": {
+                    "command": "linear-mcp",
+                    "env": { "TOKEN": { "secretRef": secret_ref } }
+                }
+            }),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(Refusal::Failure("capability_denied", _))
+        ));
+        // The one-time `secretRef` must NOT have been consumed by the refused update.
+        let still_there = store.consume(&secret_ref, "proj-lock").unwrap();
+        assert_eq!(still_there, "s3cr3t");
+    }
+
+    struct LockedHost {
+        inner: Arc<AppState>,
+    }
+    impl crate::access_http::AuthHost for LockedHost {
+        fn auth(&self) -> &crate::auth_service::AuthService {
+            self.inner.auth()
+        }
+    }
+    impl McpHost for LockedHost {
+        fn oauth(&self) -> &crate::mcp_oauth::OAuth {
+            self.inner.oauth()
+        }
+        fn environment_id(&self) -> &str {
+            self.inner.environment_id()
+        }
+        fn linked_environments_enabled(&self) -> bool {
+            self.inner.linked_environments_enabled()
+        }
+        fn control_state(&self) -> &crate::control_state::ControlState {
+            self.inner.control_state()
+        }
+        fn descriptor(&self) -> Value {
+            self.inner.descriptor()
+        }
+        fn settings(&self) -> Value {
+            self.inner.settings()
+        }
+        fn providers(&self) -> Value {
+            self.inner.providers()
+        }
+        fn dispatch(
+            self: &Arc<Self>,
+            command: Value,
+        ) -> crate::mcp_oauth::HostFuture<Result<u64, Value>> {
+            self.inner.dispatch(command)
+        }
+        fn cancel_delegated_task(
+            self: &Arc<Self>,
+            parent_thread_id: String,
+            task_id: String,
+            stop: Value,
+        ) -> crate::mcp_oauth::HostFuture<Result<(), Value>> {
+            self.inner
+                .cancel_delegated_task(parent_thread_id, task_id, stop)
+        }
+        fn mutate_project(
+            self: &Arc<Self>,
+            command: Value,
+        ) -> crate::mcp_oauth::HostFuture<Result<Value, Value>> {
+            self.inner.mutate_project(command)
+        }
+        fn create_named_project(
+            self: &Arc<Self>,
+            name: String,
+        ) -> crate::mcp_oauth::HostFuture<Result<Value, Value>> {
+            self.inner.create_named_project(name)
+        }
+        fn sleep(&self, duration: std::time::Duration) -> crate::runtime::Wait {
+            self.inner.sleep(duration)
+        }
+        fn spawn(&self, task: crate::runtime::Task) {
+            self.inner.spawn(task)
+        }
+        fn secrets_dir(&self) -> Option<std::path::PathBuf> {
+            self.inner.secrets_dir()
+        }
+        fn mcp_tools_settings(&self) -> anyhow::Result<Value> {
+            self.inner.mcp_tools_settings()
+        }
+        fn check_mcp_server_writable(
+            &self,
+            _project_id: Option<&str>,
+            _name: &str,
+        ) -> Result<(), (&'static str, String)> {
+            Err((
+                "capability_denied",
+                "Setting \"mcpServers.linear\" is locked by managed policy.".to_owned(),
+            ))
+        }
     }
 }

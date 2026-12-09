@@ -147,6 +147,21 @@ impl Settings {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn open_with_test_locked_settings(
+        dir: &Path,
+        documents: Arc<dyn DocumentStore>,
+        locked_keys: &[&str],
+    ) -> anyhow::Result<Self> {
+        Self::open(
+            dir.join("settings.json"),
+            dir.join("secrets"),
+            None,
+            documents,
+            policy::Policy::with_test_locked_settings(locked_keys),
+        )
+    }
+
     fn open(
         settings_path: PathBuf,
         secrets_dir: PathBuf,
@@ -205,17 +220,14 @@ impl Settings {
         let extracted = extract_mcp_tools_settings(&raw);
         Ok(self.materialize_mcp_tools(&extracted))
     }
-    /// Adds, replaces (`Some(entry)`), or removes (`None`) an MCP server entry
-    /// at the environment level (`project_id == None`) or project override level
-    /// (`project_id == Some`), persisting redacted settings and private secret files.
-    pub(crate) fn update_mcp_server(
+    /// Checks whether managed policy locks `mcpServers` / `projectSettingsOverrides`
+    /// for `(project_id, name)` before callers execute side effects such as
+    /// consuming one-time `secretRef`s or signing out leftover OAuth grants.
+    pub(crate) fn check_mcp_server_writable(
         &self,
         project_id: Option<&str>,
         name: &str,
-        entry: Option<&Value>,
-    ) -> Result<Value, Value> {
-        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = None;
+    ) -> Result<(), Value> {
         if let Some(summary) = self.policy.summary() {
             if let Some(locked_key) = locked_mcp_server_setting(summary, project_id, name) {
                 let mut e = self.error("write-managed-setting");
@@ -227,6 +239,20 @@ impl Settings {
                 return Err(e);
             }
         }
+        Ok(())
+    }
+    /// Adds, replaces (`Some(entry)`), or removes (`None`) an MCP server entry
+    /// at the environment level (`project_id == None`) or project override level
+    /// (`project_id == Some`), persisting redacted settings and private secret files.
+    pub(crate) fn update_mcp_server(
+        &self,
+        project_id: Option<&str>,
+        name: &str,
+        entry: Option<&Value>,
+    ) -> Result<Value, Value> {
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+        self.check_mcp_server_writable(project_id, name)?;
         let mut raw = self
             .read_raw_settings()
             .map_err(|e| self.io_failure(&e, "read-file"))?;
@@ -818,14 +844,21 @@ fn apply_mcp_tools_to_raw(raw: &mut Value, disk_tools: &Value, project_id: Optio
             .cloned();
         match next_servers {
             Some(map) => {
-                let projects = raw_obj
-                    .entry("projectSettingsOverrides")
-                    .or_insert_with(|| json!({}));
-                if let Some(projects_obj) = projects.as_object_mut() {
-                    let proj = projects_obj
-                        .entry(pid.to_owned())
-                        .or_insert_with(|| json!({}));
-                    if let Some(proj_obj) = proj.as_object_mut() {
+                if !raw_obj
+                    .get("projectSettingsOverrides")
+                    .is_some_and(Value::is_object)
+                {
+                    raw_obj.insert("projectSettingsOverrides".into(), json!({}));
+                }
+                if let Some(projects_obj) = raw_obj
+                    .get_mut("projectSettingsOverrides")
+                    .and_then(Value::as_object_mut)
+                {
+                    if !projects_obj.get(pid).is_some_and(Value::is_object) {
+                        projects_obj.insert(pid.to_owned(), json!({}));
+                    }
+                    if let Some(proj_obj) = projects_obj.get_mut(pid).and_then(Value::as_object_mut)
+                    {
                         proj_obj.insert("mcpServers".into(), Value::Object(map));
                     }
                 }
@@ -925,6 +958,55 @@ mod source_revision_tests {
         assert_eq!(
             locked_mcp_server_setting(&summary, Some("proj-2"), "linear").as_deref(),
             Some("mcpServers.linear")
+        );
+    }
+
+    #[test]
+    fn update_mcp_server_coerces_non_object_project_settings_overrides() {
+        use serde_json::json;
+
+        let documents = Arc::new(MemoryStore::new());
+        let dir = Path::new("/plane-null-overrides");
+        let settings = Settings::open_plane(dir, documents.clone(), None).unwrap();
+
+        // Case 1: `"projectSettingsOverrides": null` in settings.json.
+        documents
+            .write(
+                &dir.join("settings.json"),
+                br#"{"projectSettingsOverrides": null}"#,
+                WriteMode::Replace,
+            )
+            .unwrap();
+        let entry = json!({
+            "enabled": true,
+            "transport": { "type": "stdio", "command": "npx", "args": [], "env": [] }
+        });
+        settings
+            .update_mcp_server(Some("proj-1"), "docs", Some(&entry))
+            .unwrap();
+        let reloaded = settings.mcp_tools_settings().unwrap();
+        assert_eq!(
+            reloaded["projectSettingsOverrides"]["proj-1"]["mcpServers"]["docs"]["transport"]
+                ["command"],
+            "npx"
+        );
+
+        // Case 2: `"projectSettingsOverrides": { "proj-2": null }`.
+        documents
+            .write(
+                &dir.join("settings.json"),
+                br#"{"projectSettingsOverrides": {"proj-2": null}}"#,
+                WriteMode::Replace,
+            )
+            .unwrap();
+        settings
+            .update_mcp_server(Some("proj-2"), "docs", Some(&entry))
+            .unwrap();
+        let reloaded2 = settings.mcp_tools_settings().unwrap();
+        assert_eq!(
+            reloaded2["projectSettingsOverrides"]["proj-2"]["mcpServers"]["docs"]["transport"]
+                ["command"],
+            "npx"
         );
     }
 }

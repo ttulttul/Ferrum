@@ -244,6 +244,15 @@ pub trait McpHost: AuthHost {
             "projectSettingsOverrides": {},
         }))
     }
+    /// Checks managed-policy write locks for an MCP server before executing
+    /// side effects such as consuming one-time `secretRef`s.
+    fn check_mcp_server_writable(
+        &self,
+        _project_id: Option<&str>,
+        _name: &str,
+    ) -> Result<(), (&'static str, String)> {
+        Ok(())
+    }
     /// Adds, replaces (`Some(config)`), or removes (`None`) an MCP server entry
     /// at the environment or project level, returning the materialized
     /// `mcp_tools_settings` on success or `(code, message)` on failure.

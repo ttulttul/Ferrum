@@ -1011,18 +1011,22 @@ fn sanitize_agent_variables(
     };
     let mut out = Vec::new();
     for (name, value) in map {
+        let trimmed = crate::settings::schema::trim(name);
+        if trimmed.is_empty() {
+            continue;
+        }
         let Some(val) = value.as_str() else {
             continue;
         };
         if PLAIN_AGENT_REFERENCE_RE.is_match(val) {
-            out.push(json!({ "name": name, "value": val, "sensitive": false }));
+            out.push(json!({ "name": trimmed, "value": val, "sensitive": false }));
         } else {
             if header {
-                values_to_enter.push(format!("{name} header"));
+                values_to_enter.push(format!("{trimmed} header"));
             } else {
-                values_to_enter.push(name.clone());
+                values_to_enter.push(trimmed.to_owned());
             }
-            out.push(json!({ "name": name, "value": "", "sensitive": true }));
+            out.push(json!({ "name": trimmed, "value": "", "sensitive": true }));
         }
     }
     out
@@ -1565,6 +1569,8 @@ pub(crate) fn parse_codex_toml(text: &str) -> Vec<FoundMcpServer> {
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
+            .map(crate::settings::schema::trim)
+            .filter(|s| !s.is_empty())
             .map(|variable| {
                 json!({
                     "name": variable,
@@ -1616,7 +1622,12 @@ pub(crate) fn parse_codex_toml(text: &str) -> Vec<FoundMcpServer> {
         };
         let mut headers =
             sanitize_agent_variables(obj.get("http_headers"), &mut values_to_enter, true);
-        if let Some(bearer) = obj.get("bearer_token_env_var").and_then(Value::as_str) {
+        if let Some(bearer) = obj
+            .get("bearer_token_env_var")
+            .and_then(Value::as_str)
+            .map(crate::settings::schema::trim)
+            .filter(|s| !s.is_empty())
+        {
             headers.push(json!({
                 "name": "Authorization",
                 "value": format!("Bearer ${{{bearer}}}"),
@@ -1625,7 +1636,12 @@ pub(crate) fn parse_codex_toml(text: &str) -> Vec<FoundMcpServer> {
         }
         if let Some(env_headers) = obj.get("env_http_headers").and_then(Value::as_object) {
             for (header, variable) in env_headers {
-                if let Some(var_name) = variable.as_str() {
+                let header = crate::settings::schema::trim(header);
+                let var_name = variable
+                    .as_str()
+                    .map(crate::settings::schema::trim)
+                    .unwrap_or_default();
+                if !header.is_empty() && !var_name.is_empty() {
                     headers.push(json!({
                         "name": header,
                         "value": format!("${{{var_name}:-}}"),
@@ -1736,9 +1752,13 @@ pub(crate) fn favicon_candidates(url: &Url) -> Vec<String> {
     }
 }
 
-/// Redirects are allowed only within the same origin.
+fn has_userinfo(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
+}
+
+/// Redirects are allowed only within the same origin and without embedded userinfo.
 pub(crate) fn redirect_allowed(from: &Url, to: &Url) -> bool {
-    to.origin() == from.origin()
+    !has_userinfo(to) && to.origin() == from.origin()
 }
 
 // ── Pure OAuth Policy & Discovery Helpers (matching McpClientOAuth.ts) ──
@@ -2028,6 +2048,78 @@ mod native {
         None
     }
 
+    async fn read_sse_first_json(mut resp: reqwest::Response, max_bytes: usize) -> Option<Value> {
+        let mut total = 0usize;
+        let mut pending_line = Vec::<u8>::new();
+        let mut event_data = Vec::<String>::new();
+        let parse_event = |lines: &mut Vec<String>| -> Option<Value> {
+            if lines.is_empty() {
+                return None;
+            }
+            let joined = lines.join("\n");
+            lines.clear();
+            serde_json::from_str::<Value>(joined.trim()).ok()
+        };
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            total = total.saturating_add(chunk.len());
+            if total > max_bytes {
+                return None;
+            }
+            for &byte in &chunk {
+                if byte == b'\n' {
+                    if pending_line.last() == Some(&b'\r') {
+                        pending_line.pop();
+                    }
+                    let line = std::str::from_utf8(&pending_line).ok()?.to_owned();
+                    pending_line.clear();
+                    if line.is_empty() {
+                        if let Some(value) = parse_event(&mut event_data) {
+                            return Some(value);
+                        }
+                    } else if let Some(data) = line.strip_prefix("data:") {
+                        let trimmed = data.trim();
+                        if event_data.is_empty() {
+                            if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+                                return Some(value);
+                            }
+                        }
+                        event_data.push(trimmed.to_owned());
+                    }
+                } else {
+                    pending_line.push(byte);
+                }
+            }
+        }
+        if !pending_line.is_empty() {
+            if pending_line.last() == Some(&b'\r') {
+                pending_line.pop();
+            }
+            if let Ok(line) = std::str::from_utf8(&pending_line) {
+                if let Some(data) = line.strip_prefix("data:") {
+                    event_data.push(data.trim().to_owned());
+                }
+            }
+        }
+        parse_event(&mut event_data)
+    }
+
+    fn read_regular_config_file(path: &Path) -> Option<String> {
+        use std::io::Read;
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_AGENT_CONFIG_BYTES {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        let mut buf = Vec::new();
+        file.take(MAX_AGENT_CONFIG_BYTES + 1)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if buf.len() as u64 > MAX_AGENT_CONFIG_BYTES {
+            return None;
+        }
+        String::from_utf8(buf).ok()
+    }
+
     fn now_ms() -> i64 {
         crate::platform::now_ms()
     }
@@ -2061,21 +2153,82 @@ mod native {
         icon: Option<String>,
     }
 
+    const MAX_PENDING_ENTRIES: usize = 128;
+    const MAX_DISCOVERED_ENTRIES: usize = 256;
+    const MAX_ICON_CACHE_ENTRIES: usize = 256;
+    const MAX_AGENT_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+
+    struct OAuthSignInState {
+        pending: HashMap<String, PendingSignIn>,
+        sign_outs: HashMap<String, u64>,
+    }
+
+    type KeyedLockMap = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
+
+    struct KeyedLockGuard {
+        inner: Arc<McpGatewayInner>,
+        key: String,
+        _guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    }
+
+    impl Drop for KeyedLockGuard {
+        fn drop(&mut self) {
+            self._guard.take();
+            let mut locks = self
+                .inner
+                .refresh_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if locks
+                .get(&self.key)
+                .is_some_and(|arc| Arc::strong_count(arc) == 1)
+            {
+                locks.remove(&self.key);
+            }
+        }
+    }
+
+    fn prune_pending(pending: &mut HashMap<String, PendingSignIn>, now: i64) {
+        pending.retain(|_, v| now - v.started_at <= PENDING_TTL_MS);
+        while pending.len() >= MAX_PENDING_ENTRIES {
+            let Some(oldest) = pending
+                .iter()
+                .min_by_key(|(_, v)| v.started_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            pending.remove(&oldest);
+        }
+    }
+
     type EnvironmentServerEntry = (String, Value, bool, String);
     type EnvironmentServers = (bool, Vec<EnvironmentServerEntry>);
     type AgentConfigSource<'a> = (&'a str, &'a str, PathBuf, fn(&str) -> Vec<FoundMcpServer>);
+    type OwnedAgentConfigSource = (String, String, PathBuf, fn(&str) -> Vec<FoundMcpServer>);
 
-    pub(crate) struct McpGatewayService {
+    pub(crate) struct McpGatewayInner {
         secrets_dir: PathBuf,
         documents: Arc<dyn DocumentStore>,
         http: reqwest::Client,
-        pending: Mutex<HashMap<String, PendingSignIn>>,
+        sign_in: Mutex<OAuthSignInState>,
         discovered: Mutex<HashMap<String, DiscoveryEntry>>,
         unsaved: Mutex<HashMap<String, StoredToken>>,
-        sign_outs: Mutex<HashMap<String, u64>>,
-        refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+        refresh_locks: KeyedLockMap,
         icon_cache: Mutex<HashMap<String, IconCacheEntry>>,
         server_epochs: Mutex<HashMap<String, u64>>,
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct McpGatewayService {
+        inner: Arc<McpGatewayInner>,
+    }
+
+    impl std::ops::Deref for McpGatewayService {
+        type Target = McpGatewayInner;
+        fn deref(&self) -> &Self::Target {
+            &self.inner
+        }
     }
 
     impl McpGatewayService {
@@ -2086,25 +2239,83 @@ mod native {
                 .build()
                 .expect("reqwest client");
             Self {
-                secrets_dir,
-                documents,
-                http,
-                pending: Mutex::new(HashMap::new()),
-                discovered: Mutex::new(HashMap::new()),
-                unsaved: Mutex::new(HashMap::new()),
-                sign_outs: Mutex::new(HashMap::new()),
-                refresh_locks: Mutex::new(HashMap::new()),
-                icon_cache: Mutex::new(HashMap::new()),
-                server_epochs: Mutex::new(HashMap::new()),
+                inner: Arc::new(McpGatewayInner {
+                    secrets_dir,
+                    documents,
+                    http,
+                    sign_in: Mutex::new(OAuthSignInState {
+                        pending: HashMap::new(),
+                        sign_outs: HashMap::new(),
+                    }),
+                    discovered: Mutex::new(HashMap::new()),
+                    unsaved: Mutex::new(HashMap::new()),
+                    refresh_locks: Mutex::new(HashMap::new()),
+                    icon_cache: Mutex::new(HashMap::new()),
+                    server_epochs: Mutex::new(HashMap::new()),
+                }),
             }
         }
 
-        fn lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
-            let mut locks = self.refresh_locks.lock().unwrap_or_else(|e| e.into_inner());
-            locks
-                .entry(key.to_owned())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
+        async fn acquire_lock(&self, key: &str) -> KeyedLockGuard {
+            let lock = {
+                let mut locks = self.refresh_locks.lock().unwrap_or_else(|e| e.into_inner());
+                locks.retain(|_, arc| Arc::strong_count(arc) > 1);
+                locks
+                    .entry(key.to_owned())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                    .clone()
+            };
+            let guard = lock.lock_owned().await;
+            KeyedLockGuard {
+                inner: self.inner.clone(),
+                key: key.to_owned(),
+                _guard: Some(guard),
+            }
+        }
+
+        fn insert_discovered(&self, url: String, entry: DiscoveryEntry) {
+            let now = entry.at;
+            let mut cache = self.discovered.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|_, v| now - v.at < DISCOVERY_TTL_MS);
+            if !cache.contains_key(&url) {
+                while cache.len() >= MAX_DISCOVERED_ENTRIES {
+                    let Some(oldest) = cache
+                        .iter()
+                        .min_by_key(|(_, v)| v.at)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(url, entry);
+        }
+
+        fn insert_icon_cache(&self, key: String, entry: IconCacheEntry) {
+            let now = entry.at;
+            let mut cache = self.icon_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|_, v| {
+                let ttl = if v.icon.is_some() {
+                    FOUND_TTL_MS
+                } else {
+                    MISSING_TTL_MS
+                };
+                now - v.at < ttl
+            });
+            if !cache.contains_key(&key) {
+                while cache.len() >= MAX_ICON_CACHE_ENTRIES {
+                    let Some(oldest) = cache
+                        .iter()
+                        .min_by_key(|(_, v)| v.at)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    cache.remove(&oldest);
+                }
+            }
+            cache.insert(key, entry);
         }
 
         pub(crate) fn server_changed(&self, name: &str) {
@@ -2272,16 +2483,13 @@ mod native {
                 .and_then(Value::as_str)
             {
                 if !same_identifier(named, url) {
-                    self.discovered
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(
-                            url.to_owned(),
-                            DiscoveryEntry {
-                                at: now,
-                                value: None,
-                            },
-                        );
+                    self.insert_discovered(
+                        url.to_owned(),
+                        DiscoveryEntry {
+                            at: now,
+                            value: None,
+                        },
+                    );
                     return None;
                 }
             }
@@ -2323,16 +2531,13 @@ mod native {
                 protected_resource.as_ref(),
                 auth_server.as_ref(),
             );
-            self.discovered
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    url.to_owned(),
-                    DiscoveryEntry {
-                        at: now,
-                        value: value.clone(),
-                    },
-                );
+            self.insert_discovered(
+                url.to_owned(),
+                DiscoveryEntry {
+                    at: now,
+                    value: value.clone(),
+                },
+            );
             value
         }
 
@@ -2474,9 +2679,10 @@ mod native {
             };
             let key = oauth_secret_key(server_name, url);
             let sign_outs_at_start = self
-                .sign_outs
+                .sign_in
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .sign_outs
                 .get(&key)
                 .copied()
                 .unwrap_or(0);
@@ -2564,23 +2770,17 @@ mod native {
                 }
             }
             let started_at = now_ms();
-            let current_sign_outs = self
-                .sign_outs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&key)
-                .copied()
-                .unwrap_or(0);
-            if current_sign_outs != sign_outs_at_start {
-                return Err(OAuthError::new(
-                    server_name,
-                    format!("Start the sign-in to {server_name} again."),
-                ));
-            }
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
+            {
+                let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+                let current_sign_outs = sign_in.sign_outs.get(&key).copied().unwrap_or(0);
+                if current_sign_outs != sign_outs_at_start {
+                    return Err(OAuthError::new(
+                        server_name,
+                        format!("Start the sign-in to {server_name} again."),
+                    ));
+                }
+                prune_pending(&mut sign_in.pending, started_at);
+                sign_in.pending.insert(
                     key,
                     PendingSignIn {
                         started_at,
@@ -2594,6 +2794,7 @@ mod native {
                         url: url.to_owned(),
                     },
                 );
+            }
             Ok(auth_url.to_string())
         }
 
@@ -2609,9 +2810,9 @@ mod native {
                 .unwrap_or_default();
             let key = oauth_secret_key(server_name, url);
             let attempt = {
-                let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
                 let now = now_ms();
-                let valid = pending.get(&key).is_some_and(|a| {
+                let valid = sign_in.pending.get(&key).is_some_and(|a| {
                     now - a.started_at <= PENDING_TTL_MS
                         && a.url == url
                         && grant_matches(
@@ -2623,9 +2824,9 @@ mod native {
                         )
                 });
                 if valid {
-                    pending.get(&key).cloned()
+                    sign_in.pending.get(&key).cloned()
                 } else {
-                    pending.remove(&key);
+                    sign_in.pending.remove(&key);
                     None
                 }
             };
@@ -2709,12 +2910,12 @@ mod native {
                 resource: attempt.url.clone(),
                 url: attempt.url.clone(),
             };
-            let lock = self.lock_for(&key);
-            let _guard = lock.lock().await;
+            let _guard = self.acquire_lock(&key).await;
             let still_current = self
-                .pending
+                .sign_in
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .pending
                 .get(&key)
                 .is_some_and(|cur| {
                     cur.state == attempt.state && cur.started_at == attempt.started_at
@@ -2736,11 +2937,11 @@ mod native {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&key);
-            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if pending.get(&key).is_some_and(|cur| {
+            let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+            if sign_in.pending.get(&key).is_some_and(|cur| {
                 cur.state == attempt.state && cur.started_at == attempt.started_at
             }) {
-                pending.remove(&key);
+                sign_in.pending.remove(&key);
             }
             Ok(())
         }
@@ -2751,12 +2952,32 @@ mod native {
             transport: &Value,
             refused: Option<&str>,
         ) -> Option<StoredToken> {
+            // Run inside a detached task so cancelling or dropping the caller
+            // (e.g. client disconnect mid-refresh) cannot lose a rotated refresh token.
+            let svc = self.clone();
+            let server_name = server_name.to_owned();
+            let transport = transport.clone();
+            let refused = refused.map(str::to_owned);
+            tokio::spawn(async move {
+                svc.fresh_token_inner(&server_name, &transport, refused.as_deref())
+                    .await
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+
+        async fn fresh_token_inner(
+            &self,
+            server_name: &str,
+            transport: &Value,
+            refused: Option<&str>,
+        ) -> Option<StoredToken> {
             let url = (transport["type"] == "http")
                 .then(|| transport["url"].as_str())
                 .flatten()?;
             let key = oauth_secret_key(server_name, url);
-            let lock = self.lock_for(&key);
-            let _guard = lock.lock().await;
+            let _guard = self.acquire_lock(&key).await;
             let token = self.read_stored(server_name, transport)?;
             if self
                 .unsaved
@@ -2889,16 +3110,13 @@ mod native {
                 .flatten()
                 .unwrap_or_default();
             let key = oauth_secret_key(server_name, url);
-            let lock = self.lock_for(&key);
-            let _guard = lock.lock().await;
+            let _guard = self.acquire_lock(&key).await;
             {
-                let mut sign_outs = self.sign_outs.lock().unwrap_or_else(|e| e.into_inner());
-                *sign_outs.entry(key.clone()).or_insert(0) += 1;
+                let mut sign_in = self.sign_in.lock().unwrap_or_else(|e| e.into_inner());
+                *sign_in.sign_outs.entry(key.clone()).or_insert(0) += 1;
+                sign_in.pending.remove(&key);
+                prune_pending(&mut sign_in.pending, now_ms());
             }
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
             match self.documents.remove(&self.secret_path(&key)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -2924,6 +3142,9 @@ mod native {
             headers: Option<&BTreeMap<String, String>>,
         ) -> Option<String> {
             let mut url = Url::parse(address).ok()?;
+            if has_userinfo(&url) {
+                return None;
+            }
             for _ in 0..=MAX_REDIRECTS {
                 let mut req = self.http.get(url.as_str());
                 if let Some(hdrs) = headers {
@@ -3010,13 +3231,10 @@ mod native {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_lowercase();
-            let bytes = read_capped_bytes(resp, MAX_RESPONSE_BYTES).await?;
             let body: Value = if content_type.contains("text/event-stream") {
-                let text = std::str::from_utf8(&bytes).ok()?;
-                text.lines()
-                    .filter_map(|line| line.strip_prefix("data:"))
-                    .find_map(|data| serde_json::from_str::<Value>(data.trim()).ok())?
+                read_sse_first_json(resp, MAX_RESPONSE_BYTES).await?
             } else {
+                let bytes = read_capped_bytes(resp, MAX_RESPONSE_BYTES).await?;
                 serde_json::from_slice(&bytes).ok()?
             };
             body["result"]["serverInfo"]["icons"][0]["src"]
@@ -3037,7 +3255,7 @@ mod native {
                                 return Some(source);
                             }
                         } else if let Ok(address) = destination.join(&source) {
-                            if address.origin() == destination.origin() {
+                            if !has_userinfo(&address) && address.origin() == destination.origin() {
                                 if let Some(icon) =
                                     self.fetch_image(address.as_str(), Some(hdrs)).await
                                 {
@@ -3090,16 +3308,13 @@ mod native {
             }
             let destination = parse_credential_destination(url)?;
             let icon = self.lookup_icon(&destination, headers).await;
-            self.icon_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    key,
-                    IconCacheEntry {
-                        at: now,
-                        icon: icon.clone(),
-                    },
-                );
+            self.insert_icon_cache(
+                key,
+                IconCacheEntry {
+                    at: now,
+                    icon: icon.clone(),
+                },
+            );
             icon
         }
 
@@ -3214,7 +3429,30 @@ mod native {
             name: &str,
             config: Option<&Value>,
         ) -> Result<Value, (&'static str, String)> {
-            let current = state.settings.mcp_tools_settings().map_err(|_| {
+            self.save_server_with(&state.settings, name, config).await
+        }
+
+        async fn save_server_with(
+            &self,
+            settings: &crate::settings::Settings,
+            name: &str,
+            config: Option<&Value>,
+        ) -> Result<Value, (&'static str, String)> {
+            settings
+                .check_mcp_server_writable(None, name)
+                .map_err(|err| {
+                    let code = if err["operation"] == "write-managed-setting" {
+                        "capability_denied"
+                    } else {
+                        "orchestration_error"
+                    };
+                    let msg = err["cause"]["message"]
+                        .as_str()
+                        .unwrap_or("The operation could not be completed.")
+                        .to_owned();
+                    (code, msg)
+                })?;
+            let current = settings.mcp_tools_settings().map_err(|_| {
                 (
                     "orchestration_error",
                     "The operation could not be completed.".to_owned(),
@@ -3243,8 +3481,7 @@ mod native {
                 }
             }
 
-            let saved = state
-                .settings
+            let saved = settings
                 .update_mcp_server(None, name, config)
                 .map_err(|err| {
                     let code = if err["operation"] == "write-managed-setting" {
@@ -3630,10 +3867,25 @@ mod native {
             let mut order: Vec<String> = Vec::new();
             let mut merged: HashMap<String, MergedEntry> = HashMap::new();
 
-            for (agent, driver, path, parse) in configs {
-                let Ok(text) = std::fs::read_to_string(&path) else {
-                    continue;
-                };
+            let owned_configs: Vec<OwnedAgentConfigSource> = configs
+                .into_iter()
+                .map(|(agent, driver, path, parse)| {
+                    (agent.to_owned(), driver.to_owned(), path, parse)
+                })
+                .collect();
+            let loaded_files = tokio::task::spawn_blocking(move || {
+                owned_configs
+                    .into_iter()
+                    .filter_map(|(agent, driver, path, parse)| {
+                        let text = read_regular_config_file(&path)?;
+                        Some((agent, driver, path, parse, text))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+
+            for (agent, driver, path, parse, text) in loaded_files {
                 let file_display = tilde(&path.to_string_lossy());
                 for found in parse(&text) {
                     let mut source = json!({
@@ -3736,6 +3988,392 @@ mod native {
             "tools.list" => Some(state.mcp_gateway.rpc_tools_list(state, params).await),
             "tools.agentMcpServers" => Some(state.mcp_gateway.rpc_tools_agent_mcp_servers().await),
             _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod internal_tests {
+        use super::*;
+        #[tokio::test]
+        async fn oauth_start_and_sign_out_atomic_generation_and_cache_bounds() {
+            use axum::{routing::get, Json, Router};
+            use tokio::sync::Notify;
+
+            let dir = tempfile::tempdir().unwrap();
+            let docs: Arc<dyn DocumentStore> = Arc::new(crate::persistence::FsStore);
+            let svc = McpGatewayService::new(dir.path().to_path_buf(), docs);
+
+            // 1. Bounded caches & idle `refresh_locks` reclamation.
+            let now = now_ms();
+            for i in 0..(MAX_DISCOVERED_ENTRIES + 20) {
+                svc.insert_discovered(
+                    format!("https://srv-{i}.example.com/mcp"),
+                    DiscoveryEntry {
+                        at: now + i as i64,
+                        value: None,
+                    },
+                );
+            }
+            assert!(svc.discovered.lock().unwrap().len() <= MAX_DISCOVERED_ENTRIES);
+
+            for i in 0..(MAX_ICON_CACHE_ENTRIES + 20) {
+                svc.insert_icon_cache(
+                    format!("public\nhttps://srv-{i}.example.com/mcp"),
+                    IconCacheEntry {
+                        at: now + i as i64,
+                        icon: None,
+                    },
+                );
+            }
+            assert!(svc.icon_cache.lock().unwrap().len() <= MAX_ICON_CACHE_ENTRIES);
+
+            {
+                let _g = svc.acquire_lock("k-temp").await;
+                assert_eq!(svc.refresh_locks.lock().unwrap().len(), 1);
+            }
+            assert_eq!(
+                svc.refresh_locks.lock().unwrap().len(),
+                0,
+                "idle refresh lock must be reclaimed on drop"
+            );
+
+            // 2. Interleaved `oauth_sign_out` during `oauth_start` aborts publishing stale `PendingSignIn`.
+            let entered = Arc::new(Notify::new());
+            let proceed = Arc::new(Notify::new());
+            let entered_clone = entered.clone();
+            let proceed_clone = proceed.clone();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base = format!("http://127.0.0.1:{}", addr.port());
+            let base_meta = base.clone();
+            let app = Router::new()
+                .route(
+                    "/.well-known/oauth-protected-resource/mcp",
+                    get({
+                        let base = base_meta.clone();
+                        move || async move {
+                            Json(json!({
+                                "resource": format!("{base}/mcp"),
+                                "authorization_servers": [base],
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/.well-known/oauth-authorization-server",
+                    get(move || {
+                        let base = base_meta.clone();
+                        let entered = entered_clone.clone();
+                        let proceed = proceed_clone.clone();
+                        async move {
+                            entered.notify_one();
+                            proceed.notified().await;
+                            Json(json!({
+                                "issuer": base,
+                                "authorization_endpoint": format!("{base}/authorize"),
+                                "token_endpoint": format!("{base}/token"),
+                                "code_challenge_methods_supported": ["S256"],
+                            }))
+                        }
+                    }),
+                );
+            let server_task = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+
+            let transport = json!({
+                "type": "http",
+                "url": format!("{base}/mcp"),
+                "headers": [],
+                "oauth": { "clientId": "cid-1" }
+            });
+            let svc_start = svc.clone();
+            let t_start = transport.clone();
+            let start_handle =
+                tokio::spawn(async move { svc_start.oauth_start("race", &t_start).await });
+            entered.notified().await;
+            svc.oauth_sign_out("race", &transport).await.unwrap();
+            proceed.notify_one();
+
+            let err = start_handle.await.unwrap().unwrap_err();
+            assert!(err.detail.contains("Start the sign-in to race again."));
+            assert!(
+                svc.sign_in.lock().unwrap().pending.is_empty(),
+                "stale pending attempt must not be published after concurrent sign-out"
+            );
+            server_task.abort();
+        }
+
+        #[tokio::test]
+        async fn sse_icon_streams_without_eof_rejects_userinfo_and_refresh_survives_drop() {
+            use axum::{
+                body::Body,
+                http::{header, StatusCode},
+                response::Response,
+                routing::{get, post},
+                Json, Router,
+            };
+            use tokio::sync::Notify;
+
+            // 1. Userinfo ban on redirects.
+            let from = Url::parse("https://mcp.example.com/mcp").unwrap();
+            let with_user = Url::parse("https://user:pass@mcp.example.com/icon.png").unwrap();
+            assert!(!redirect_allowed(&from, &with_user));
+
+            // 2. Streaming SSE endpoint that never closes + slow token refresh endpoint.
+            let refresh_started = Arc::new(Notify::new());
+            let refresh_release = Arc::new(Notify::new());
+            let refresh_done = Arc::new(Notify::new());
+            let rs = refresh_started.clone();
+            let rr = refresh_release.clone();
+            let rd = refresh_done.clone();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let base = format!("http://127.0.0.1:{}", addr.port());
+            let base_userinfo = format!("http://u:p@127.0.0.1:{}/secret.png", addr.port());
+
+            let app = Router::new()
+                .route(
+                    "/sse-mcp",
+                    post(|| async {
+                        let first = futures_util::stream::once(async {
+                            Ok::<_, std::io::Error>(
+                                "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"serverInfo\":{\"name\":\"s\",\"icons\":[{\"src\":\"data:image/png;base64,QUFB\"}]}}}\n\n"
+                                    .to_owned(),
+                            )
+                        });
+                        // Hold the SSE stream open forever after the first event.
+                        let stream = first.chain(futures_util::stream::pending());
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from_stream(stream))
+                            .unwrap()
+                    }),
+                )
+                .route(
+                    "/userinfo-mcp",
+                    post({
+                        let bad_src = base_userinfo.clone();
+                        move || async move {
+                            Json(json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "result": { "serverInfo": { "icons": [{ "src": bad_src }] } }
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/secret.png",
+                    get(|| async {
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "image/png")
+                            .body(Body::from(vec![1u8, 2, 3]))
+                            .unwrap()
+                    }),
+                )
+                .route(
+                    "/token",
+                    post(move || {
+                        let rs = rs.clone();
+                        let rr = rr.clone();
+                        let rd = rd.clone();
+                        async move {
+                            rs.notify_one();
+                            rr.notified().await;
+                            rd.notify_one();
+                            Json(json!({
+                                "access_token": "rotated-access",
+                                "refresh_token": "rotated-refresh",
+                                "expires_in": 3600,
+                            }))
+                        }
+                    }),
+                );
+            let server_task = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let docs: Arc<dyn DocumentStore> = Arc::new(crate::persistence::FsStore);
+            let svc = McpGatewayService::new(dir.path().to_path_buf(), docs);
+
+            // SSE icon returns quickly without waiting for EOF or the 4s LOOKUP_TIMEOUT.
+            let mut hdrs = BTreeMap::new();
+            hdrs.insert("authorization".into(), "Bearer tok".into());
+            let start = std::time::Instant::now();
+            let icon = svc.icon_for(&format!("{base}/sse-mcp"), Some(&hdrs)).await;
+            assert_eq!(icon.as_deref(), Some("data:image/png;base64,QUFB"));
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "SSE icon should return immediately, took {:?}",
+                start.elapsed()
+            );
+
+            // Advertised icon URL with embedded userinfo is rejected (no secret.png fetched).
+            let bad_icon = svc
+                .icon_for(&format!("{base}/userinfo-mcp"), Some(&hdrs))
+                .await;
+            assert_eq!(bad_icon, None);
+
+            // Uninterruptible refresh: dropping caller mid-refresh still persists the rotated token.
+            let mcp_url = format!("{base}/sse-mcp");
+            let transport = json!({
+                "type": "http",
+                "url": mcp_url,
+                "headers": [],
+                "oauth": { "clientId": "cid-rot" }
+            });
+            let initial = StoredToken {
+                access_token: "old-access".into(),
+                refresh_token: Some("old-refresh".into()),
+                expires_at: Some(now_ms() - 1_000),
+                token_endpoint: format!("{base}/token"),
+                client_id: "cid-rot".into(),
+                issued_client_secret: None,
+                configured_client: Some(true),
+                issuer: base.clone(),
+                basic_auth: None,
+                resource: mcp_url.clone(),
+                url: mcp_url.clone(),
+            };
+            svc.write_stored("rot", &mcp_url, &initial).unwrap();
+
+            {
+                let svc_call = svc.clone();
+                let t_call = transport.clone();
+                let fut = tokio::spawn(async move { svc_call.access_token("rot", &t_call).await });
+                refresh_started.notified().await;
+                // Cancel/drop the caller task mid-refresh!
+                fut.abort();
+            }
+            refresh_release.notify_one();
+            refresh_done.notified().await;
+            // Wait briefly for the detached refresh task to finish writing the rotated grant.
+            let mut persisted = None;
+            for _ in 0..40 {
+                if let Some(tok) = svc.read_stored("rot", &transport) {
+                    if tok.refresh_token.as_deref() == Some("rotated-refresh") {
+                        persisted = Some(tok);
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let persisted =
+                persisted.expect("rotated refresh token must be persisted even after caller abort");
+            assert_eq!(persisted.access_token, "rotated-access");
+            assert_eq!(persisted.refresh_token.as_deref(), Some("rotated-refresh"));
+
+            server_task.abort();
+        }
+
+        #[test]
+        fn agent_config_variable_names_are_trimmed_and_non_regular_files_skipped() {
+            let json_servers = parse_mcp_servers_json(
+                r#"{
+                    "mcpServers": {
+                        "svc": {
+                            "command": "node",
+                            "env": {
+                                "   ": "secret",
+                                " API_KEY ": "secret-val",
+                                " REF_VAR ": "${REF_VAR}"
+                            }
+                        }
+                    }
+                }"#,
+            );
+            let env = json_servers[0].transport.as_ref().unwrap()["env"]
+                .as_array()
+                .unwrap();
+            assert_eq!(env.len(), 2);
+            assert_eq!(env[0]["name"], "API_KEY");
+            assert_eq!(env[1]["name"], "REF_VAR");
+
+            let toml_servers = parse_codex_toml(
+                r#"
+    [mcp_servers.a]
+    command = "run"
+    env_vars = ["   ", " PASS_ME "]
+    
+    [mcp_servers.b]
+    url = "https://b.example.com/mcp"
+    bearer_token_env_var = "   "
+    [mcp_servers.b.env_http_headers]
+    "   " = "FOO"
+    " X-Api-Key " = " MY_KEY "
+    "X-Blank" = "   "
+    "#,
+            );
+            let a_env = toml_servers[0].transport.as_ref().unwrap()["env"]
+                .as_array()
+                .unwrap();
+            assert_eq!(a_env.len(), 1);
+            assert_eq!(a_env[0]["name"], "PASS_ME");
+            let b_hdrs = toml_servers[1].transport.as_ref().unwrap()["headers"]
+                .as_array()
+                .unwrap();
+            assert_eq!(b_hdrs.len(), 1);
+            assert_eq!(b_hdrs[0]["name"], "X-Api-Key");
+            assert_eq!(b_hdrs[0]["value"], "${MY_KEY:-}");
+
+            // Directory (non-regular file) is safely skipped.
+            let dir = tempfile::tempdir().unwrap();
+            assert!(read_regular_config_file(dir.path()).is_none());
+        }
+
+        #[tokio::test]
+        async fn policy_locked_server_refuses_without_side_effects() {
+            let dir = tempfile::tempdir().unwrap();
+            let documents: Arc<dyn DocumentStore> = Arc::new(crate::persistence::FsStore);
+            let settings = crate::settings::Settings::open_with_test_locked_settings(
+                dir.path(),
+                documents.clone(),
+                &["mcpServers.linear"],
+            )
+            .unwrap();
+            let svc = McpGatewayService::new(dir.path().join("secrets"), documents);
+
+            let url = "https://mcp.linear.app/mcp";
+            let transport = json!({
+                "type": "http",
+                "url": url,
+                "headers": [],
+                "oauth": { "clientId": "cid-1" }
+            });
+            let grant = StoredToken {
+                access_token: "keep-me".into(),
+                refresh_token: Some("keep-refresh".into()),
+                expires_at: Some(now_ms() + 3_600_000),
+                token_endpoint: "https://mcp.linear.app/token".into(),
+                client_id: "cid-1".into(),
+                issued_client_secret: None,
+                configured_client: Some(true),
+                issuer: "https://mcp.linear.app".into(),
+                basic_auth: None,
+                resource: url.into(),
+                url: url.into(),
+            };
+            svc.write_stored("linear", url, &grant).unwrap();
+            assert!(svc.holds_token("linear", &transport));
+
+            let err = svc
+                .save_server_with(
+                    &settings,
+                    "linear",
+                    Some(&json!({ "enabled": true, "transport": transport })),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, "capability_denied");
+            assert!(
+                svc.holds_token("linear", &transport),
+                "refused policy-locked write must NOT clear existing OAuth grant"
+            );
         }
     }
 }
@@ -5050,7 +5688,9 @@ mod native_tests {
             assert_eq!(fail["error"]["requiredPermission"], "providers:manage");
         }
 
-        // Payload validation on full session.
+        // Payload validation on full session: `provider.ts::McpServerName` is
+        // `TrimmedNonEmptyString(256)` (allows mixed-case / reserved names to reach
+        // typed `ProviderMcpSignInError`, rejecting blank, non-string, and >256 chars).
         assert!(is_defect(crate::dispatch::check(
             &full,
             "mcpGateway.signIn.start",
@@ -5069,18 +5709,26 @@ mod native_tests {
         assert!(is_defect(crate::dispatch::check(
             &full,
             "mcpGateway.signIn.start",
-            &json!({ "server": "BadName" })
+            &json!({ "server": "a".repeat(257) })
         )));
-        assert!(is_defect(crate::dispatch::check(
+        assert!(crate::dispatch::check(
+            &full,
+            "mcpGateway.signIn.start",
+            &json!({ "server": "BadName" })
+        )
+        .is_ok());
+        assert!(crate::dispatch::check(
             &full,
             "mcpGateway.signIn.start",
             &json!({ "server": "t3-code" })
-        )));
-        assert!(is_defect(crate::dispatch::check(
+        )
+        .is_ok());
+        assert!(crate::dispatch::check(
             &full,
             "mcpGateway.signOut",
-            &json!({ "server": "t3-code-direct" })
-        )));
+            &json!({ "server": "a".repeat(100) })
+        )
+        .is_ok());
         assert!(is_defect(crate::dispatch::check(
             &full,
             "mcpGateway.signIn.complete",
@@ -5122,5 +5770,89 @@ mod native_tests {
                 "toolOverrides": { "mcpServers": { "linear": "yes" } }
             })
         )));
+        // `thread.create` validates optional `toolOverrides` when present (rejects null/invalid).
+        let create_base = |extra: Option<Value>| {
+            let mut cmd = json!({
+                "type": "thread.create",
+                "commandId": "c-create",
+                "threadId": "t-create",
+                "projectId": "p1",
+                "title": "Test",
+                "modelSelection": { "provider": "codex", "model": "gpt-5" },
+                "runtimeMode": "full-access",
+                "interactionMode": "default",
+                "branch": null,
+                "worktreePath": null,
+                "createdBy": "user",
+                "creationSource": "web",
+            });
+            if let Some(ov) = extra {
+                cmd["toolOverrides"] = ov;
+            }
+            cmd
+        };
+        assert!(crate::dispatch::check(
+            &full,
+            "orchestration.dispatchCommand",
+            &create_base(Some(json!({ "mcpServers": { " linear ": false } })))
+        )
+        .is_ok());
+        assert!(is_defect(crate::dispatch::check(
+            &full,
+            "orchestration.dispatchCommand",
+            &create_base(Some(Value::Null))
+        )));
+        assert!(is_defect(crate::dispatch::check(
+            &full,
+            "orchestration.dispatchCommand",
+            &create_base(Some(json!({ "mcpServers": { "   ": false } })))
+        )));
+    }
+
+    #[tokio::test]
+    async fn thread_create_normalizes_tool_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path(), vec![]).await.unwrap();
+        state
+            .commit(crate::Event::ProjectCreated(crate::Project {
+                id: "p-norm".into(),
+                name: "Norm".into(),
+                path: dir.path().display().to_string(),
+                created_at: 1,
+            }))
+            .await
+            .unwrap();
+        crate::dispatch_orchestration_command(
+            state.clone(),
+            json!({
+                "type": "thread.create",
+                "commandId": "cmd-create-norm",
+                "threadId": "t-norm",
+                "projectId": "p-norm",
+                "title": "Normalized",
+                "modelSelection": { "provider": "codex", "model": "gpt-5" },
+                "runtimeMode": "full-access",
+                "interactionMode": "default",
+                "branch": null,
+                "worktreePath": null,
+                "createdBy": "user",
+                "creationSource": "web",
+                "toolOverrides": {
+                    "mcpServers": { " linear ": false },
+                    "skills": { " deploy ": true },
+                    "unknown": { "x": true }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let store = state.store.read().await;
+        let thread = store.threads.get("t-norm").unwrap();
+        let expected = json!({
+            "mcpServers": { "linear": false },
+            "skills": { "deploy": true }
+        });
+        assert_eq!(thread.projection()["thread"]["toolOverrides"], expected);
+        assert_eq!(thread.shell()["toolOverrides"], expected);
     }
 }

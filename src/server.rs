@@ -2289,6 +2289,26 @@ impl mcp_oauth::McpHost for AppState {
     fn mcp_tools_settings(&self) -> anyhow::Result<serde_json::Value> {
         self.settings.mcp_tools_settings()
     }
+    fn check_mcp_server_writable(
+        &self,
+        project_id: Option<&str>,
+        name: &str,
+    ) -> Result<(), (&'static str, String)> {
+        self.settings
+            .check_mcp_server_writable(project_id, name)
+            .map_err(|err| {
+                let code = if err["operation"] == "write-managed-setting" {
+                    "capability_denied"
+                } else {
+                    "orchestration_error"
+                };
+                let msg = err["cause"]["message"]
+                    .as_str()
+                    .unwrap_or("The operation could not be completed.")
+                    .to_owned();
+                (code, msg)
+            })
+    }
     fn save_mcp_server(
         self: &Arc<Self>,
         _thread_id: Option<String>,
