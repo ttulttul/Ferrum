@@ -387,7 +387,7 @@ impl Call {
             "exchangeDpopAccessToken" => self.exchange(s),
             "createHostRequest" => {
                 let body = self.json()?;
-                let proof = required(&body, "proof")?;
+                let proof = required(&body, "proof")?.trim();
                 let client_ip = self.header("cf-connecting-ip").unwrap_or("unknown");
                 if !s.allow_host_request_create(client_ip) {
                     return Err(Error::HostRequest(HostRequestError::RateLimited {
@@ -399,19 +399,19 @@ impl Call {
             "pollHostRequest" => {
                 let request_id = self.request_id()?;
                 let body = self.json()?;
-                let proof = required(&body, "proof")?;
+                let proof = required(&body, "proof")?.trim();
                 Ok(s.poll_host_request(request_id, proof, None)?)
             }
             "cancelHostRequest" => {
                 let request_id = self.request_id()?;
                 let body = self.json()?;
-                let proof = required(&body, "proof")?;
+                let proof = required(&body, "proof")?.trim();
                 Ok(s.cancel_host_request(request_id, proof)?)
             }
             "linkHostRequest" => {
                 let request_id = self.request_id()?;
                 let body = self.json()?;
-                let proof = required(&body, "proof")?;
+                let proof = required(&body, "proof")?.trim();
                 Ok(s.link_host_request(request_id, proof)?)
             }
             "ingest" => Err(Error::Telemetry),

@@ -65,7 +65,7 @@ impl Keys {
             }
         }
         if let Some(email) = field(&data.claims, "email").map(str::trim) {
-            if data.claims.get("email_verified").and_then(Value::as_bool) != Some(false)
+            if data.claims.get("email_verified").and_then(Value::as_bool) == Some(true)
                 && !verified_emails.iter().any(|e| e == email)
             {
                 verified_emails.push(email.to_owned());

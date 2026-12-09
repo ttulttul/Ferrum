@@ -939,11 +939,15 @@ async fn dedupe_replacement_pending_cap_and_ip_rate_limit() {
 async fn clerk_backend_directory_lookup_and_upstream_errors() {
     let fail_clerk = Arc::new(AtomicBool::new(false));
     let fail_flag = fail_clerk.clone();
+    let seen_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_paths_handler = seen_paths.clone();
     let clerk_app = Router::new().route(
         "/v1/users/:userId",
-        get(move |Path(user_id): Path<String>| {
+        get(move |uri: axum::http::Uri, Path(user_id): Path<String>| {
             let fail_flag = fail_flag.clone();
+            let seen_paths_handler = seen_paths_handler.clone();
             async move {
+                seen_paths_handler.lock().unwrap().push(uri.path().to_owned());
                 if fail_flag.load(Ordering::Relaxed) {
                     return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({})));
                 }
@@ -955,7 +959,10 @@ async fn clerk_backend_directory_lookup_and_upstream_errors() {
                 } else {
                     json!([])
                 };
-                (StatusCode::OK, Json(json!({ "id": user_id, "email_addresses": emails })))
+                (
+                    StatusCode::OK,
+                    Json(json!({ "id": user_id, "email_addresses": emails })),
+                )
             }
         }),
     );
@@ -1056,5 +1063,324 @@ async fn clerk_backend_directory_lookup_and_upstream_errors() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body.unwrap()["code"], "host_request_not_found");
 
+    // Verify Clerk user IDs keep underscores unencoded in the raw request path.
+    let recorded_paths = seen_paths.lock().unwrap().clone();
+    assert!(
+        !recorded_paths.is_empty()
+            && recorded_paths
+                .iter()
+                .all(|path| path == "/v1/users/user_owner"),
+        "expected unencoded /v1/users/user_owner paths, got {recorded_paths:?}"
+    );
+
     clerk_server.abort();
+}
+
+fn sign_clerk_jwt_with_email_verified(
+    sub: &str,
+    email: &str,
+    email_verified: Option<Value>,
+) -> String {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let mut claims = json!({
+        "iss": CLERK_ISSUER,
+        "aud": CLERK_AUD,
+        "sub": sub,
+        "iat": now,
+        "exp": now + 600,
+        "email": email,
+    });
+    if let Some(flag) = email_verified {
+        claims["email_verified"] = flag;
+    }
+    let mut header = Header::new(Algorithm::RS256);
+    header.typ = Some("JWT".to_owned());
+    encode(
+        &header,
+        &claims,
+        &EncodingKey::from_rsa_pem(TEST_CLERK_PRIVATE_PEM.as_bytes()).unwrap(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn standalone_jwt_email_verified_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mint = gen_ed25519();
+    let host = gen_ed25519();
+    let host_thumb = thumbprint(&host.public_pem);
+    let relay = open_relay(dir.path(), &mint, None);
+    let app = relay_http::router(relay);
+
+    let (status, _, body) = send(
+        &app,
+        Method::POST,
+        "/v1/host-requests",
+        &[],
+        Some(json!({ "proof": create_proof(&host, "env-verify", "theo@example.com", false) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let request_id = body.unwrap()["requestId"].as_str().unwrap().to_owned();
+
+    // Missing, null, false, and non-boolean "true" must all be denied access.
+    for flag in [
+        None,
+        Some(Value::Null),
+        Some(json!(false)),
+        Some(json!("true")),
+    ] {
+        let auth = format!(
+            "Bearer {}",
+            sign_clerk_jwt_with_email_verified("user_owner", "theo@example.com", flag)
+        );
+        let (status, _, body) = send(
+            &app,
+            Method::GET,
+            "/v1/client/host-requests",
+            &[("authorization", &auth)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.unwrap(), json!({ "requests": [] }));
+
+        let (status, _, body) = send(
+            &app,
+            Method::POST,
+            &format!("/v1/client/host-requests/{request_id}/approve"),
+            &[("authorization", &auth)],
+            Some(json!({ "hostKeyThumbprint": host_thumb })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body.unwrap()["code"], "host_request_not_found");
+
+        let (status, _, body) = send(
+            &app,
+            Method::POST,
+            &format!("/v1/client/host-requests/{request_id}/reject"),
+            &[("authorization", &auth)],
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body.unwrap()["code"], "host_request_not_found");
+    }
+
+    // Explicit `email_verified: true` succeeds.
+    let verified_auth = format!(
+        "Bearer {}",
+        sign_clerk_jwt_with_email_verified("user_owner", "theo@example.com", Some(json!(true)))
+    );
+    let (status, _, body) = send(
+        &app,
+        Method::GET,
+        "/v1/client/host-requests",
+        &[("authorization", &verified_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.unwrap()["requests"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn forward_clock_skew_escaped_pem_and_padded_proofs_succeed_without_burning_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let mint = gen_ed25519();
+    let host = gen_ed25519();
+    let host_thumb = thumbprint(&host.public_pem);
+    let escaped_pem = host.public_pem.replace('\n', "\\n");
+    let owner_auth = format!(
+        "Bearer {}",
+        sign_clerk_jwt("user_owner", Some("theo@example.com"))
+    );
+    let relay = open_relay(dir.path(), &mint, None);
+    let app = relay_http::router(relay);
+
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    // Create with 30s forward clock skew, escaped-\n PEM, and whitespace-padded proof.
+    let skewed_create = sign_ed(
+        &host,
+        "t3-env-host-request+jwt",
+        &json!({
+            "iss": "t3-env:env-skew",
+            "aud": RELAY_ISSUER,
+            "sub": "env-skew",
+            "jti": Uuid::new_v4(),
+            "iat": now + 30,
+            "exp": now + 330,
+            "environmentId": "env-skew",
+            "environmentPublicKey": escaped_pem,
+            "action": "create",
+            "address": "theo@example.com",
+            "managedTunnelsEnabled": false,
+            "reported": {
+                "hostName": "skew-box",
+                "platform": "linux",
+                "arch": "x64",
+                "version": "0.1.15"
+            }
+        }),
+    );
+    let (status, _, body) = send(
+        &app,
+        Method::POST,
+        "/v1/host-requests",
+        &[],
+        Some(json!({ "proof": format!("  {skewed_create}\n\t ") })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let request_id = body.unwrap()["requestId"].as_str().unwrap().to_owned();
+
+    // Approve request.
+    let (status, _, _) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/client/host-requests/{request_id}/approve"),
+        &[("authorization", &owner_auth)],
+        Some(json!({ "hostKeyThumbprint": host_thumb })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Poll with whitespace-padded proof and 30s forward clock skew.
+    let skewed_poll = sign_ed(
+        &host,
+        "t3-env-host-request+jwt",
+        &json!({
+            "iss": "t3-env:env-skew",
+            "aud": RELAY_ISSUER,
+            "sub": "env-skew",
+            "jti": Uuid::new_v4(),
+            "iat": now + 30,
+            "exp": now + 330,
+            "environmentId": "env-skew",
+            "environmentPublicKey": escaped_pem,
+            "action": "poll",
+            "requestId": request_id,
+        }),
+    );
+    let (status, _, body) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/host-requests/{request_id}/poll"),
+        &[],
+        Some(json!({ "proof": format!("\n {skewed_poll}  ") })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let challenge = body.unwrap()["challenge"].as_str().unwrap().to_owned();
+
+    // An expired link proof within 60s clock tolerance must fail with 401 WITHOUT burning approval.
+    let expired_link = sign_ed(
+        &host,
+        "t3-env-link+jwt",
+        &json!({
+            "iss": "t3-env:env-skew",
+            "aud": RELAY_ISSUER,
+            "sub": "env-skew",
+            "jti": Uuid::new_v4(),
+            "iat": now - 120,
+            "exp": now - 10,
+            "environmentId": "env-skew",
+            "environmentPublicKey": escaped_pem,
+            "challenge": challenge,
+            "descriptor": {
+                "environmentId": "env-skew",
+                "label": "skew-box",
+                "platform": { "os": "linux", "arch": "x64" },
+                "serverVersion": "0.1.15",
+                "capabilities": { "repositoryIdentity": true }
+            },
+            "endpoint": {
+                "httpBaseUrl": "https://host.example.test",
+                "wsBaseUrl": "wss://host.example.test",
+                "providerKind": "manual"
+            },
+            "origin": { "localHttpHost": "127.0.0.1", "localHttpPort": 3773 },
+            "scopes": ["agent_activity_notifications"],
+        }),
+    );
+    let (status, _, body) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/host-requests/{request_id}/link"),
+        &[],
+        Some(json!({ "proof": expired_link })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body.unwrap()["code"], "environment_link_proof_expired");
+
+    // Link with 30s forward clock skew, escaped-\n PEM, and whitespace-padded proof succeeds!
+    let skewed_link = sign_ed(
+        &host,
+        "t3-env-link+jwt",
+        &json!({
+            "iss": "t3-env:env-skew",
+            "aud": RELAY_ISSUER,
+            "sub": "env-skew",
+            "jti": Uuid::new_v4(),
+            "iat": now + 30,
+            "exp": now + 330,
+            "environmentId": "env-skew",
+            "environmentPublicKey": escaped_pem,
+            "challenge": challenge,
+            "descriptor": {
+                "environmentId": "env-skew",
+                "label": "skew-box",
+                "platform": { "os": "linux", "arch": "x64" },
+                "serverVersion": "0.1.15",
+                "capabilities": { "repositoryIdentity": true }
+            },
+            "endpoint": {
+                "httpBaseUrl": "https://host.example.test",
+                "wsBaseUrl": "wss://host.example.test",
+                "providerKind": "manual"
+            },
+            "origin": { "localHttpHost": "127.0.0.1", "localHttpPort": 3773 },
+            "scopes": ["agent_activity_notifications"],
+        }),
+    );
+    let (status, _, body) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/host-requests/{request_id}/link"),
+        &[],
+        Some(json!({ "proof": format!(" \t{skewed_link}\n ") })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let linked = body.unwrap();
+    assert_eq!(linked["ok"], true);
+    assert_eq!(linked["environmentId"], "env-skew");
+
+    // Cancel also trims padded proof whitespace.
+    let (status, _, body) = send(
+        &app,
+        Method::POST,
+        "/v1/host-requests",
+        &[],
+        Some(json!({ "proof": create_proof(&host, "env-skew", "theo@example.com", false) })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let cancel_id = body.unwrap()["requestId"].as_str().unwrap().to_owned();
+    let padded_cancel = format!(
+        "  {}\n",
+        action_proof(&host, "env-skew", &cancel_id, "cancel")
+    );
+    let (status, _, body) = send(
+        &app,
+        Method::POST,
+        &format!("/v1/host-requests/{cancel_id}/cancel"),
+        &[],
+        Some(json!({ "proof": padded_cancel })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.unwrap()["status"], "cancelled");
 }

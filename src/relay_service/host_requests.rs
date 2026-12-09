@@ -11,7 +11,9 @@ use base64::{
     Engine,
 };
 use jsonwebtoken::DecodingKey;
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+
+const CLERK_USER_ID_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_');
 use rand::RngCore;
 use rusqlite::{params, OptionalExtension, Row, TransactionBehavior};
 use serde_json::{json, Value};
@@ -357,7 +359,7 @@ impl RelayService {
                 .map(|email| host_request_address_digest(email))
                 .collect());
         };
-        let encoded_user_id = utf8_percent_encode(&principal.user_id, NON_ALPHANUMERIC);
+        let encoded_user_id = utf8_percent_encode(&principal.user_id, CLERK_USER_ID_SEGMENT);
         let url = format!("{}/v1/users/{encoded_user_id}", self.clerk_api_url);
         let response = self
             .http
@@ -411,8 +413,9 @@ impl RelayService {
     ) -> Result<Value, HostRequestError> {
         let invalid = || HostRequestError::Invalid("invalid_proof");
         let thumbprint = host_key_thumbprint(public_key).ok_or_else(invalid)?;
-        let key = DecodingKey::from_ed_pem(public_key.replace("\\n", "\n").as_bytes())
-            .map_err(|_| invalid())?;
+        let normalized_key = public_key.replace("\\n", "\n");
+        let key =
+            DecodingKey::from_ed_pem(normalized_key.trim().as_bytes()).map_err(|_| invalid())?;
         let claims = verified_at(
             token,
             &key,
@@ -768,9 +771,9 @@ impl RelayService {
             return Err(HostRequestError::Invalid("key_mismatch"));
         }
 
-        let host_key =
-            DecodingKey::from_ed_pem(row.environment_public_key.replace("\\n", "\n").as_bytes())
-                .map_err(|_| invalid())?;
+        let normalized_host_key = row.environment_public_key.replace("\\n", "\n");
+        let host_key = DecodingKey::from_ed_pem(normalized_host_key.trim().as_bytes())
+            .map_err(|_| invalid())?;
         let verified_proof = verified_at(
             proof,
             &host_key,
@@ -784,6 +787,9 @@ impl RelayService {
         .ok_or_else(invalid)?;
         let (_, _, challenge_token) =
             validate_link_proof_payload(&verified_proof).ok_or_else(invalid)?;
+        if verified_proof["exp"].as_i64().ok_or_else(invalid)? <= now.unix_timestamp() {
+            return Err(HostRequestError::Link(LinkError::Expired));
+        }
         let verify_key = self.keys.verify.as_ref().ok_or_else(invalid)?;
         let challenge = verified_at(
             &challenge_token,
@@ -1417,5 +1423,17 @@ mod tests {
             relay.reject_host_request_at(&owner_digests, &req_id, day8),
             Err(HostRequestError::Conflict(s)) if s == "expired"
         ));
+    }
+
+    #[test]
+    fn clerk_user_id_encoding_keeps_underscore_and_hyphen_and_blocks_traversal() {
+        assert_eq!(
+            utf8_percent_encode("user_2abc-XYZ", CLERK_USER_ID_SEGMENT).to_string(),
+            "user_2abc-XYZ"
+        );
+        assert_eq!(
+            utf8_percent_encode("../admin%2f1", CLERK_USER_ID_SEGMENT).to_string(),
+            "%2E%2E%2Fadmin%252f1"
+        );
     }
 }

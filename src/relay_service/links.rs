@@ -14,6 +14,9 @@ pub(crate) const FLAGS: [&str; 3] = [
     "liveActivitiesEnabled",
     "managedTunnelsEnabled",
 ];
+const LINK_PROOF_MAX_AGE_SECONDS: i64 = 5 * 60;
+const LINK_PROOF_CLOCK_TOLERANCE_SECONDS: i64 = 60;
+
 #[derive(Debug)]
 pub(crate) enum LinkError {
     Expired,
@@ -39,35 +42,39 @@ impl RelayService {
     ) -> Result<Value, LinkError> {
         let now_secs = now.unix_timestamp();
         let invalid = || LinkError::Invalid("invalid_signature_or_scope");
-        let token = field(body, "proof").ok_or_else(invalid)?;
+        let token = field(body, "proof").ok_or_else(invalid)?.trim();
         let raw = segment(token, 1).ok_or_else(invalid)?;
-        let id = field(&raw, "environmentId").ok_or_else(invalid)?;
-        let pem = field(&raw, "environmentPublicKey").ok_or_else(invalid)?;
+        let id = field(&raw, "environmentId").ok_or_else(invalid)?.trim();
+        let pem = field(&raw, "environmentPublicKey")
+            .ok_or_else(invalid)?
+            .trim();
         let exp = raw["exp"].as_i64().ok_or_else(invalid)?;
         if exp <= now_secs {
             return Err(LinkError::Expired);
         }
-        let key = DecodingKey::from_ed_pem(pem.as_bytes()).map_err(|_| invalid())?;
+        let normalized_pem = pem.replace("\\n", "\n");
+        let key =
+            DecodingKey::from_ed_pem(normalized_pem.trim().as_bytes()).map_err(|_| invalid())?;
         let v = verified_at(
             token,
             &key,
             "t3-env-link+jwt",
             &format!("t3-env:{id}"),
             &self.issuer,
-            None,
-            0,
+            Some(LINK_PROOF_MAX_AGE_SECONDS),
+            LINK_PROOF_CLOCK_TOLERANCE_SECONDS,
             now_secs,
         )
         .ok_or_else(invalid)?;
         let scopes = v["scopes"].as_array().ok_or_else(invalid)?;
-        if field(&v, "sub") != Some(id)
+        if field(&v, "sub").map(str::trim) != Some(id)
             || body[FLAGS[2]] == true && !scopes.contains(&json!("managed_tunnels"))
             || (body[FLAGS[0]] == true || body[FLAGS[1]] == true)
                 && !scopes.contains(&json!("agent_activity_notifications"))
         {
             return Err(invalid());
         }
-        if v["descriptor"]["environmentId"] != id {
+        if field(&v["descriptor"], "environmentId").map(str::trim) != Some(id) {
             return Err(LinkError::Invalid("descriptor_mismatch"));
         }
         let label = field(&v["descriptor"], "label").ok_or_else(invalid)?;
@@ -95,30 +102,35 @@ impl RelayService {
         }
         let challenge_error = || LinkError::Invalid("challenge_invalid");
         let challenge = verified_at(
-            field(&v, "challenge").ok_or_else(challenge_error)?,
+            field(&v, "challenge").ok_or_else(challenge_error)?.trim(),
             self.keys.verify.as_ref().ok_or(LinkError::Internal)?,
             CHALLENGE,
             &self.issuer,
             &self.issuer,
-            None,
-            0,
+            Some(LINK_PROOF_MAX_AGE_SECONDS),
+            LINK_PROOF_CLOCK_TOLERANCE_SECONDS,
             now_secs,
         )
         .ok_or_else(challenge_error)?;
         if challenge["kind"] != "environment_link_challenge"
-            || challenge["sub"] != owner
+            || field(&challenge, "sub").map(str::trim) != Some(owner)
             || FLAGS
                 .iter()
                 .any(|f| body[*f] == true && challenge[*f] != true)
         {
             return Err(challenge_error());
         }
-        if !self.consume_at(pem, field(&v, "jti").ok_or_else(invalid)?, exp, now_secs)? {
+        if !self.consume_at(
+            pem,
+            field(&v, "jti").ok_or_else(invalid)?.trim(),
+            exp,
+            now_secs,
+        )? {
             return Err(LinkError::Invalid("replayed_nonce"));
         }
         if !self.consume_at(
             "relay-environment-link-challenge",
-            field(&challenge, "jti").ok_or_else(challenge_error)?,
+            field(&challenge, "jti").ok_or_else(challenge_error)?.trim(),
             exp.max(challenge["exp"].as_i64().unwrap_or(exp)),
             now_secs,
         )? {
