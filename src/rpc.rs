@@ -1308,16 +1308,21 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         && params.get("instanceId").is_some()
     {
         let instance_id = params["instanceId"].as_str().unwrap_or_default();
+        let stock_drivers =
+            serde_json::from_str::<Value>(include_str!("../contracts/config-defaults.json")).ok();
+        let has_driver = |driver: &str| {
+            stock_drivers
+                .as_ref()
+                .and_then(|defaults| defaults["providers"].get(driver))
+                .is_some()
+        };
         let known = state
             .settings
             .internal()
             .ok()
             .and_then(|settings| settings["providerInstances"].get(instance_id).cloned())
-            .is_some()
-            || serde_json::from_str::<Value>(include_str!("../contracts/config-defaults.json"))
-                .ok()
-                .and_then(|defaults| defaults["providers"].get(instance_id).cloned())
-                .is_some();
+            .is_some_and(|entry| has_driver(entry["driver"].as_str().unwrap_or(instance_id)))
+            || has_driver(instance_id);
         if !known {
             return Reply::Failure(
                 json!({"_tag":"Fail","error":{"_tag":"ProviderSetupError","instanceId":instance_id,"operation":"consume-reset-credit","detail":"Provider instance not found."}}),
@@ -1354,16 +1359,21 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         )
     {
         let instance_id = params["instanceId"].as_str().unwrap_or_default();
+        let stock_drivers =
+            serde_json::from_str::<Value>(include_str!("../contracts/config-defaults.json")).ok();
+        let has_driver = |driver: &str| {
+            stock_drivers
+                .as_ref()
+                .and_then(|defaults| defaults["providers"].get(driver))
+                .is_some()
+        };
         let known = state
             .settings
             .internal()
             .ok()
             .and_then(|settings| settings["providerInstances"].get(instance_id).cloned())
-            .is_some()
-            || serde_json::from_str::<Value>(include_str!("../contracts/config-defaults.json"))
-                .ok()
-                .and_then(|defaults| defaults["providers"].get(instance_id).cloned())
-                .is_some();
+            .is_some_and(|entry| has_driver(entry["driver"].as_str().unwrap_or(instance_id)))
+            || has_driver(instance_id);
         if !known {
             let operation = match method {
                 "provider.auth.start" => "start",

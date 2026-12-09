@@ -2473,7 +2473,7 @@ mod tests {
             .iter()
             .find(|p| p["instanceId"] == "codex")
             .unwrap();
-        assert_eq!(codex["models"][0]["name"], "GPT-6-Luna");
+        assert_eq!(codex["models"][0]["name"], "gpt-6-luna");
         assert_eq!(
             codex["models"][0]["capabilities"]["optionDescriptors"][0]["currentValue"],
             "high"
