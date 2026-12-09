@@ -204,6 +204,7 @@ fn pi_boundary(
     thread: &crate::Thread,
     target: u64,
     current_file: &str,
+    is_intermediate_baseline: bool,
 ) -> Result<Option<String>, String> {
     let file_of = |index: usize| {
         thread
@@ -236,10 +237,14 @@ fn pi_boundary(
     ) else {
         return unsupported("its session tree read for an uncaptured prompt");
     };
-    let target_file = usize::try_from(target)
-        .ok()
-        .and_then(|target| target.checked_sub(1))
-        .and_then(file_of);
+    let target_file = if is_intermediate_baseline {
+        None
+    } else {
+        usize::try_from(target)
+            .ok()
+            .and_then(|target| target.checked_sub(1))
+            .and_then(file_of)
+    };
     if file_of(index).is_some_and(|file| file != current_file)
         || target_file.is_some_and(|file| file != current_file)
     {
@@ -344,7 +349,7 @@ async fn rewind_provider(
                 }
             }
             crate::workspace::provider::PI if runs_to_roll_back(thread, effect.target) => {
-                match pi_boundary(thread, effect.target, &native)? {
+                match pi_boundary(thread, effect.target, &native, is_intermediate_baseline)? {
                     Some(entry) => crate::workspace::ProviderRewind {
                         turns: 1,
                         boundary: Some(entry),

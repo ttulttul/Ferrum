@@ -1384,4 +1384,57 @@ mod tests {
             assert!(store.threads[&tid].runs.is_empty());
         }
     }
+
+    #[tokio::test]
+    async fn linked_callers_only_and_tool_search_forge_filtering_are_enforced() {
+        let (_dir, state) = setup().await;
+        let non_linked = thread_caller("t-1", "proj-1");
+        let linked = linked_caller("link-sess-check", "auto");
+
+        // Non-linked callers cannot invoke t3_thread_import even before schema/key validation.
+        assert!(matches!(
+            super::super::callable(&*state, &non_linked, "t3_thread_import"),
+            Err(Refusal::Rpc(-32602, msg)) if msg.contains("t3_thread_import")
+        ));
+        assert!(super::super::callable(&*state, &linked, "t3_thread_import").is_ok());
+
+        // tool_search respects hiddenWithoutForge.
+        let without_forge = super::super::session::tool_search(
+            &*state,
+            &non_linked,
+            &json!({"query": "pull_request_read"}),
+            ToolExposureMode::DeferredProxy,
+            false,
+        )
+        .unwrap_or_else(|_| panic!("tool_search without forge failed"));
+        let names_without: Vec<&str> = without_forge["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(
+            !names_without.contains(&"pull_request_read"),
+            "unexpected forge tool without forge: {names_without:?}"
+        );
+
+        let with_forge = super::super::session::tool_search(
+            &*state,
+            &non_linked,
+            &json!({"query": "pull_request_read"}),
+            ToolExposureMode::DeferredProxy,
+            true,
+        )
+        .unwrap_or_else(|_| panic!("tool_search with forge failed"));
+        let names_with: Vec<&str> = with_forge["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(
+            names_with.contains(&"pull_request_read"),
+            "expected pull_request_read with forge: {names_with:?}"
+        );
+    }
 }

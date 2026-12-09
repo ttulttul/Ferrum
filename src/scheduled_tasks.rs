@@ -405,17 +405,29 @@ async fn record_provider_outcome(
     message_id: String,
 ) {
     for _ in 0..(24 * 60 * 60 * 20) {
-        let status = {
+        if state.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let lookup = {
             let store = state.store.read().await;
-            store.threads.get(&thread_id).and_then(|thread| {
-                thread
-                    .runs
-                    .iter()
-                    .find(|run| run.user_message_id.as_deref() == Some(message_id.as_str()))
-                    .map(|run| run.status.clone())
-            })
+            match store.threads.get(&thread_id) {
+                None => None,
+                Some(thread) if !thread.stored_row()["deletedAt"].is_null() => None,
+                Some(thread) => Some(
+                    thread
+                        .runs
+                        .iter()
+                        .find(|run| run.user_message_id.as_deref() == Some(message_id.as_str()))
+                        .map(|run| run.status.clone()),
+                ),
+            }
         };
-        let Some(status) = status else {
+        let Some(run_status) = lookup else {
+            let mut database = state.scheduled_database.lock().await;
+            let _ = database.clear_pending_outcome(&task_id, &message_id);
+            return;
+        };
+        let Some(status) = run_status else {
             tokio::time::sleep(RUN_OUTCOME_POLL).await;
             continue;
         };

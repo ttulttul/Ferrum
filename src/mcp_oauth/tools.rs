@@ -502,7 +502,10 @@ pub(super) fn callable<S: McpHost>(host: &S, caller: &Caller, name: &str) -> Res
         tool["name"] == name
             && matches!(
                 listed.as_str(),
-                "hiddenWithoutBackgroundWait" | "hiddenWhileFeedbackOff" | "hiddenFromThreads"
+                "hiddenWithoutBackgroundWait"
+                    | "hiddenWhileFeedbackOff"
+                    | "hiddenFromThreads"
+                    | "linkedCallersOnly"
             )
             && !visible_to(host, &caller.granted, listed)
     });
@@ -1136,7 +1139,10 @@ async fn call_tool<S: McpHost>(
         "t3_worktree_list" => projects::worktree_list(host, caller, args).await,
         "t3_theme_read" => theme::read(host, args).await,
         "t3_theme_set" => theme::set(host, caller, args).await,
-        "tool_search" => session::tool_search(&**host, caller, args, caller.tool_exposure),
+        "tool_search" => {
+            let forge = thread_has_forge(&**host, &caller.granted).await;
+            session::tool_search(&**host, caller, args, caller.tool_exposure, forge)
+        }
         "send_to_user" => session::send_to_user(&**host, caller, args).await,
         "t3_background_wait" => session::background_wait(&**host, caller, args).await,
 
@@ -1735,7 +1741,7 @@ fn environment_machine() -> Value {
                 return None;
             }
             let idle = nums[3].saturating_add(*nums.get(4).unwrap_or(&0));
-            let total: u64 = nums.iter().copied().sum();
+            let total: u64 = nums.iter().take(8).copied().sum();
             Some((total.saturating_sub(idle), total))
         }
         static LAST_CPU: LazyLock<std::sync::Mutex<Option<(u64, u64)>>> =

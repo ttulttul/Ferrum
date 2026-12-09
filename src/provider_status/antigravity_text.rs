@@ -541,7 +541,8 @@ pub(crate) async fn turn_launch(
         config["binaryPath"].as_str().unwrap_or(""),
         env,
         manifest,
-    )?;
+    )
+    .await?;
     let runtime_temp = state_dir.join("antigravity-tmp").join(&key[..12]);
     let profile = prepare_profile(&gemini_home, &runtime_temp, env, &auth)
         .await
@@ -628,6 +629,7 @@ async fn run(
         env,
         manifest,
     )
+    .await
     .map_err(Failure::Detail)?;
     let runtime_temp = state_dir.join("antigravity-tmp").join(&key[..12]);
     let profile = prepare_profile(&gemini_home, &runtime_temp, env, &auth).await?;
@@ -974,6 +976,7 @@ async fn catalog_run(
         env,
         manifest,
     )
+    .await
     .map_err(|_| detail(REFRESH_FAILED))?;
     let runtime_temp = state_dir.join("antigravity-tmp").join(&key[..12]);
     // Only a missing Node.js is reported; the profile's other failures are

@@ -409,47 +409,15 @@ async fn resolve_for_check(
 }
 
 /// `AntigravityInstallation.resolve`.
-pub(super) fn resolve_executable(
+pub(super) async fn resolve_executable(
     base: &Path,
     binary_path: &str,
     env: &ProcessEnv,
     manifest: &Value,
 ) -> Result<Executable, String> {
-    let (platform, arch) = target();
-    let managed = base
-        .join("tools")
-        .join("antigravity-acp")
-        .join(format!("{platform}-{arch}"));
-    let versions = managed.join("versions");
-    let override_path = super::expand_home(binary_path.trim());
-    if !override_path.is_empty() {
-        for candidate in candidates(&override_path, env) {
-            if let Some(selected) = from_external(&candidate, &versions)? {
-                return Ok(selected);
-            }
-        }
-        return Err(
-            "The custom Antigravity executable is missing or not executable, or it is not the agy CLI."
-                .into(),
-        );
-    }
-    if let Some(installed) = resolve_managed(&managed, &versions, manifest)? {
-        return Ok(installed);
-    }
-    for command in ["agy"] {
-        for candidate in candidates(command, env) {
-            if let Some(selected) = from_external(&candidate, &versions)? {
-                return Ok(selected);
-            }
-        }
-    }
-    let supported =
-        matches!(platform, "darwin" | "linux" | "win32") && matches!(arch, "x64" | "arm64");
-    Err(if supported {
-        "Antigravity ACP runtime is not installed. Install it in this environment's provider settings or set a custom ACP executable path. The Antigravity app, IDE, and CLI are separate installations.".into()
-    } else {
-        format!("Google does not publish an Antigravity runtime for {platform}-{arch}. Use a supported environment or a custom executable.")
-    })
+    resolve_for_check(base, binary_path, env, manifest)
+        .await
+        .map(|resolved| resolved.executable)
 }
 
 /// `resolveAntigravityInstanceDirectories(...).profile`.

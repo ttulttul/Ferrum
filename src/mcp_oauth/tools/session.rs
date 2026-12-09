@@ -74,6 +74,7 @@ pub(super) fn tool_search<S: McpHost>(
     caller: &Caller,
     a: &Value,
     mode: ToolExposureMode,
+    forge: bool,
 ) -> Outcome {
     let scope = thread_scope(caller)?;
     let query = required(a, "query")?.to_lowercase();
@@ -94,6 +95,7 @@ pub(super) fn tool_search<S: McpHost>(
             let name = tool["name"].as_str().unwrap_or_default();
             name != "tool_search"
                 && name != "tool_call"
+                && (forge || listed != "hiddenWithoutForge")
                 && visible_to(host, &caller.granted, listed)
         })
         .map(|(tool, _)| tool)

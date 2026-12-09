@@ -1055,7 +1055,7 @@ impl Session {
             self.sink.send(ProviderEvent::SteerUpdated {
                 message_id: message_id.to_owned(),
                 status: "completed".into(),
-                untaken: false,
+                untaken: true,
                 unread_notice_after: None,
             });
         }
@@ -1273,7 +1273,7 @@ impl Session {
                         self.sink.send(ProviderEvent::SteerUpdated {
                             message_id,
                             status: "completed".into(),
-                            untaken: false,
+                            untaken: true,
                             unread_notice_after: None,
                         });
                     }

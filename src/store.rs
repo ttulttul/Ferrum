@@ -843,7 +843,12 @@ impl Store {
             }
             Event::RunQueued { message, run } => {
                 if let Some(thread) = self.threads.get_mut(&run.thread_id) {
-                    thread.messages.push(message.clone());
+                    if let Some(existing) = thread.messages.iter_mut().find(|m| m.id == message.id)
+                    {
+                        *existing = message.clone();
+                    } else {
+                        thread.messages.push(message.clone());
+                    }
                     thread.status = if run.status == "preparing" {
                         "preparing"
                     } else {
