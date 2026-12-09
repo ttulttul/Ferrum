@@ -227,6 +227,21 @@ pub(crate) fn list_with(
         if driver == "muse" && enabled && denied.is_none() {
             row["slashCommands"] = json!([{"name": "compact", "description": "Summarize the conversation and reduce context usage"}]);
         }
+        if matches!(driver, "codex" | "claudeAgent") {
+            let binary = config["binaryPath"].as_str().unwrap_or("").trim();
+            let default_bin = if driver == "codex" { "codex" } else { "claude" };
+            row["setup"] = json!({
+                "canAuthenticate": true,
+                "canInstall": binary.is_empty() || binary == default_bin,
+            });
+        }
+        if driver == "antigravity" {
+            let binary = config["binaryPath"].as_str().unwrap_or("").trim();
+            row["setup"] = json!({
+                "canAuthenticate": true,
+                "canInstall": binary.is_empty(),
+            });
+        }
         if driver == "cursor" {
             // `stampSnapshot`: a configured CURSOR_API_KEY (the instance's own,
             // else the server's) rules out a browser sign-in.

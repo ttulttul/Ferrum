@@ -507,6 +507,8 @@ pub(super) const MODE_LIMIT_HEADER: &str = "t3-mode-limit";
 pub(super) enum Refusal {
     /// A domain error rendered as its message by the reference toolkit.
     Text(String),
+    /// A tagged domain error rendered as its message with `_meta["website.effect/toolError"]`.
+    Tagged(&'static str, String),
     /// A JSON-RPC error: unknown tool or malformed arguments.
     Rpc(i32, String),
     /// A tool failure the agent reads (`OrchestratorMcpFailure`).
@@ -1111,7 +1113,12 @@ async fn call_tool<S: McpHost>(
         "preview_status" => agent_tools::preview_automation(host, caller, "status", args).await,
         "preview_dialog" => agent_tools::preview_automation(host, caller, "dialog", args).await,
         "preview_recording_start" => {
-            agent_tools::preview_automation(host, caller, "recordingStart", args).await
+            let mut result =
+                agent_tools::preview_automation(host, caller, "recordingStart", args).await?;
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("maxSizeBytes".to_owned(), json!(52_428_800));
+            }
+            Ok(result)
         }
         "preview_recording_stop" => agent_tools::preview_recording_stop(host, caller, args).await,
         "preview_act" => agent_tools::preview_automation(host, caller, "act", args).await,

@@ -1274,7 +1274,9 @@ mod tests {
             .unwrap_or_else(|e| match e {
                 Refusal::Failure(c, m) => panic!("matching provider failed: {c}: {m}"),
                 Refusal::Rpc(c, m) => panic!("matching provider rpc error: {c}: {m}"),
-                Refusal::Text(m) => panic!("matching provider text error: {m}"),
+                Refusal::Text(m) | Refusal::Tagged(_, m) => {
+                    panic!("matching provider text error: {m}")
+                }
             });
         assert_eq!(ok["state"], "proposed");
         let store = state.store.read().await;

@@ -1820,6 +1820,7 @@ impl ControlPlane {
             "threadSnapshotPagination",
             "threadFind",
             "threadFindProgressive",
+            "threadFindServerSkills",
             "secretProviderSettings",
             "secretReferences",
             "secretRequestReferences",
