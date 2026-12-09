@@ -241,6 +241,11 @@ const SERVED: &[&str] = &[
     "device_open",
     "device_screenshot",
     "device_close",
+    // Thread handoff and MCP server configuration (v0.1.15).
+    "t3_thread_handoff",
+    "t3_thread_import",
+    "t3_mcp_servers_read",
+    "t3_mcp_server_update",
 ];
 
 #[cfg(feature = "native")]
@@ -359,6 +364,7 @@ pub(super) async fn thread_has_forge<S: McpHost>(host: &S, granted: &McpAccess) 
 fn visible_to<S: McpHost>(host: &S, granted: &McpAccess, listed: &str) -> bool {
     match listed {
         LINKS_ONLY => host.linked_environments_enabled(),
+        "linkedCallersOnly" => granted.peer_link,
         "hiddenFromOutsideClients" => granted.thread.is_some(),
         // `hiddenWhileFeedbackOff`: listed while agent feedback is on.
         "hiddenWhileFeedbackOff" => host.settings()["agentFeedback"]["mode"]
@@ -3059,10 +3065,9 @@ pub(super) async fn forward<S: McpHost>(
     args: &Value,
     target: &str,
 ) -> Outcome {
-    if !matches!(name, "t3_mcp_servers_read" | "t3_mcp_server_update")
-        && !TOOLS
-            .as_array()
-            .is_some_and(|tools| tools.iter().any(|t| t["name"] == name))
+    if !TOOLS
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|t| t["name"] == name))
     {
         return Err(Refusal::Rpc(-32602, format!("Tool '{name}' not found")));
     }
@@ -3625,6 +3630,7 @@ mod sender_tests {
                     Some(
                         "everyone"
                             | LINKS_ONLY
+                            | "linkedCallersOnly"
                             | "hiddenFromOutsideClients"
                             | "hiddenFromSubagents"
                             | "hiddenWithoutForge"
