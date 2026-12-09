@@ -1332,6 +1332,9 @@ impl Thread {
                 .collect();
         }
         let mut app = ordered(APP_FIELDS, &row);
+        if let Some(handoff) = row.get("handoff").filter(|v| v.is_object()) {
+            app["handoff"] = handoff.clone();
+        }
         if let Some(id) = self.provider_thread_id() {
             app["activeProviderThreadId"] = json!(id);
         }
@@ -1767,7 +1770,13 @@ fn stored_projection_owned(
     let mut projection = stored;
     // The thread's fields in the contract's order, as the reference encodes
     // it; a change made here adds its fields at the end of the stored record.
-    let thread = ordered(APP_FIELDS, &projection["thread"]);
+    let mut thread = ordered(APP_FIELDS, &projection["thread"]);
+    if let Some(handoff) = projection["thread"]
+        .get("handoff")
+        .filter(|v| v.is_object())
+    {
+        thread["handoff"] = handoff.clone();
+    }
     projection["thread"] = thread;
     sort_messages_by_turn_item_order(&mut projection, message_ordinals);
     if wire {

@@ -1,0 +1,2770 @@
+//! Thread handoff across linked environments, workspace moves, and HTML
+//! preview theme subscriptions for T3 Code v0.1.15 parity.
+//!
+//! Platform-neutral types and validation compile on both native and `workers`
+//! (wasm32) builds; native RPC handlers and git bundle helpers are gated behind
+//! `#[cfg(feature = "native")]`.
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, LazyLock, Mutex,
+};
+
+/// Refusal message when a thread arrived over a limited (non-full-access) link
+/// and has not yet been adopted by a user on this environment.
+pub(crate) const STILL_FENCED: &str =
+    "This thread arrived over a limited link. Its user here makes it a normal thread before it can move on.";
+
+/// Refusal message when background subagents are still active in the thread.
+pub(crate) const SUBAGENTS_STILL_WORK: &str =
+    "Background subagents are still working in this thread. Move it once they finish, or stop them.";
+
+/// Default continuation prompt when moving a thread with git work.
+pub(crate) const DEFAULT_CONTINUATION: &str =
+    "This thread was just moved here from another machine, with its conversation and its uncommitted work. Continue where it left off.";
+
+/// Default continuation prompt when moving a conversation without git work.
+#[cfg(feature = "native")]
+const CONVERSATION_ONLY_CONTINUATION: &str =
+    "This thread was moved here with its conversation. Continue where it left off.";
+
+/// `OrchestrationV2ThreadHandoff` in the reference contracts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum OrchestrationV2ThreadHandoff {
+    #[serde(rename_all = "camelCase")]
+    Pending {
+        handoff_id: String,
+        environment_id: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuation_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accepted_at: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Departing {
+        handoff_id: String,
+        environment_id: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continuation_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirming_import: Option<bool>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Departed {
+        handoff_id: String,
+        environment_id: String,
+        label: String,
+        thread_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Failed {
+        handoff_id: String,
+        environment_id: String,
+        label: String,
+        last_error: String,
+    },
+}
+
+/// `ThreadHandoffError` in the reference contracts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ThreadHandoffError {
+    pub reason: &'static str,
+    pub message: String,
+}
+
+impl ThreadHandoffError {
+    pub(crate) fn new(reason: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            reason,
+            message: message.into(),
+        }
+    }
+    pub(crate) fn not_found() -> Self {
+        Self::new("not_found", "The thread was not found.")
+    }
+    pub(crate) fn to_json(&self) -> Value {
+        json!({
+            "_tag": "ThreadHandoffError",
+            "reason": self.reason,
+            "message": self.message,
+        })
+    }
+}
+
+/// `linkOriginIsFenced`: a thread that arrived over a link below full-access
+/// stays fenced until adopted by a user on this machine.
+pub(crate) fn link_origin_is_fenced(origin: &Value) -> bool {
+    origin.is_object()
+        && origin["access"].as_str() != Some("full-access")
+        && origin["adopted"] != true
+}
+
+/// `isMovedThreadId`: whether `thread_id` was created by importing a moved thread.
+pub(crate) fn is_moved_thread_id(thread_id: &str) -> bool {
+    thread_id.starts_with("thread:import:")
+}
+
+/// `threadMoveMessageId`: deterministic continuation message id for an imported thread.
+pub(crate) fn thread_move_message_id(thread_id: &str) -> String {
+    format!("{thread_id}:continue")
+}
+
+/// Deterministic thread id for an import (`ThreadImportService.importedThreadId`).
+pub(crate) fn imported_thread_id(
+    source_environment_id: &str,
+    source_thread_id: &str,
+    handoff_id: &str,
+) -> String {
+    let digest = Sha256::digest(
+        format!("{source_environment_id}\n{source_thread_id}\n{handoff_id}").as_bytes(),
+    );
+    let encoded = hex::encode(digest);
+    format!("thread:import:{}", &encoded[..32])
+}
+
+/// `HtmlPreviewTheme` in the reference contracts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HtmlPreviewTheme {
+    pub appearance: String,
+    pub colors: HashMap<String, String>,
+}
+
+/// Validates `{ threadId, theme }` for `subscribeHtmlPreviewTheme`.
+pub(crate) fn validate_preview_theme_payload(
+    params: &Value,
+) -> Result<(String, HtmlPreviewTheme), String> {
+    let thread_id = match params.get("threadId") {
+        None => return Err("Missing key\n  at [\"threadId\"]".into()),
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+        Some(_) => return Err("Expected a non-blank string\n  at [\"threadId\"]".into()),
+    };
+    let Some(theme_obj) = params.get("theme").and_then(Value::as_object) else {
+        return Err(if params.get("theme").is_none() {
+            "Missing key\n  at [\"theme\"]".into()
+        } else {
+            "Expected object\n  at [\"theme\"]".into()
+        });
+    };
+    let appearance = match theme_obj.get("appearance").and_then(Value::as_str) {
+        Some(a @ ("dark" | "light")) => a.to_owned(),
+        _ => {
+            return Err("Expected \"dark\" | \"light\"\n  at [\"theme\"][\"appearance\"]".into());
+        }
+    };
+    let Some(colors_obj) = theme_obj.get("colors").and_then(Value::as_object) else {
+        return Err(if theme_obj.get("colors").is_none() {
+            "Missing key\n  at [\"theme\"][\"colors\"]".into()
+        } else {
+            "Expected object\n  at [\"theme\"][\"colors\"]".into()
+        });
+    };
+    if colors_obj.len() > 48 {
+        return Err("Expected at most 48 theme colors\n  at [\"theme\"][\"colors\"]".into());
+    }
+    static KEY_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^--[a-z0-9-]{1,40}$").expect("regex"));
+    static COLOR_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)^(?:#[\da-f]{3,8}|[a-z]+|(?:rgba?|hsla?|oklch|oklab|lch|lab|hwb|color)\([a-z\d.,%+ /-]+\))$",
+        )
+        .expect("regex")
+    });
+    let mut colors = HashMap::with_capacity(colors_obj.len());
+    for (key, value) in colors_obj {
+        if !KEY_RE.is_match(key) {
+            return Err(format!(
+                "Expected a CSS custom property name\n  at [\"theme\"][\"colors\"][{key:?}]"
+            ));
+        }
+        let Some(color) = value.as_str() else {
+            return Err(format!(
+                "Expected string\n  at [\"theme\"][\"colors\"][{key:?}]"
+            ));
+        };
+        if color.len() > 96 || !COLOR_RE.is_match(color) {
+            return Err(format!(
+                "Expected a valid CSS color\n  at [\"theme\"][\"colors\"][{key:?}]"
+            ));
+        }
+        colors.insert(key.clone(), color.to_owned());
+    }
+    Ok((thread_id, HtmlPreviewTheme { appearance, colors }))
+}
+
+/// Active viewer preview themes per thread (`ThreadViewers.previewThemes`).
+/// Removing the newest viewer restores the previous viewer's palette.
+#[derive(Default)]
+pub(crate) struct PreviewThemes {
+    next_id: AtomicU64,
+    active: Mutex<HashMap<String, Vec<(u64, HtmlPreviewTheme)>>>,
+}
+
+impl PreviewThemes {
+    pub(crate) fn watch(
+        self: &Arc<Self>,
+        thread_id: String,
+        theme: HtmlPreviewTheme,
+    ) -> PreviewThemeGuard {
+        let token = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.active
+            .lock()
+            .expect("preview themes lock")
+            .entry(thread_id.clone())
+            .or_default()
+            .push((token, theme));
+        PreviewThemeGuard {
+            registry: self.clone(),
+            thread_id,
+            token,
+        }
+    }
+
+    pub(crate) fn current(&self, thread_id: &str) -> Option<HtmlPreviewTheme> {
+        self.active
+            .lock()
+            .expect("preview themes lock")
+            .get(thread_id)
+            .and_then(|entries| entries.last().map(|(_, theme)| theme.clone()))
+    }
+}
+
+/// Drops a viewer's theme entry when its `subscribeHtmlPreviewTheme` stream ends.
+pub(crate) struct PreviewThemeGuard {
+    registry: Arc<PreviewThemes>,
+    thread_id: String,
+    token: u64,
+}
+
+impl Drop for PreviewThemeGuard {
+    fn drop(&mut self) {
+        let mut guard = self.registry.active.lock().expect("preview themes lock");
+        if let Some(entries) = guard.get_mut(&self.thread_id) {
+            entries.retain(|(id, _)| *id != self.token);
+            if entries.is_empty() {
+                guard.remove(&self.thread_id);
+            }
+        }
+    }
+}
+
+/// `ThreadWorkspaceDestination` in the reference contracts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WorkspaceDestination {
+    Project { project_id: String },
+    Scratch,
+    Directory { path: String },
+    ProjectDirectory { path: String },
+}
+
+pub(crate) fn parse_workspace_destination(
+    params: &Value,
+) -> Result<(String, WorkspaceDestination), String> {
+    let thread_id = match params.get("threadId") {
+        None => return Err("Missing key\n  at [\"threadId\"]".into()),
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+        Some(_) => return Err("Expected a non-blank string\n  at [\"threadId\"]".into()),
+    };
+    let Some(target) = params.get("target").and_then(Value::as_object) else {
+        return Err(if params.get("target").is_none() {
+            "Missing key\n  at [\"target\"]".into()
+        } else {
+            "Expected object\n  at [\"target\"]".into()
+        });
+    };
+    let kind = target.get("type").and_then(Value::as_str);
+    let destination = match kind {
+        Some("scratch") => WorkspaceDestination::Scratch,
+        Some("project") => match target.get("projectId").and_then(Value::as_str) {
+            Some(id) if !id.trim().is_empty() => WorkspaceDestination::Project {
+                project_id: id.trim().to_owned(),
+            },
+            _ => {
+                return Err("Expected a non-blank string\n  at [\"target\"][\"projectId\"]".into());
+            }
+        },
+        Some("directory") => match target.get("path").and_then(Value::as_str) {
+            Some(path) if !path.trim().is_empty() => WorkspaceDestination::Directory {
+                path: path.trim().to_owned(),
+            },
+            _ => return Err("Expected a non-blank string\n  at [\"target\"][\"path\"]".into()),
+        },
+        Some("project-directory") => match target.get("path").and_then(Value::as_str) {
+            Some(path) if !path.trim().is_empty() => WorkspaceDestination::ProjectDirectory {
+                path: path.trim().to_owned(),
+            },
+            _ => return Err("Expected a non-blank string\n  at [\"target\"][\"path\"]".into()),
+        },
+        _ => {
+            return Err(
+                "Expected { readonly \"type\": \"project\", ... } | { readonly \"type\": \"scratch\" } | { readonly \"type\": \"directory\", ... } | { readonly \"type\": \"project-directory\", ... }\n  at [\"target\"]"
+                    .into(),
+            );
+        }
+    };
+    Ok((thread_id, destination))
+}
+
+/// In-memory coordination state for in-flight handoffs and workspace moves.
+#[derive(Default)]
+pub(crate) struct HandoffRuntime {
+    departing: Mutex<HashSet<String>>,
+    recovering: Mutex<HashMap<String, String>>,
+    workspace_moves: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl HandoffRuntime {
+    pub(crate) fn workspace_lock(&self, thread_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.workspace_moves
+            .lock()
+            .expect("workspace moves lock")
+            .entry(thread_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+}
+
+#[cfg(feature = "native")]
+mod native {
+    use super::*;
+    use crate::rpc_protocol::Reply;
+    use crate::{dispatch_orchestration_command, AppState};
+    use std::path::{Path, PathBuf};
+
+    const MAX_HANDOFF_BUNDLE_BYTES: u64 = 50 * 1024 * 1024;
+    const RUNTIME_MODES: [&str; 4] = [
+        "approval-required",
+        "auto-accept-edits",
+        "auto",
+        "full-access",
+    ];
+
+    fn runtime_mode_rank(mode: &str) -> Option<usize> {
+        RUNTIME_MODES.iter().position(|m| *m == mode)
+    }
+
+    fn req_str(params: &Value, key: &str) -> Result<String, String> {
+        match params.get(key) {
+            None => Err(format!("Missing key\n  at [{key:?}]")),
+            Some(Value::String(s)) if !s.trim().is_empty() => Ok(s.trim().to_owned()),
+            Some(_) => Err(format!("Expected a non-blank string\n  at [{key:?}]")),
+        }
+    }
+
+    fn opt_str(params: &Value, key: &str) -> Result<Option<String>, String> {
+        match params.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.trim().to_owned())),
+            Some(_) => Err(format!("Expected a non-blank string\n  at [{key:?}]")),
+        }
+    }
+
+    fn fail_handoff(err: ThreadHandoffError) -> Reply {
+        Reply::Failure(json!({"_tag": "Fail", "error": err.to_json()}))
+    }
+
+    fn fail_workspace(message: impl Into<String>) -> Reply {
+        let message = message.into();
+        Reply::Failure(json!({
+            "_tag": "Fail",
+            "error": {
+                "_tag": "OrchestrationDispatchCommandError",
+                "message": message,
+            }
+        }))
+    }
+
+    fn dispatch_error_message(error: &Value, fallback: &str) -> String {
+        error
+            .get("cause")
+            .and_then(|c| {
+                c.get("cause")
+                    .and_then(Value::as_str)
+                    .or_else(|| c.get("message").and_then(Value::as_str))
+            })
+            .or_else(|| error.get("message").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback)
+            .to_owned()
+    }
+
+    fn expand_home_path(raw: &str) -> PathBuf {
+        if raw == "~" || raw.starts_with("~/") {
+            if let Ok(home) = std::env::var("HOME") {
+                if raw == "~" {
+                    return PathBuf::from(home);
+                }
+                return PathBuf::from(home).join(&raw[2..]);
+            }
+        }
+        PathBuf::from(raw)
+    }
+
+    fn mode_within_link(state: &AppState, environment_id: &str, mode: &str) -> String {
+        let Ok(Some(link)) = state.peer_links.get(environment_id) else {
+            return mode.to_owned();
+        };
+        if link.access == "read-only" {
+            return mode.to_owned();
+        }
+        match (runtime_mode_rank(mode), runtime_mode_rank(&link.access)) {
+            (Some(a), Some(b)) if a > b => link.access,
+            _ => mode.to_owned(),
+        }
+    }
+
+    fn sender_header(state: &AppState, thread_id: &str, title: &str) -> String {
+        json!({
+            "environmentId": state.environment_id,
+            "threadId": thread_id,
+            "title": title,
+        })
+        .to_string()
+    }
+
+    fn thread_limit(row: &Value) -> String {
+        let rt = row["runtimeMode"].as_str().unwrap_or("full-access");
+        let im = row["interactionMode"].as_str().unwrap_or("default");
+        format!("{rt}/{im}")
+    }
+
+    struct RemoteProjectMatch {
+        project_id: Option<String>,
+        reason: Option<String>,
+        project_selection_required: Option<bool>,
+        project_choices: Option<Vec<Value>>,
+    }
+
+    async fn inspect_remote_project(
+        state: &AppState,
+        thread_id: &str,
+        thread_title: &str,
+        thread_row: &Value,
+        environment_id: &str,
+        local_workspace_root: Option<&str>,
+    ) -> Result<RemoteProjectMatch, ThreadHandoffError> {
+        let key = local_workspace_root
+            .and_then(crate::repository_identity::resolve)
+            .and_then(|id| id["canonicalKey"].as_str().map(str::to_owned));
+        let Some(key) = key else {
+            return Ok(RemoteProjectMatch {
+                project_id: None,
+                reason: Some("Choose the destination project for this thread.".into()),
+                project_selection_required: Some(true),
+                project_choices: None,
+            });
+        };
+        let limit = thread_limit(thread_row);
+        let sender = sender_header(state, thread_id, thread_title);
+        let mut matches_by_id: HashMap<String, Value> = HashMap::new();
+        let mut cursor: Option<u64> = Some(0);
+        while let Some(c) = cursor {
+            let page = state
+                .peer_mcp
+                .call(
+                    &state.peer_links,
+                    environment_id,
+                    "t3_project_list",
+                    json!({ "limit": 100, "cursor": c }),
+                    &limit,
+                    Some(&sender),
+                )
+                .await
+                .map_err(|(_, message)| ThreadHandoffError::new("failed", message))?;
+            for project in page["projects"].as_array().into_iter().flatten() {
+                if project["repositoryIdentity"]["canonicalKey"].as_str() == Some(key.as_str()) {
+                    if let Some(id) = project["id"].as_str() {
+                        matches_by_id.insert(
+                            id.to_owned(),
+                            json!({
+                                "id": id,
+                                "title": project["title"],
+                                "workspaceRoot": project["workspaceRoot"],
+                            }),
+                        );
+                    }
+                }
+            }
+            cursor = page["nextCursor"].as_u64();
+        }
+        let mut matches: Vec<Value> = matches_by_id.into_values().collect();
+        matches.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+        if matches.len() == 1 {
+            return Ok(RemoteProjectMatch {
+                project_id: matches[0]["id"].as_str().map(str::to_owned),
+                reason: None,
+                project_selection_required: None,
+                project_choices: None,
+            });
+        }
+        if matches.is_empty() {
+            Ok(RemoteProjectMatch {
+                project_id: None,
+                reason: Some(format!(
+                    "No project there has this repository ({key}). Add it there first."
+                )),
+                project_selection_required: Some(true),
+                project_choices: None,
+            })
+        } else {
+            let titles: Vec<&str> = matches.iter().filter_map(|p| p["title"].as_str()).collect();
+            Ok(RemoteProjectMatch {
+                project_id: None,
+                reason: Some(format!(
+                    "Several projects there have this repository; pick one: {}.",
+                    titles.join(", ")
+                )),
+                project_selection_required: Some(true),
+                project_choices: Some(matches),
+            })
+        }
+    }
+
+    async fn resolve_remote_project(
+        state: &AppState,
+        thread_id: &str,
+        thread_title: &str,
+        thread_row: &Value,
+        environment_id: &str,
+        local_workspace_root: Option<&str>,
+        requested: Option<&str>,
+    ) -> Result<String, ThreadHandoffError> {
+        if let Some(requested) = requested {
+            return Ok(requested.to_owned());
+        }
+        let found = inspect_remote_project(
+            state,
+            thread_id,
+            thread_title,
+            thread_row,
+            environment_id,
+            local_workspace_root,
+        )
+        .await?;
+        if let Some(project_id) = found.project_id {
+            return Ok(project_id);
+        }
+        Err(ThreadHandoffError::new(
+            "project_required",
+            found
+                .reason
+                .unwrap_or_else(|| "Choose the destination project for this thread.".into()),
+        ))
+    }
+
+    async fn set_handoff(
+        state: &Arc<AppState>,
+        thread_id: &str,
+        expected: Option<&str>,
+        handoff: Option<&OrchestrationV2ThreadHandoff>,
+        step: &str,
+        clearing: Option<&str>,
+        accept_request_id: Option<&str>,
+    ) -> Result<(), ThreadHandoffError> {
+        let handoff_val = match handoff {
+            Some(h) => serde_json::to_value(h)
+                .map_err(|e| ThreadHandoffError::new("failed", e.to_string()))?,
+            None => Value::Null,
+        };
+        let id_part = handoff_val["handoffId"]
+            .as_str()
+            .or(clearing)
+            .unwrap_or("clear");
+        let mut command = json!({
+            "type": "thread.handoff.update",
+            "commandId": format!("command:handoff:{thread_id}:{id_part}:{step}"),
+            "threadId": thread_id,
+            "expected": expected,
+            "handoff": handoff_val,
+        });
+        if let Some(request_id) = accept_request_id {
+            command["acceptRequestId"] = json!(request_id);
+        }
+        dispatch_orchestration_command(state.clone(), command)
+            .await
+            .map(|_| ())
+            .map_err(|error| {
+                ThreadHandoffError::new(
+                    "refused",
+                    dispatch_error_message(&error, "Could not update thread handoff state."),
+                )
+            })
+    }
+
+    async fn close_open_handoff_requests(state: &Arc<AppState>, thread_id: &str) {
+        let pending: Vec<Value> = {
+            let store = state.store.read().await;
+            store
+                .threads
+                .get(thread_id)
+                .map(|t| {
+                    t.link_requests
+                        .iter()
+                        .filter(|c| {
+                            c["type"] == "handoff_request" && c["handoffStatus"] == "pending"
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for card in pending {
+            let Some(card_id) = card["id"].as_str() else {
+                continue;
+            };
+            let command = json!({
+                "type": "handoff_request.record",
+                "commandId": format!("handoff-request:{card_id}:cancelled"),
+                "threadId": thread_id,
+                "runId": card["runId"],
+                "nodeId": card["nodeId"],
+                "turnItemId": card_id,
+                "handoffStatus": "cancelled",
+            });
+            let _ = dispatch_orchestration_command(state.clone(), command).await;
+        }
+    }
+
+    fn subagents_still_work(thread: &crate::Thread) -> bool {
+        let shell = thread.shell();
+        shell["pendingBackgroundTasks"]
+            .as_array()
+            .is_some_and(|tasks| tasks.iter().any(|t| t["kind"] == "subagent"))
+    }
+
+    fn is_busy_run(run: &crate::Run) -> bool {
+        matches!(
+            run.status.as_str(),
+            "running" | "starting" | "waiting" | "queued" | "preparing"
+        )
+    }
+
+    fn is_live_run(run: &crate::Run) -> bool {
+        matches!(
+            run.status.as_str(),
+            "running" | "starting" | "waiting" | "preparing"
+        )
+    }
+
+    /// Collects the conversation messages to transfer (up to 2,000 messages and
+    /// 4 MiB, newest kept, returned chronologically).
+    fn collect_conversation(thread: &crate::Thread) -> Vec<Value> {
+        let projection = thread.projection();
+        let Some(messages) = projection["messages"].as_array() else {
+            return Vec::new();
+        };
+        let mut kept = Vec::new();
+        let mut bytes: usize = 0;
+        for msg in messages.iter().rev() {
+            if kept.len() >= 2_000 {
+                break;
+            }
+            let role = msg["role"].as_str().unwrap_or_default();
+            if !matches!(role, "user" | "assistant") {
+                continue;
+            }
+            if msg["streaming"] == true
+                || !msg["notification"].is_null()
+                || !msg["delegatedCompletion"].is_null()
+            {
+                continue;
+            }
+            let text = msg["text"].as_str().unwrap_or_default();
+            if text.trim().is_empty() {
+                continue;
+            }
+            let truncated: String = text.chars().take(200_000).collect();
+            let created_at = msg["createdAt"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| crate::thread_projection::iso(crate::now()));
+            let imported = json!({
+                "role": role,
+                "text": truncated,
+                "createdAt": created_at,
+            });
+            bytes += imported.to_string().len() + 1;
+            if bytes > 4 * 1024 * 1024 {
+                break;
+            }
+            kept.push(imported);
+        }
+        kept.reverse();
+        kept
+    }
+
+    struct PackedBundle {
+        bundle_path: PathBuf,
+        bundle_bytes: u64,
+        branch: Option<String>,
+        tip: String,
+        snapshot: String,
+    }
+
+    fn git_output(cwd: &Path, args: &[&str]) -> Result<String, String> {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
+            .env("GIT_LFS_SKIP_SMUDGE", "1")
+            .output()
+            .map_err(|e| format!("git failed: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(if stderr.is_empty() {
+                format!("git {} failed", args.first().copied().unwrap_or_default())
+            } else {
+                stderr
+            });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    fn pack_git_bundle(
+        cwd: &Path,
+        handoff_id: &str,
+        out_dir: &Path,
+    ) -> Result<PackedBundle, String> {
+        let tip = git_output(cwd, &["rev-parse", "--verify", "HEAD"])
+            .map_err(|_| format!("{} is not a git checkout with a commit.", cwd.display()))?;
+        let branch = git_output(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
+
+        // Create a temporary snapshot commit capturing tracked + untracked changes if dirty.
+        let status = git_output(cwd, &["status", "--porcelain"]).unwrap_or_default();
+        let snapshot = if status.is_empty() {
+            tip.clone()
+        } else {
+            let tmp_index = out_dir.join("index");
+            let git_dir = PathBuf::from(git_output(cwd, &["rev-parse", "--git-dir"])?);
+            let abs_git_dir = if git_dir.is_absolute() {
+                git_dir
+            } else {
+                cwd.join(git_dir)
+            };
+            let existing_index = abs_git_dir.join("index");
+            if existing_index.is_file() {
+                let _ = std::fs::copy(&existing_index, &tmp_index);
+            }
+            let add = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(["add", "-A"])
+                .env("GIT_INDEX_FILE", &tmp_index)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .map_err(|e| format!("git add failed: {e}"))?;
+            if !add.status.success() {
+                return Err(String::from_utf8_lossy(&add.stderr).trim().to_owned());
+            }
+            let tree_out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(["write-tree"])
+                .env("GIT_INDEX_FILE", &tmp_index)
+                .output()
+                .map_err(|e| format!("git write-tree failed: {e}"))?;
+            if !tree_out.status.success() {
+                return Err(String::from_utf8_lossy(&tree_out.stderr).trim().to_owned());
+            }
+            let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_owned();
+            let commit_out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args([
+                    "commit-tree",
+                    &tree,
+                    "-p",
+                    &tip,
+                    "-m",
+                    &format!("t3-handoff-snapshot:{handoff_id}"),
+                ])
+                .env("GIT_AUTHOR_NAME", "T3 Code")
+                .env("GIT_AUTHOR_EMAIL", "handoff@t3.codes")
+                .env("GIT_COMMITTER_NAME", "T3 Code")
+                .env("GIT_COMMITTER_EMAIL", "handoff@t3.codes")
+                .output()
+                .map_err(|e| format!("git commit-tree failed: {e}"))?;
+            if !commit_out.status.success() {
+                return Err(String::from_utf8_lossy(&commit_out.stderr)
+                    .trim()
+                    .to_owned());
+            }
+            String::from_utf8_lossy(&commit_out.stdout)
+                .trim()
+                .to_owned()
+        };
+
+        let ref_name = format!("refs/t3-handoff/{handoff_id}");
+        let _ = git_output(cwd, &["update-ref", &ref_name, &snapshot]);
+        let bundle_path = out_dir.join(format!("{handoff_id}.bundle"));
+        let bundle_result = git_output(
+            cwd,
+            &[
+                "bundle",
+                "create",
+                bundle_path.to_str().unwrap_or_default(),
+                &ref_name,
+            ],
+        );
+        let _ = git_output(cwd, &["update-ref", "-d", &ref_name]);
+        bundle_result?;
+
+        let bundle_bytes = std::fs::metadata(&bundle_path)
+            .map_err(|e| format!("The bundle could not be read: {e}"))?
+            .len();
+        if bundle_bytes > MAX_HANDOFF_BUNDLE_BYTES {
+            let mib = bundle_bytes.div_ceil(1024 * 1024);
+            let max_mib = MAX_HANDOFF_BUNDLE_BYTES / 1024 / 1024;
+            return Err(format!(
+                "The unpushed work is {mib} MiB, over the {max_mib} MiB a handoff carries. Push the branch, then hand off again."
+            ));
+        }
+
+        Ok(PackedBundle {
+            bundle_path,
+            bundle_bytes,
+            branch,
+            tip,
+            snapshot,
+        })
+    }
+
+    async fn upload_bundle(
+        state: &AppState,
+        environment_id: &str,
+        limit: &str,
+        sender: &str,
+        packed: &PackedBundle,
+    ) -> Result<String, ThreadHandoffError> {
+        let name = format!(
+            "{}.bundle",
+            packed.snapshot.get(..12).unwrap_or(&packed.snapshot)
+        );
+        let prepared = state
+            .peer_mcp
+            .call(
+                &state.peer_links,
+                environment_id,
+                "t3_attachment_prepare_upload",
+                json!({
+                    "upload": {
+                        "type": "file",
+                        "name": name,
+                        "mimeType": "application/x-git-bundle",
+                        "sizeBytes": packed.bundle_bytes,
+                    }
+                }),
+                limit,
+                Some(sender),
+            )
+            .await
+            .map_err(|(_, msg)| ThreadHandoffError::new("failed", msg))?;
+        let resolved = state
+            .peer_links
+            .resolve(environment_id)
+            .await
+            .map_err(|e| ThreadHandoffError::new("failed", e.message))?;
+        let relative_url = prepared["relativeUrl"]
+            .as_str()
+            .ok_or_else(|| ThreadHandoffError::new("failed", "Upload URL was missing."))?;
+        let attachment_id = prepared["attachmentId"]
+            .as_str()
+            .ok_or_else(|| ThreadHandoffError::new("failed", "Upload attachmentId was missing."))?
+            .to_owned();
+        let bytes = tokio::fs::read(&packed.bundle_path)
+            .await
+            .map_err(|_| ThreadHandoffError::new("failed", "The bundle could not be read."))?;
+        let response = state
+            .peer_links
+            .http()
+            .post(format!("{}{}", resolved.url, relative_url))
+            .header("content-type", "application/x-git-bundle")
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|_| {
+                ThreadHandoffError::new(
+                    "failed",
+                    "The linked environment stopped answering mid-upload.",
+                )
+            })?;
+        if response.status().as_u16() != 204 {
+            let status = response.status().as_u16();
+            let detail = response.text().await.unwrap_or_default();
+            let detail = detail.trim();
+            let suffix = if detail.is_empty() {
+                ".".to_owned()
+            } else {
+                format!(": {}", detail.chars().take(300).collect::<String>())
+            };
+            return Err(ThreadHandoffError::new(
+                "failed",
+                format!("The linked environment refused the upload (HTTP {status}){suffix}"),
+            ));
+        }
+        Ok(attachment_id)
+    }
+
+    struct DepartingHandoff {
+        handoff_id: String,
+        environment_id: String,
+        label: String,
+        project_id: Option<String>,
+        continuation_prompt: Option<String>,
+        confirming_import: bool,
+    }
+
+    async fn depart_once(
+        state: &Arc<AppState>,
+        thread_id: &str,
+        handoff: &DepartingHandoff,
+    ) -> Result<OrchestrationV2ThreadHandoff, ThreadHandoffError> {
+        let handoff_id = handoff.handoff_id.as_str();
+        let environment_id = handoff.environment_id.as_str();
+        let label = handoff.label.as_str();
+        let project_id_hint = handoff.project_id.as_deref();
+        let continuation_prompt = handoff.continuation_prompt.as_deref();
+        let confirming_import = handoff.confirming_import;
+        let stop_recovering = |state: &AppState| {
+            let mut rec = state.handoff.recovering.lock().expect("recovering lock");
+            if rec.get(thread_id).map(String::as_str) == Some(handoff_id) {
+                rec.remove(thread_id);
+            }
+        };
+        let mut uncertain = confirming_import;
+        if uncertain {
+            state
+                .handoff
+                .recovering
+                .lock()
+                .expect("recovering lock")
+                .insert(thread_id.to_owned(), handoff_id.to_owned());
+        }
+
+        let outcome: Result<Value, ThreadHandoffError> = async {
+            let (thread_title, thread_row, local_cwd, local_project_root, messages) = {
+                let store = state.store.read().await;
+                let thread = store
+                    .threads
+                    .get(thread_id)
+                    .ok_or_else(ThreadHandoffError::not_found)?;
+                let row = thread.stored_row();
+                let project_root = store
+                    .projects
+                    .get(&thread.project_id)
+                    .map(|p| p.path.clone());
+                let cwd = row["worktreePath"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| project_root.clone())
+                    .filter(|s| !s.is_empty());
+                let messages = collect_conversation(thread);
+                (thread.title.clone(), row, cwd, project_root, messages)
+            };
+
+            let project_id = resolve_remote_project(
+                state,
+                thread_id,
+                &thread_title,
+                &thread_row,
+                environment_id,
+                local_project_root.as_deref(),
+                project_id_hint,
+            )
+            .await?;
+
+            let limit = thread_limit(&thread_row);
+            let sender = sender_header(state, thread_id, &thread_title);
+
+            let temp_dir = tempfile::Builder::new()
+                .prefix("t3-handoff-")
+                .tempdir()
+                .map_err(|_| ThreadHandoffError::new("failed", "No temp space for the move."))?;
+
+            let packed = match local_cwd.as_deref() {
+                None => None,
+                Some(cwd) => {
+                    let cwd_path = PathBuf::from(cwd);
+                    let out_dir = temp_dir.path().to_path_buf();
+                    let hid = handoff_id.to_owned();
+                    let packed = tokio::task::spawn_blocking(move || {
+                        pack_git_bundle(&cwd_path, &hid, &out_dir)
+                    })
+                    .await
+                    .map_err(|e| ThreadHandoffError::new("failed", e.to_string()))?
+                    .map_err(|msg| ThreadHandoffError::new("refused", msg))?;
+                    Some(packed)
+                }
+            };
+
+            let attachment_id = match packed.as_ref() {
+                None => None,
+                Some(bundle) => {
+                    Some(upload_bundle(state, environment_id, &limit, &sender, bundle).await?)
+                }
+            };
+
+            let runtime_mode = mode_within_link(
+                state,
+                environment_id,
+                thread_row["runtimeMode"].as_str().unwrap_or("full-access"),
+            );
+            let mut import_args = json!({
+                "source": {
+                    "environmentId": state.environment_id,
+                    "threadId": thread_id,
+                    "handoffId": handoff_id,
+                },
+                "projectId": project_id,
+                "title": thread_title,
+                "modelSelection": thread_row["modelSelection"],
+                "runtimeMode": runtime_mode,
+                "interactionMode": thread_row["interactionMode"].as_str().unwrap_or("default"),
+                "messages": messages,
+                "continuationPrompt": continuation_prompt.unwrap_or(if packed.is_none() {
+                    CONVERSATION_ONLY_CONTINUATION
+                } else {
+                    DEFAULT_CONTINUATION
+                }),
+            });
+            if let (Some(packed), Some(attachment_id)) = (packed.as_ref(), attachment_id.as_ref()) {
+                import_args["bundle"] = json!({
+                    "attachmentId": attachment_id,
+                    "branch": packed.branch,
+                    "tip": packed.tip,
+                    "snapshot": packed.snapshot,
+                });
+            }
+
+            if !confirming_import {
+                let confirming = OrchestrationV2ThreadHandoff::Departing {
+                    handoff_id: handoff_id.to_owned(),
+                    environment_id: environment_id.to_owned(),
+                    label: label.to_owned(),
+                    project_id: Some(project_id.clone()),
+                    continuation_prompt: continuation_prompt.map(str::to_owned),
+                    confirming_import: Some(true),
+                };
+                set_handoff(
+                    state,
+                    thread_id,
+                    Some("departing"),
+                    Some(&confirming),
+                    "confirming-import",
+                    None,
+                    None,
+                )
+                .await?;
+                state
+                    .handoff
+                    .recovering
+                    .lock()
+                    .expect("recovering lock")
+                    .insert(thread_id.to_owned(), handoff_id.to_owned());
+            }
+
+            match state
+                .peer_mcp
+                .call(
+                    &state.peer_links,
+                    environment_id,
+                    "t3_thread_import",
+                    import_args.clone(),
+                    &limit,
+                    Some(&sender),
+                )
+                .await
+            {
+                Ok(reply) => Ok(reply),
+                Err((code, message)) if code != "orchestration_error" => {
+                    uncertain = false;
+                    Err(ThreadHandoffError::new("failed", message))
+                }
+                Err((_, message)) => {
+                    uncertain = true;
+                    state
+                        .peer_mcp
+                        .call(
+                            &state.peer_links,
+                            environment_id,
+                            "t3_thread_import",
+                            import_args,
+                            &limit,
+                            Some(&sender),
+                        )
+                        .await
+                        .map_err(|_| ThreadHandoffError::new("failed", message))
+                }
+            }
+        }
+        .await;
+
+        match outcome {
+            Err(err) => {
+                if uncertain {
+                    return Err(err);
+                }
+                let failed = OrchestrationV2ThreadHandoff::Failed {
+                    handoff_id: handoff_id.to_owned(),
+                    environment_id: environment_id.to_owned(),
+                    label: label.to_owned(),
+                    last_error: err.message.clone(),
+                };
+                let _ = set_handoff(
+                    state,
+                    thread_id,
+                    Some("departing"),
+                    Some(&failed),
+                    "failed",
+                    None,
+                    None,
+                )
+                .await;
+                stop_recovering(state);
+                Err(err)
+            }
+            Ok(reply) => {
+                let remote_thread_id = reply["threadId"].as_str().unwrap_or_default().to_owned();
+                let departed = OrchestrationV2ThreadHandoff::Departed {
+                    handoff_id: handoff_id.to_owned(),
+                    environment_id: environment_id.to_owned(),
+                    label: label.to_owned(),
+                    thread_id: remote_thread_id,
+                };
+                set_handoff(
+                    state,
+                    thread_id,
+                    Some("departing"),
+                    Some(&departed),
+                    "departed",
+                    None,
+                    None,
+                )
+                .await?;
+                stop_recovering(state);
+                Ok(departed)
+            }
+        }
+    }
+
+    async fn depart(
+        state: &Arc<AppState>,
+        thread_id: &str,
+    ) -> Result<Option<OrchestrationV2ThreadHandoff>, ThreadHandoffError> {
+        let current = {
+            let store = state.store.read().await;
+            let thread = store
+                .threads
+                .get(thread_id)
+                .filter(|t| t.stored_row()["deletedAt"].is_null())
+                .ok_or_else(ThreadHandoffError::not_found)?;
+            thread
+                .stored_row()
+                .get("handoff")
+                .cloned()
+                .filter(Value::is_object)
+                .and_then(|v| serde_json::from_value::<OrchestrationV2ThreadHandoff>(v).ok())
+        };
+        let Some(OrchestrationV2ThreadHandoff::Departing {
+            handoff_id,
+            environment_id,
+            label,
+            project_id,
+            continuation_prompt,
+            confirming_import,
+        }) = current
+        else {
+            state
+                .handoff
+                .recovering
+                .lock()
+                .expect("recovering lock")
+                .remove(thread_id);
+            return Ok(current);
+        };
+        {
+            let mut departing = state.handoff.departing.lock().expect("departing lock");
+            if !departing.insert(handoff_id.clone()) {
+                return Ok(None);
+            }
+        }
+        struct DepartGuard<'a>(&'a AppState, String);
+        impl Drop for DepartGuard<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .handoff
+                    .departing
+                    .lock()
+                    .expect("departing lock")
+                    .remove(&self.1);
+            }
+        }
+        let _guard = DepartGuard(state, handoff_id.clone());
+        let departed = depart_once(
+            state,
+            thread_id,
+            &DepartingHandoff {
+                handoff_id,
+                environment_id,
+                label,
+                project_id,
+                continuation_prompt,
+                confirming_import: confirming_import == Some(true),
+            },
+        )
+        .await?;
+        Ok(Some(departed))
+    }
+
+    /// Settles a thread's pending or departing move once its active turn ends.
+    pub(crate) async fn settle(state: Arc<AppState>, thread_id: String) {
+        let pending_info = {
+            let store = state.store.read().await;
+            let Some(thread) = store.threads.get(&thread_id) else {
+                return;
+            };
+            let row = thread.stored_row();
+            let Some(handoff_val) = row.get("handoff").filter(|v| v.is_object()) else {
+                return;
+            };
+            let Ok(handoff) =
+                serde_json::from_value::<OrchestrationV2ThreadHandoff>(handoff_val.clone())
+            else {
+                return;
+            };
+            match handoff {
+                OrchestrationV2ThreadHandoff::Pending {
+                    handoff_id,
+                    environment_id,
+                    label,
+                    project_id,
+                    continuation_prompt,
+                    accepted_at,
+                } => {
+                    if thread.runs.iter().any(is_live_run) {
+                        return;
+                    }
+                    let asked_ms = accepted_at
+                        .as_deref()
+                        .and_then(|s| {
+                            time::OffsetDateTime::parse(
+                                s,
+                                &time::format_description::well_known::Rfc3339,
+                            )
+                            .ok()
+                        })
+                        .map(|dt| (dt.unix_timestamp_nanos() / 1_000_000).max(0) as u64)
+                        .or_else(|| thread.runs.last().map(|r| r.started_at));
+                    let written_since = thread.messages.iter().any(|m| {
+                        m.role == "user" && asked_ms.is_some_and(|asked| m.created_at > asked)
+                    });
+                    let has_queued = thread.runs.iter().any(|r| r.status == "queued");
+                    let subagents_busy = subagents_still_work(thread);
+                    Some((
+                        handoff_id,
+                        environment_id,
+                        label,
+                        project_id,
+                        continuation_prompt,
+                        written_since || has_queued,
+                        subagents_busy,
+                    ))
+                }
+                OrchestrationV2ThreadHandoff::Departing { .. } => None,
+                _ => return,
+            }
+        };
+
+        if let Some((
+            handoff_id,
+            environment_id,
+            label,
+            project_id,
+            continuation_prompt,
+            cancelled_by_user,
+            subagents_busy,
+        )) = pending_info
+        {
+            if cancelled_by_user {
+                let _ = set_handoff(
+                    &state,
+                    &thread_id,
+                    Some("pending"),
+                    None,
+                    "cancel-by-user",
+                    Some(&handoff_id),
+                    None,
+                )
+                .await;
+                return;
+            }
+            if subagents_busy {
+                let failed = OrchestrationV2ThreadHandoff::Failed {
+                    handoff_id,
+                    environment_id,
+                    label,
+                    last_error: SUBAGENTS_STILL_WORK.into(),
+                };
+                let _ = set_handoff(
+                    &state,
+                    &thread_id,
+                    Some("pending"),
+                    Some(&failed),
+                    "failed",
+                    None,
+                    None,
+                )
+                .await;
+                return;
+            }
+            let moving = OrchestrationV2ThreadHandoff::Departing {
+                handoff_id,
+                environment_id,
+                label,
+                project_id,
+                continuation_prompt,
+                confirming_import: None,
+            };
+            if set_handoff(
+                &state,
+                &thread_id,
+                Some("pending"),
+                Some(&moving),
+                "departing",
+                None,
+                None,
+            )
+            .await
+            .is_err()
+            {
+                return;
+            }
+        }
+
+        let is_departing = {
+            let store = state.store.read().await;
+            store
+                .threads
+                .get(&thread_id)
+                .is_some_and(|t| t.stored_row()["handoff"]["state"] == "departing")
+        };
+        if is_departing {
+            let _ = depart(&state, &thread_id).await;
+        }
+    }
+
+    /// `threadHandoff.options`: lists linked environments and whether the thread
+    /// can move to each.
+    pub(crate) async fn options(state: &Arc<AppState>, params: &Value) -> Reply {
+        let thread_id = match req_str(params, "threadId") {
+            Ok(id) => id,
+            Err(defect) => return Reply::defect(defect),
+        };
+        let (thread_title, thread_row, local_project_root) = {
+            let store = state.store.read().await;
+            let Some(thread) = store
+                .threads
+                .get(&thread_id)
+                .filter(|t| t.stored_row()["deletedAt"].is_null())
+            else {
+                return fail_handoff(ThreadHandoffError::not_found());
+            };
+            let root = store
+                .projects
+                .get(&thread.project_id)
+                .map(|p| p.path.clone());
+            (thread.title.clone(), thread.stored_row(), root)
+        };
+        let listed = match state.peer_links.list().await {
+            Ok(links) => links,
+            Err(err) => return fail_handoff(ThreadHandoffError::new("failed", err.message)),
+        };
+        let mut results = Vec::with_capacity(listed.len());
+        for (link, status) in listed {
+            let env_id = link.environment_id;
+            let label = link.label;
+            let access = link.access.as_str();
+            if status != "reachable" || access == "read-only" {
+                let reason = if status == "expired" {
+                    "The link expired."
+                } else if status != "reachable" {
+                    "Not answering right now."
+                } else {
+                    "This link is read-only, so nothing can be moved over it."
+                };
+                results.push(json!({
+                    "environmentId": env_id,
+                    "label": label,
+                    "projectId": Value::Null,
+                    "reason": reason,
+                }));
+                continue;
+            }
+            match inspect_remote_project(
+                state,
+                &thread_id,
+                &thread_title,
+                &thread_row,
+                &env_id,
+                local_project_root.as_deref(),
+            )
+            .await
+            {
+                Ok(found) => {
+                    let mut entry = json!({
+                        "environmentId": env_id,
+                        "label": label,
+                        "projectId": found.project_id,
+                        "reason": found.reason,
+                    });
+                    if let Some(required) = found.project_selection_required {
+                        entry["projectSelectionRequired"] = json!(required);
+                    }
+                    if let Some(choices) = found.project_choices {
+                        entry["projectChoices"] = json!(choices);
+                    }
+                    results.push(entry);
+                }
+                Err(err) => {
+                    results.push(json!({
+                        "environmentId": env_id,
+                        "label": label,
+                        "projectId": Value::Null,
+                        "reason": err.message,
+                    }));
+                }
+            }
+        }
+        Reply::Success(json!({ "options": results }))
+    }
+
+    /// `threadHandoff.start`: starts moving `threadId` to `environmentId` (or
+    /// marks it `pending` if accepting an agent's card mid-turn).
+    pub(crate) async fn start(state: &Arc<AppState>, params: &Value) -> Reply {
+        let thread_id = match req_str(params, "threadId") {
+            Ok(id) => id,
+            Err(defect) => return Reply::defect(defect),
+        };
+        let environment_id = match req_str(params, "environmentId") {
+            Ok(id) => id,
+            Err(defect) => return Reply::defect(defect),
+        };
+        let requested_project = match opt_str(params, "projectId") {
+            Ok(v) => v,
+            Err(defect) => return Reply::defect(defect),
+        };
+        let turn_item_id = match opt_str(params, "turnItemId") {
+            Ok(v) => v,
+            Err(defect) => return Reply::defect(defect),
+        };
+
+        let (
+            thread_title,
+            thread_row,
+            local_project_root,
+            current_state,
+            request_card,
+            busy,
+            subagents_busy,
+        ) = {
+            let store = state.store.read().await;
+            let Some(thread) = store
+                .threads
+                .get(&thread_id)
+                .filter(|t| t.stored_row()["deletedAt"].is_null())
+            else {
+                return fail_handoff(ThreadHandoffError::not_found());
+            };
+            let row = thread.stored_row();
+            if !row["archivedAt"].is_null() {
+                return fail_handoff(ThreadHandoffError::new(
+                    "refused",
+                    "Unarchive the thread to move it.",
+                ));
+            }
+            if link_origin_is_fenced(&row["linkOrigin"]) {
+                return fail_handoff(ThreadHandoffError::new("refused", STILL_FENCED));
+            }
+            let current_state = row
+                .get("handoff")
+                .and_then(|h| h["state"].as_str())
+                .map(str::to_owned);
+            if matches!(
+                current_state.as_deref(),
+                Some("pending" | "departing" | "departed")
+            ) {
+                return fail_handoff(ThreadHandoffError::new(
+                    "refused",
+                    format!(
+                        "This thread's move is already {}.",
+                        current_state.as_deref().unwrap_or_default()
+                    ),
+                ));
+            }
+            let request_card = match turn_item_id.as_deref() {
+                None => None,
+                Some(id) => {
+                    let card = thread
+                        .link_requests
+                        .iter()
+                        .find(|c| c["id"] == id && c["type"] == "handoff_request")
+                        .cloned();
+                    if card
+                        .as_ref()
+                        .is_none_or(|c| c["handoffStatus"] != "pending")
+                    {
+                        return fail_handoff(ThreadHandoffError::new(
+                            "refused",
+                            "This request to move the thread was already answered.",
+                        ));
+                    }
+                    card
+                }
+            };
+            let busy = thread.runs.iter().any(is_busy_run);
+            let subagents_busy = subagents_still_work(thread);
+            let root = store
+                .projects
+                .get(&thread.project_id)
+                .map(|p| p.path.clone());
+            (
+                thread.title.clone(),
+                row,
+                root,
+                current_state,
+                request_card,
+                busy,
+                subagents_busy,
+            )
+        };
+
+        let link = match state.peer_links.get(&environment_id) {
+            Ok(Some(link)) => link,
+            _ => {
+                return fail_handoff(ThreadHandoffError::new(
+                    "refused",
+                    "That environment is not linked.",
+                ));
+            }
+        };
+
+        let project_hint = requested_project.or_else(|| {
+            request_card
+                .as_ref()
+                .filter(|c| c["environmentId"].as_str() == Some(environment_id.as_str()))
+                .and_then(|c| c["projectId"].as_str().map(str::to_owned))
+        });
+
+        let project_id = match resolve_remote_project(
+            state,
+            &thread_id,
+            &thread_title,
+            &thread_row,
+            &environment_id,
+            local_project_root.as_deref(),
+            project_hint.as_deref(),
+        )
+        .await
+        {
+            Ok(id) => id,
+            Err(err) => return fail_handoff(err),
+        };
+
+        let handoff_id = crate::platform::uuid_v4().simple().to_string();
+        let continuation_prompt = request_card
+            .as_ref()
+            .and_then(|c| c["continuationPrompt"].as_str().map(str::to_owned));
+        let accept_request_id = request_card
+            .as_ref()
+            .and_then(|c| c["id"].as_str().map(str::to_owned));
+
+        if busy {
+            if request_card.is_none() {
+                return fail_handoff(ThreadHandoffError::new(
+                    "refused",
+                    "The thread is running a turn. Stop it, then move it.",
+                ));
+            }
+            let pending = OrchestrationV2ThreadHandoff::Pending {
+                handoff_id,
+                environment_id,
+                label: link.label,
+                project_id: Some(project_id),
+                continuation_prompt,
+                accepted_at: Some(crate::thread_projection::iso(crate::now())),
+            };
+            if let Err(err) = set_handoff(
+                state,
+                &thread_id,
+                current_state.as_deref(),
+                Some(&pending),
+                "pending",
+                None,
+                accept_request_id.as_deref(),
+            )
+            .await
+            {
+                return fail_handoff(err);
+            }
+            settle(state.clone(), thread_id.clone()).await;
+            let settled = {
+                let store = state.store.read().await;
+                let Some(thread) = store.threads.get(&thread_id) else {
+                    return fail_handoff(ThreadHandoffError::not_found());
+                };
+                thread
+                    .stored_row()
+                    .get("handoff")
+                    .cloned()
+                    .filter(Value::is_object)
+            };
+            return match settled {
+                Some(handoff) => Reply::Success(handoff),
+                None => fail_handoff(ThreadHandoffError::new(
+                    "refused",
+                    "A message sent in the meantime keeps this thread here.",
+                )),
+            };
+        }
+
+        if subagents_busy {
+            return fail_handoff(ThreadHandoffError::new("refused", SUBAGENTS_STILL_WORK));
+        }
+        let moving = OrchestrationV2ThreadHandoff::Departing {
+            handoff_id,
+            environment_id,
+            label: link.label,
+            project_id: Some(project_id),
+            continuation_prompt,
+            confirming_import: None,
+        };
+        if let Err(err) = set_handoff(
+            state,
+            &thread_id,
+            current_state.as_deref(),
+            Some(&moving),
+            "departing",
+            None,
+            accept_request_id.as_deref(),
+        )
+        .await
+        {
+            return fail_handoff(err);
+        }
+        if request_card.is_none() {
+            close_open_handoff_requests(state, &thread_id).await;
+        }
+        match depart(state, &thread_id).await {
+            Ok(Some(final_state)) => match serde_json::to_value(final_state) {
+                Ok(v) => Reply::Success(v),
+                Err(e) => fail_handoff(ThreadHandoffError::new("failed", e.to_string())),
+            },
+            Ok(None) => match serde_json::to_value(moving) {
+                Ok(v) => Reply::Success(v),
+                Err(e) => fail_handoff(ThreadHandoffError::new("failed", e.to_string())),
+            },
+            Err(err) => fail_handoff(err),
+        }
+    }
+
+    /// `threadHandoff.cancel`: declines a pending move request card (when
+    /// `turnItemId` is provided) or cancels a `pending` handoff waiting on its turn.
+    pub(crate) async fn cancel(state: &Arc<AppState>, params: &Value) -> Reply {
+        let thread_id = match req_str(params, "threadId") {
+            Ok(id) => id,
+            Err(defect) => return Reply::defect(defect),
+        };
+        let turn_item_id = match opt_str(params, "turnItemId") {
+            Ok(v) => v,
+            Err(defect) => return Reply::defect(defect),
+        };
+
+        if let Some(card_id) = turn_item_id {
+            let card = {
+                let store = state.store.read().await;
+                let Some(thread) = store
+                    .threads
+                    .get(&thread_id)
+                    .filter(|t| t.stored_row()["deletedAt"].is_null())
+                else {
+                    return fail_handoff(ThreadHandoffError::not_found());
+                };
+                thread
+                    .link_requests
+                    .iter()
+                    .find(|c| c["id"] == card_id && c["type"] == "handoff_request")
+                    .cloned()
+            };
+            let Some(card) = card.filter(|c| c["handoffStatus"] == "pending") else {
+                return fail_handoff(ThreadHandoffError::new(
+                    "refused",
+                    "This request to move the thread was already answered.",
+                ));
+            };
+            let command = json!({
+                "type": "handoff_request.record",
+                "commandId": format!("handoff-request:{card_id}:declined"),
+                "threadId": thread_id,
+                "runId": card["runId"],
+                "nodeId": card["nodeId"],
+                "turnItemId": card_id,
+                "handoffStatus": "declined",
+            });
+            return match dispatch_orchestration_command(state.clone(), command).await {
+                Ok(_) => Reply::Success(json!({})),
+                Err(error) => fail_handoff(ThreadHandoffError::new(
+                    "refused",
+                    dispatch_error_message(&error, "Could not decline the move request."),
+                )),
+            };
+        }
+
+        let handoff_id = {
+            let store = state.store.read().await;
+            let Some(thread) = store
+                .threads
+                .get(&thread_id)
+                .filter(|t| t.stored_row()["deletedAt"].is_null())
+            else {
+                return fail_handoff(ThreadHandoffError::not_found());
+            };
+            let row = thread.stored_row();
+            match row.get("handoff").filter(|h| h["state"] == "pending") {
+                Some(h) => h["handoffId"].as_str().unwrap_or_default().to_owned(),
+                None => {
+                    return fail_handoff(ThreadHandoffError::new(
+                        "refused",
+                        "This thread has no move to cancel.",
+                    ));
+                }
+            }
+        };
+        match set_handoff(
+            state,
+            &thread_id,
+            Some("pending"),
+            None,
+            "cancel",
+            Some(&handoff_id),
+            None,
+        )
+        .await
+        {
+            Ok(()) => Reply::Success(json!({})),
+            Err(err) => fail_handoff(err),
+        }
+    }
+
+    /// `threadHandoff.adopt`: lifts the link fence from a thread moved here
+    /// over a limited link so it becomes a normal thread of this environment.
+    pub(crate) async fn adopt(state: &Arc<AppState>, params: &Value) -> Reply {
+        let thread_id = match req_str(params, "threadId") {
+            Ok(id) => id,
+            Err(defect) => return Reply::defect(defect),
+        };
+        {
+            let store = state.store.read().await;
+            let Some(thread) = store
+                .threads
+                .get(&thread_id)
+                .filter(|t| t.stored_row()["deletedAt"].is_null())
+            else {
+                return fail_handoff(ThreadHandoffError::not_found());
+            };
+            if !is_moved_thread_id(&thread.id) || !thread.stored_row()["linkOrigin"].is_object() {
+                return fail_handoff(ThreadHandoffError::new(
+                    "refused",
+                    "This thread was not moved here from a linked environment.",
+                ));
+            }
+        }
+        let command = json!({
+            "type": "thread.link-origin.adopt",
+            "commandId": format!("command:handoff:{thread_id}:adopt"),
+            "threadId": thread_id,
+        });
+        match dispatch_orchestration_command(state.clone(), command).await {
+            Ok(_) => Reply::Success(json!({})),
+            Err(error) => fail_handoff(ThreadHandoffError::new(
+                "refused",
+                dispatch_error_message(&error, "Could not adopt the thread."),
+            )),
+        }
+    }
+
+    /// `threads.moveWorkspace`: moves a thread to another project, scratch
+    /// folder, explicit directory, or repairs its project's directory.
+    pub(crate) async fn move_workspace(state: &Arc<AppState>, params: &Value) -> Reply {
+        let (thread_id, target) = match parse_workspace_destination(params) {
+            Ok(parsed) => parsed,
+            Err(defect) => return Reply::defect(defect),
+        };
+        let lock = state.handoff.workspace_lock(&thread_id);
+        let _guard = lock.lock().await;
+
+        let (thread_project_id, thread_title, thread_worktree_path) = {
+            let store = state.store.read().await;
+            let Some(thread) = store.threads.get(&thread_id) else {
+                return fail_workspace("Thread is unavailable.");
+            };
+            let row = thread.stored_row();
+            if !row["deletedAt"].is_null() || !row["archivedAt"].is_null() {
+                return fail_workspace("Thread is unavailable.");
+            }
+            let handoff_state = row.get("handoff").and_then(|h| h["state"].as_str());
+            if row["lineage"]["relationshipToParent"] == "subagent"
+                || matches!(handoff_state, Some("pending" | "departing" | "departed"))
+            {
+                return fail_workspace("This thread cannot change workspace.");
+            }
+            if thread.runs.iter().any(is_busy_run) {
+                return fail_workspace(
+                    "Finish or stop the thread's current work before moving it.",
+                );
+            }
+            if state
+                .control
+                .checkpoint_pending
+                .lock()
+                .expect("checkpoint_pending lock")
+                .contains_key(&thread_id)
+            {
+                return fail_workspace(
+                    "This thread is still saving a checkpoint. Try again after it finishes.",
+                );
+            }
+            (
+                thread.project_id.clone(),
+                thread.title.clone(),
+                row["worktreePath"].as_str().map(str::to_owned),
+            )
+        };
+
+        let scratch_root = state.paths.base_dir.join("scratch");
+        let project_id = match &target {
+            WorkspaceDestination::Scratch => {
+                match crate::scratch::ensure_project(
+                    &*state.workspace,
+                    &scratch_root,
+                    &state.control,
+                    &state.project_mutation_lock,
+                    |event| async { state.commit(event).await.is_ok() },
+                )
+                .await
+                {
+                    Ok(id) => id,
+                    Err(_) => return fail_workspace("Could not open No project."),
+                }
+            }
+            WorkspaceDestination::Project { project_id } => project_id.clone(),
+            WorkspaceDestination::Directory { .. }
+            | WorkspaceDestination::ProjectDirectory { .. } => thread_project_id.clone(),
+        };
+
+        let project_root = {
+            let store = state.store.read().await;
+            let Some(project) = store.projects.get(&project_id) else {
+                return fail_workspace("The destination project is unavailable.");
+            };
+            if let Some(row) = store.project_rows.get(&project_id) {
+                if !row["deletedAt"].is_null() || !row["archivedAt"].is_null() {
+                    return fail_workspace("The destination project is unavailable.");
+                }
+            }
+            project.path.clone()
+        };
+
+        let is_scratch = crate::scratch::is_project(
+            &*state.workspace,
+            &scratch_root,
+            &state.control,
+            &project_id,
+        )
+        .await;
+
+        let directory_target = match &target {
+            WorkspaceDestination::Directory { path } => Some((false, expand_home_path(path))),
+            WorkspaceDestination::ProjectDirectory { path } => Some((true, expand_home_path(path))),
+            _ => None,
+        };
+        if let Some((_, dir_path)) = &directory_target {
+            if !dir_path.is_absolute() {
+                return fail_workspace("Enter an absolute path on the thread's machine.");
+            }
+        }
+
+        if let Some((true, dir_path)) = &directory_target {
+            if is_scratch || thread_worktree_path.is_some() {
+                return fail_workspace("This thread does not use the project directory.");
+            }
+            let rooted: Vec<(String, String, bool)> = {
+                let store = state.store.read().await;
+                let pending = state
+                    .control
+                    .checkpoint_pending
+                    .lock()
+                    .expect("checkpoint_pending lock");
+                let mut candidates = Vec::new();
+                for candidate in store.threads.values() {
+                    if candidate.project_id != project_id {
+                        continue;
+                    }
+                    let crow = candidate.stored_row();
+                    if !crow["deletedAt"].is_null()
+                        || !crow["worktreePath"].is_null()
+                        || crow["lineage"]["relationshipToParent"] == "subagent"
+                    {
+                        continue;
+                    }
+                    if candidate.id != thread_id {
+                        if crow["archivedAt"].is_null() && candidate.runs.iter().any(is_busy_run) {
+                            return fail_workspace(format!(
+                                "\"{}\" is still working in this project. Finish or stop it first.",
+                                candidate.title
+                            ));
+                        }
+                        if pending.contains_key(&candidate.id) {
+                            return fail_workspace(format!(
+                                "\"{}\" is still saving a checkpoint. Try again after it finishes.",
+                                candidate.title
+                            ));
+                        }
+                    }
+                    candidates.push((
+                        candidate.id.clone(),
+                        candidate.title.clone(),
+                        !crow["archivedAt"].is_null(),
+                    ));
+                }
+                candidates
+            };
+            let mutation = json!({
+                "type": "project.update",
+                "commandId": format!("repair-project-directory:{}", crate::platform::uuid_v4()),
+                "projectId": project_id,
+                "workspaceRoot": dir_path.to_string_lossy(),
+            });
+            let repaired = match crate::projects::mutate_checked(state, &mutation).await {
+                Ok(row) => row,
+                Err((_, crate::projects::Refusal::Invalid(detail))) => {
+                    return fail_workspace(detail);
+                }
+                Err(_) => return fail_workspace("Could not change the project folder."),
+            };
+            let repaired_root = repaired["workspaceRoot"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            for (candidate_id, _, archived) in rooted {
+                if archived {
+                    continue;
+                }
+                let cmd = json!({
+                    "type": "thread.workspace.move",
+                    "commandId": format!("repair-project-directory-session:{}", crate::platform::uuid_v4()),
+                    "threadId": candidate_id,
+                    "projectId": project_id,
+                    "worktreePath": Value::Null,
+                    "expectedProjectId": project_id,
+                    "expectedWorktreePath": Value::Null,
+                });
+                let _ = dispatch_orchestration_command(state.clone(), cmd).await;
+            }
+            return Reply::Success(json!({
+                "projectId": project_id,
+                "cwd": repaired_root,
+            }));
+        }
+
+        let worktree_path: Option<String> = match &directory_target {
+            Some((false, dir_path)) => match state.workspace.canonicalize(dir_path).await {
+                Ok(real) if state.workspace.is_dir(&real).await => {
+                    Some(real.to_string_lossy().into_owned())
+                }
+                _ => {
+                    return fail_workspace(format!(
+                        "The destination directory is unavailable: {}",
+                        dir_path.display()
+                    ));
+                }
+            },
+            _ if !is_scratch => None,
+            _ => {
+                let keep_existing = if thread_project_id == project_id {
+                    if let Some(existing) = thread_worktree_path.as_deref() {
+                        if state.workspace.is_dir(Path::new(existing)).await {
+                            Some(existing.to_owned())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                match keep_existing {
+                    Some(path) => Some(path),
+                    None => match crate::scratch::folder_for_thread(
+                        &*state.workspace,
+                        &scratch_root,
+                        &thread_id,
+                        &thread_title,
+                    )
+                    .await
+                    {
+                        Ok(folder) => Some(folder),
+                        Err(_) => {
+                            return fail_workspace("Could not create a No project folder.");
+                        }
+                    },
+                }
+            }
+        };
+
+        let command = json!({
+            "type": "thread.workspace.move",
+            "commandId": format!("thread-workspace-move:{}", crate::platform::uuid_v4()),
+            "threadId": thread_id,
+            "projectId": project_id,
+            "worktreePath": worktree_path,
+            "expectedProjectId": thread_project_id,
+            "expectedWorktreePath": thread_worktree_path,
+        });
+        if let Err(error) = dispatch_orchestration_command(state.clone(), command).await {
+            return fail_workspace(dispatch_error_message(
+                &error,
+                "Could not change the thread's workspace.",
+            ));
+        }
+
+        if let Err(error) = state
+            .scheduled_database
+            .lock()
+            .await
+            .move_thread_tasks(&[thread_id.as_str()], &project_id)
+        {
+            tracing::warn!(%error, thread_id, project_id, "could not update scheduled tasks after workspace move");
+            return fail_workspace(
+                "The thread moved, but its scheduled tasks could not be updated. Retry the move.",
+            );
+        }
+
+        let cwd = worktree_path.unwrap_or(project_root);
+        Reply::Success(json!({
+            "projectId": project_id,
+            "cwd": cwd,
+        }))
+    }
+
+    /// Applies an uploaded git bundle attachment into a new worktree of
+    /// `repo_root` (`HandoffImport.applyBundle`).
+    pub(crate) async fn apply_bundle(
+        state: &AppState,
+        repo_root: &str,
+        handoff_id: &str,
+        bundle: &Value,
+    ) -> Result<(String, Option<String>), (&'static str, String)> {
+        let attachment_id = bundle["attachmentId"].as_str().unwrap_or_default();
+        if !attachment_id.starts_with("pending-") {
+            return Err((
+                "invalid_request",
+                "The bundle must be a pending upload from t3_attachment_prepare_upload.".into(),
+            ));
+        }
+        let Some(bundle_path) = crate::asset_http::attachment_file(state, attachment_id) else {
+            return Err((
+                "invalid_request",
+                "The bundle upload was not found. Upload it again.".into(),
+            ));
+        };
+        let branch_opt = bundle["branch"].as_str().map(str::to_owned);
+        let snapshot = bundle["snapshot"].as_str().unwrap_or_default().to_owned();
+        let tip = bundle["tip"].as_str().unwrap_or_default().to_owned();
+        let worktrees_root = state.paths.base_dir.join("worktrees");
+        let repo_name = Path::new(repo_root)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("repo");
+        let trimmed = branch_opt
+            .as_deref()
+            .unwrap_or_default()
+            .replace('/', "-")
+            .trim()
+            .to_owned();
+        let folder_name = if trimmed.is_empty() || trimmed == "." {
+            format!("handoff-{handoff_id}")
+        } else {
+            trimmed
+        };
+        let preferred = worktrees_root.join(repo_name).join(&folder_name);
+        let worktree_path = if preferred.exists() {
+            let short = handoff_id.get(..8).unwrap_or(handoff_id);
+            PathBuf::from(format!("{}-{short}", preferred.display()))
+        } else {
+            preferred
+        };
+        let repo_root_owned = repo_root.to_owned();
+        let handoff_id_owned = handoff_id.to_owned();
+        let wt_clone = worktree_path.clone();
+        let branch_clone = branch_opt.clone();
+        let result =
+            tokio::task::spawn_blocking(move || -> Result<(String, Option<String>), String> {
+                if let Some(parent) = wt_clone.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("Could not create worktree directory: {e}"))?;
+                }
+                let repo = Path::new(&repo_root_owned);
+                let ref_name = format!("refs/t3-handoff/{handoff_id_owned}");
+                git_output(
+                    repo,
+                    &[
+                        "fetch",
+                        bundle_path.to_str().unwrap_or_default(),
+                        &format!("{ref_name}:{ref_name}"),
+                    ],
+                )?;
+                let target_commit = if snapshot.is_empty() {
+                    &ref_name
+                } else {
+                    &snapshot
+                };
+                let add_res = if let Some(branch) = branch_clone.as_deref() {
+                    let exists = git_output(
+                        repo,
+                        &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+                    )
+                    .is_ok();
+                    if exists {
+                        git_output(
+                            repo,
+                            &[
+                                "worktree",
+                                "add",
+                                "--detach",
+                                wt_clone.to_str().unwrap_or_default(),
+                                target_commit,
+                            ],
+                        )
+                    } else {
+                        git_output(
+                            repo,
+                            &[
+                                "worktree",
+                                "add",
+                                "-b",
+                                branch,
+                                wt_clone.to_str().unwrap_or_default(),
+                                target_commit,
+                            ],
+                        )
+                    }
+                } else {
+                    git_output(
+                        repo,
+                        &[
+                            "worktree",
+                            "add",
+                            "--detach",
+                            wt_clone.to_str().unwrap_or_default(),
+                            target_commit,
+                        ],
+                    )
+                };
+                let _ = git_output(repo, &["update-ref", "-d", &ref_name]);
+                add_res?;
+                // If snapshot != tip, reset mixed back to tip so working tree edits remain uncommitted.
+                if !tip.is_empty() && tip != snapshot {
+                    let _ = git_output(&wt_clone, &["reset", "--mixed", &tip]);
+                }
+                let actual_branch =
+                    git_output(&wt_clone, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
+                Ok((wt_clone.to_string_lossy().into_owned(), actual_branch))
+            })
+            .await
+            .map_err(|e| ("invalid_request", e.to_string()))?;
+
+        crate::asset_http::delete_pending(state, attachment_id).await;
+        result.map_err(|msg| ("invalid_request", msg))
+    }
+}
+
+#[cfg(feature = "native")]
+pub(crate) use native::{adopt, apply_bundle, cancel, move_workspace, options, settle, start};
+
+#[cfg(all(test, feature = "native"))]
+mod tests {
+    use super::*;
+    use crate::rpc_protocol::Reply;
+    use crate::{dispatch_orchestration_command, AppState, Event, Project};
+    use std::path::Path;
+
+    async fn test_state() -> (tempfile::TempDir, Arc<AppState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path(), Vec::new()).await.unwrap();
+        (dir, state)
+    }
+
+    async fn add_project(state: &Arc<AppState>, id: &str, name: &str, path: &std::path::Path) {
+        std::fs::create_dir_all(path).unwrap();
+        let project = Project {
+            id: id.into(),
+            name: name.into(),
+            path: path.to_string_lossy().into_owned(),
+            created_at: crate::now(),
+        };
+        state.commit(Event::ProjectCreated(project)).await.unwrap();
+    }
+
+    async fn create_thread(state: &Arc<AppState>, thread_id: &str, project_id: &str, extra: Value) {
+        let mut cmd = json!({
+            "type": "thread.create",
+            "commandId": format!("cmd:{thread_id}"),
+            "threadId": thread_id,
+            "projectId": project_id,
+            "title": "Handoff test thread",
+            "modelSelection": { "instanceId": "codex", "model": "gpt-5" },
+            "runtimeMode": "full-access",
+            "interactionMode": "default",
+            "branch": null,
+            "worktreePath": null,
+            "createdBy": "user",
+            "creationSource": "web",
+        });
+        if let Some(obj) = extra.as_object() {
+            for (k, v) in obj {
+                cmd[k] = v.clone();
+            }
+        }
+        dispatch_orchestration_command(state.clone(), cmd)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn thread_handoff_serialization_omits_optional_fields() {
+        let pending = OrchestrationV2ThreadHandoff::Pending {
+            handoff_id: "h1".into(),
+            environment_id: "env-2".into(),
+            label: "VPS".into(),
+            project_id: None,
+            continuation_prompt: None,
+            accepted_at: Some("2026-01-01T00:00:00.000Z".into()),
+        };
+        let encoded = serde_json::to_value(&pending).unwrap();
+        assert_eq!(
+            encoded,
+            json!({
+                "state": "pending",
+                "handoffId": "h1",
+                "environmentId": "env-2",
+                "label": "VPS",
+                "acceptedAt": "2026-01-01T00:00:00.000Z"
+            })
+        );
+        assert!(encoded.get("projectId").is_none());
+        assert!(encoded.get("continuationPrompt").is_none());
+    }
+
+    #[test]
+    fn preview_theme_validation_and_stack_semantics() {
+        let valid = json!({
+            "threadId": "thread-1",
+            "theme": {
+                "appearance": "light",
+                "colors": {
+                    "--background": "#ffffff",
+                    "--foreground": "oklch(0.2 0.01 250)"
+                }
+            }
+        });
+        let (tid, theme) = validate_preview_theme_payload(&valid).unwrap();
+        assert_eq!(tid, "thread-1");
+        assert_eq!(theme.appearance, "light");
+
+        // Rejects invalid appearance, bad key, bad color.
+        assert!(validate_preview_theme_payload(&json!({
+            "threadId": "t",
+            "theme": { "appearance": "sepia", "colors": {} }
+        }))
+        .is_err());
+        assert!(validate_preview_theme_payload(&json!({
+            "threadId": "t",
+            "theme": { "appearance": "dark", "colors": { "bad-key": "#fff" } }
+        }))
+        .is_err());
+        assert!(validate_preview_theme_payload(&json!({
+            "threadId": "t",
+            "theme": { "appearance": "dark", "colors": { "--bg": "url(javascript:alert(1))" } }
+        }))
+        .is_err());
+
+        // LIFO viewer stack restores previous viewer theme on drop.
+        let registry = Arc::new(PreviewThemes::default());
+        assert!(registry.current("thread-1").is_none());
+        let g1 = registry.watch(
+            "thread-1".into(),
+            HtmlPreviewTheme {
+                appearance: "dark".into(),
+                colors: HashMap::new(),
+            },
+        );
+        assert_eq!(registry.current("thread-1").unwrap().appearance, "dark");
+        let g2 = registry.watch("thread-1".into(), theme.clone());
+        assert_eq!(registry.current("thread-1").unwrap().appearance, "light");
+        drop(g2);
+        assert_eq!(registry.current("thread-1").unwrap().appearance, "dark");
+        drop(g1);
+        assert!(registry.current("thread-1").is_none());
+    }
+
+    #[tokio::test]
+    async fn thread_handoff_options_returns_empty_without_links_and_not_found_for_missing() {
+        let (dir, state) = test_state().await;
+        add_project(&state, "proj-1", "Demo", &dir.path().join("repo")).await;
+        create_thread(&state, "t-1", "proj-1", json!({})).await;
+
+        let missing = options(&state, &json!({ "threadId": "no-such-thread" })).await;
+        let Reply::Failure(err) = missing else {
+            panic!("expected failure");
+        };
+        assert_eq!(err["error"]["_tag"], "ThreadHandoffError");
+        assert_eq!(err["error"]["reason"], "not_found");
+
+        let ok = options(&state, &json!({ "threadId": "t-1" })).await;
+        let Reply::Success(val) = ok else {
+            panic!("expected success");
+        };
+        assert_eq!(val, json!({ "options": [] }));
+    }
+
+    #[tokio::test]
+    async fn thread_handoff_start_cancel_and_projection_omit_handoff_when_absent() {
+        let (dir, state) = test_state().await;
+        add_project(&state, "proj-1", "Demo", &dir.path().join("repo")).await;
+        create_thread(&state, "t-1", "proj-1", json!({})).await;
+
+        // Thread without handoff omits "handoff" key in both app thread and shell.
+        {
+            let store = state.store.read().await;
+            let thread = &store.threads["t-1"];
+            assert!(thread.projection()["thread"].get("handoff").is_none());
+            assert!(thread.shell().get("handoff").is_none());
+        }
+
+        // Start against unlinked env fails with refused.
+        let unlinked = start(
+            &state,
+            &json!({ "threadId": "t-1", "environmentId": "env-missing" }),
+        )
+        .await;
+        let Reply::Failure(err) = unlinked else {
+            panic!("expected refusal");
+        };
+        assert_eq!(err["error"]["_tag"], "ThreadHandoffError");
+        assert_eq!(err["error"]["reason"], "refused");
+
+        // Setting handoff projects it onto both thread and shell, and cancel clears it cleanly.
+        dispatch_orchestration_command(
+            state.clone(),
+            json!({
+                "type": "thread.handoff.update",
+                "commandId": "cmd:handoff:pending",
+                "threadId": "t-1",
+                "expected": null,
+                "handoff": {
+                    "state": "pending",
+                    "handoffId": "hf-1",
+                    "environmentId": "env-2",
+                    "label": "Remote Box",
+                    "acceptedAt": "2026-01-01T00:00:00.000Z"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        {
+            let store = state.store.read().await;
+            let thread = &store.threads["t-1"];
+            assert_eq!(thread.projection()["thread"]["handoff"]["state"], "pending");
+            assert_eq!(thread.shell()["handoff"]["handoffId"], "hf-1");
+        }
+
+        // Cancel clears pending handoff and removes key from projection & shell.
+        let cancelled = cancel(&state, &json!({ "threadId": "t-1" })).await;
+        assert!(matches!(cancelled, Reply::Success(v) if v == json!({})));
+        {
+            let store = state.store.read().await;
+            let thread = &store.threads["t-1"];
+            assert!(thread.projection()["thread"].get("handoff").is_none());
+            assert!(thread.shell().get("handoff").is_none());
+        }
+
+        // Second cancel refuses with "This thread has no move to cancel."
+        let second = cancel(&state, &json!({ "threadId": "t-1" })).await;
+        let Reply::Failure(err) = second else {
+            panic!("expected failure");
+        };
+        assert_eq!(err["error"]["reason"], "refused");
+        assert_eq!(
+            err["error"]["message"],
+            "This thread has no move to cancel."
+        );
+    }
+
+    #[tokio::test]
+    async fn thread_handoff_adopt_lifts_fence_only_on_moved_threads() {
+        let (dir, state) = test_state().await;
+        add_project(&state, "proj-1", "Demo", &dir.path().join("repo")).await;
+        create_thread(&state, "t-normal", "proj-1", json!({})).await;
+
+        let refused = adopt(&state, &json!({ "threadId": "t-normal" })).await;
+        let Reply::Failure(err) = refused else {
+            panic!("expected failure");
+        };
+        assert_eq!(err["error"]["_tag"], "ThreadHandoffError");
+        assert_eq!(err["error"]["reason"], "refused");
+
+        let moved_id = imported_thread_id("env-remote", "t-src", "hf-1");
+        create_thread(
+            &state,
+            &moved_id,
+            "proj-1",
+            json!({
+                "linkOrigin": {
+                    "sessionId": "sess-1",
+                    "label": "Laptop",
+                    "access": "auto"
+                }
+            }),
+        )
+        .await;
+        {
+            let store = state.store.read().await;
+            assert!(link_origin_is_fenced(
+                &store.threads[&moved_id].stored_row()["linkOrigin"]
+            ));
+        }
+
+        let adopted = adopt(&state, &json!({ "threadId": moved_id })).await;
+        assert!(matches!(adopted, Reply::Success(v) if v == json!({})));
+        {
+            let store = state.store.read().await;
+            let origin = &store.threads[&moved_id].stored_row()["linkOrigin"];
+            assert_eq!(origin["adopted"], true);
+            assert!(!link_origin_is_fenced(origin));
+        }
+    }
+
+    #[tokio::test]
+    async fn threads_move_workspace_supports_project_directory_and_scratch_targets() {
+        let (dir, state) = test_state().await;
+        let repo_a = dir.path().join("repo-a");
+        let repo_b = dir.path().join("repo-b");
+        let custom_dir = dir.path().join("custom-dir");
+        let repaired_dir = dir.path().join("repaired-dir");
+        add_project(&state, "proj-a", "A", &repo_a).await;
+        add_project(&state, "proj-b", "B", &repo_b).await;
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        std::fs::create_dir_all(&repaired_dir).unwrap();
+        create_thread(&state, "t-move", "proj-a", json!({})).await;
+
+        // Move to another project.
+        let moved = move_workspace(
+            &state,
+            &json!({
+                "threadId": "t-move",
+                "target": { "type": "project", "projectId": "proj-b" }
+            }),
+        )
+        .await;
+        let Reply::Success(val) = moved else {
+            panic!("expected success, got {moved:?}");
+        };
+        assert_eq!(val["projectId"], "proj-b");
+        assert_eq!(val["cwd"], repo_b.to_string_lossy().as_ref());
+
+        // Move to an explicit directory.
+        let moved_dir = move_workspace(
+            &state,
+            &json!({
+                "threadId": "t-move",
+                "target": { "type": "directory", "path": custom_dir.to_string_lossy() }
+            }),
+        )
+        .await;
+        let Reply::Success(val) = moved_dir else {
+            panic!("expected success, got {moved_dir:?}");
+        };
+        assert_eq!(val["projectId"], "proj-b");
+        let canon_custom = std::fs::canonicalize(&custom_dir).unwrap();
+        assert_eq!(val["cwd"], canon_custom.to_string_lossy().as_ref());
+
+        // Move to scratch ("No project").
+        let moved_scratch = move_workspace(
+            &state,
+            &json!({
+                "threadId": "t-move",
+                "target": { "type": "scratch" }
+            }),
+        )
+        .await;
+        let Reply::Success(val) = moved_scratch else {
+            panic!("expected success, got {moved_scratch:?}");
+        };
+        assert_ne!(val["projectId"], "proj-b");
+        assert!(Path::new(val["cwd"].as_str().unwrap()).is_dir());
+
+        // Repair project directory on a rooted thread.
+        create_thread(&state, "t-root", "proj-a", json!({})).await;
+        let repaired = move_workspace(
+            &state,
+            &json!({
+                "threadId": "t-root",
+                "target": { "type": "project-directory", "path": repaired_dir.to_string_lossy() }
+            }),
+        )
+        .await;
+        let Reply::Success(val) = repaired else {
+            panic!("expected success, got {repaired:?}");
+        };
+        let canon_repaired = std::fs::canonicalize(&repaired_dir).unwrap();
+        assert_eq!(val["projectId"], "proj-a");
+        assert_eq!(val["cwd"], canon_repaired.to_string_lossy().as_ref());
+        assert_eq!(
+            state.store.read().await.threads["t-root"].cwd,
+            canon_repaired.to_string_lossy()
+        );
+
+        // Relative directory path is refused.
+        let rel = move_workspace(
+            &state,
+            &json!({
+                "threadId": "t-root",
+                "target": { "type": "directory", "path": "relative/path" }
+            }),
+        )
+        .await;
+        assert!(matches!(rel, Reply::Failure(_)));
+    }
+
+    #[tokio::test]
+    async fn departed_thread_refuses_new_messages_and_workspace_moves() {
+        let (dir, state) = test_state().await;
+        add_project(&state, "proj-1", "Demo", &dir.path().join("repo")).await;
+        add_project(&state, "proj-2", "Other", &dir.path().join("repo-2")).await;
+        create_thread(&state, "t-gone", "proj-1", json!({})).await;
+
+        dispatch_orchestration_command(
+            state.clone(),
+            json!({
+                "type": "thread.handoff.update",
+                "commandId": "cmd:departing",
+                "threadId": "t-gone",
+                "expected": null,
+                "handoff": {
+                    "state": "departing",
+                    "handoffId": "hf-9",
+                    "environmentId": "env-2",
+                    "label": "Remote"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        dispatch_orchestration_command(
+            state.clone(),
+            json!({
+                "type": "thread.handoff.update",
+                "commandId": "cmd:departed",
+                "threadId": "t-gone",
+                "expected": "departing",
+                "handoff": {
+                    "state": "departed",
+                    "handoffId": "hf-9",
+                    "environmentId": "env-2",
+                    "label": "Remote",
+                    "threadId": "thread:import:abc"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        let msg_err = dispatch_orchestration_command(
+            state.clone(),
+            json!({
+                "type": "message.dispatch",
+                "commandId": "cmd:msg:after-depart",
+                "threadId": "t-gone",
+                "messageId": "m-1",
+                "text": "hello",
+                "attachments": [],
+                "modelSelection": { "instanceId": "codex", "model": "gpt-5" },
+                "dispatchMode": { "type": "start_immediately" },
+                "createdBy": "user",
+                "creationSource": "web"
+            }),
+        )
+        .await;
+        assert!(msg_err.is_err());
+
+        let mv = move_workspace(
+            &state,
+            &json!({
+                "threadId": "t-gone",
+                "target": { "type": "project", "projectId": "proj-2" }
+            }),
+        )
+        .await;
+        assert!(matches!(mv, Reply::Failure(_)));
+    }
+
+    #[test]
+    fn rpc_scope_checks_cover_all_six_new_methods() {
+        let read_only: crate::auth_service::Session = serde_json::from_value(json!({
+            "id": "s-read",
+            "permissions": ["orchestration:read"],
+            "method": "test",
+            "expires": 0,
+            "owner": false
+        }))
+        .unwrap();
+        let empty: crate::auth_service::Session = serde_json::from_value(json!({
+            "id": "s-none",
+            "permissions": [],
+            "method": "test",
+            "expires": 0,
+            "owner": false
+        }))
+        .unwrap();
+        assert!(crate::dispatch::check(&read_only, "threadHandoff.options", &json!({})).is_ok());
+        assert!(
+            crate::dispatch::check(&read_only, "subscribeHtmlPreviewTheme", &json!({})).is_ok()
+        );
+        assert!(crate::dispatch::check(&empty, "threadHandoff.options", &json!({})).is_err());
+        assert!(crate::dispatch::check(&empty, "subscribeHtmlPreviewTheme", &json!({})).is_err());
+        for op in [
+            "threadHandoff.start",
+            "threadHandoff.cancel",
+            "threadHandoff.adopt",
+            "threads.moveWorkspace",
+        ] {
+            let err = crate::dispatch::check(&read_only, op, &json!({})).unwrap_err();
+            let Reply::Failure(f) = err else {
+                panic!("expected authorization failure for {op}");
+            };
+            assert_eq!(f["error"]["_tag"], "EnvironmentAuthorizationError");
+            assert_eq!(f["error"]["requiredPermission"], "orchestration:operate");
+        }
+    }
+
+    #[tokio::test]
+    async fn subscribe_html_preview_theme_streams_true_and_clears_on_interrupt() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth = crate::auth_service::AuthService::with_bootstrap("theme-test-cred");
+        let state = AppState::with_auth(dir.path(), Vec::new(), auth)
+            .await
+            .unwrap();
+        state.disable_provider_status_checks();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_state = state.clone();
+        let server_task = tokio::spawn(crate::serve_bound(
+            server_state,
+            listener,
+            None,
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://127.0.0.1:{port}/api/auth/browser-session"))
+            .json(&json!({ "credential": "theme-test-cred" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let cookie = resp
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        let mut req = format!("ws://127.0.0.1:{port}/ws?orchestrationProtocol=2")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert("Cookie", cookie.parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+        let subscribe = json!({
+            "_tag": "Request",
+            "id": "sub-1",
+            "tag": "subscribeHtmlPreviewTheme",
+            "payload": {
+                "threadId": "thread-preview-1",
+                "theme": {
+                    "appearance": "light",
+                    "colors": { "--background": "#fafafa" }
+                }
+            },
+            "traceId": "d7141472973adbc5885c2090be332466",
+            "spanId": "3b63c3eea503e7b0",
+            "sampled": true,
+            "headers": []
+        });
+        ws.send(Message::Text(subscribe.to_string())).await.unwrap();
+        let frame_text = loop {
+            match ws.next().await.unwrap().unwrap() {
+                Message::Text(t) => break t,
+                _ => continue,
+            }
+        };
+        let frame: Value = serde_json::from_str(&frame_text).unwrap();
+        assert_eq!(frame["_tag"], "Chunk");
+        assert_eq!(frame["values"], json!([true]));
+
+        // While subscribed, the preview theme is active on the server.
+        let current = state.preview_themes.current("thread-preview-1").unwrap();
+        assert_eq!(current.appearance, "light");
+        assert_eq!(
+            current.colors.get("--background").map(String::as_str),
+            Some("#fafafa")
+        );
+
+        // Interrupting the stream drops the guard and clears the active preview theme.
+        let interrupt = json!({ "_tag": "Interrupt", "requestId": "sub-1" });
+        ws.send(Message::Text(interrupt.to_string())).await.unwrap();
+        let exit_text = loop {
+            match ws.next().await.unwrap().unwrap() {
+                Message::Text(t) => break t,
+                _ => continue,
+            }
+        };
+        let exit: Value = serde_json::from_str(&exit_text).unwrap();
+        assert_eq!(exit["_tag"], "Exit");
+        assert!(state.preview_themes.current("thread-preview-1").is_none());
+
+        let _ = ws.close(None).await;
+        let _ = stop_tx.send(());
+        let _ = server_task.await;
+    }
+}

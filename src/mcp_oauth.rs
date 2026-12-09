@@ -99,6 +99,9 @@ pub enum ThemeRefusal {
 /// The published themes, the one asked for, and the themes directory.
 pub type ThemesRead = (Vec<Value>, Option<Value>, String);
 
+/// Result of applying a handoff git bundle: `(worktree_path, branch)` or `(error_code, message)`.
+pub type HandoffBundleResult = Result<(String, Option<String>), (&'static str, String)>;
+
 pub trait McpHost: AuthHost {
     fn oauth(&self) -> &OAuth;
     fn environment_id(&self) -> &str;
@@ -283,6 +286,21 @@ pub trait McpHost: AuthHost {
     /// has out, if it is a Git checkout on a branch.
     fn checkout_branch(self: &Arc<Self>, _root: String) -> HostFuture<Option<String>> {
         Box::pin(async { None })
+    }
+    /// Applies a pending git bundle upload into a new worktree of `repo_root`
+    /// (`HandoffImport.applyBundle`). Returns `(worktree_path, branch)`.
+    fn apply_handoff_bundle(
+        self: &Arc<Self>,
+        _repo_root: String,
+        _handoff_id: String,
+        _bundle: Value,
+    ) -> HostFuture<HandoffBundleResult> {
+        Box::pin(async {
+            Err((
+                "invalid_request",
+                "Importing git bundles is not available on this host.".to_owned(),
+            ))
+        })
     }
     /// `sourceControl.cloneRepository`, or the failure's `detail`.
     fn clone_repository(self: &Arc<Self>, _input: Value) -> HostFuture<Result<Value, String>> {
