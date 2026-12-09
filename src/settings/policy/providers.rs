@@ -13,7 +13,7 @@ pub(super) const DRIVERS: [(&str, &str, &[&str]); 10] = [
         &["binaryPath", "launchArgs", "homePath"],
     ),
     ("antigravity", "Antigravity", &["binaryPath"]),
-    ("cursor", "Cursor", &["binaryPath"]),
+    ("cursor", "Grok Build", &["binaryPath"]),
     ("fx", "fx", &["binaryPath"]),
     ("kiro", "Kiro", &["binaryPath"]),
     ("muse", "Muse Code", &["binaryPath"]),

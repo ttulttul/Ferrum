@@ -141,25 +141,69 @@ pub(super) async fn handle<S: McpHost>(
     let result = match operation {
         "ping" => json!({}),
         "tools/list" => {
-            let deferred = h
-                .get("t3-tool-exposure")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| matches!(v.trim(), "deferred" | "deferred-proxy"));
+            let exposure = super::tools::ToolExposureMode::parse(
+                h.get("t3-tool-exposure").and_then(|v| v.to_str().ok()),
+            );
             let direct_only = h
                 .get("t3-direct-tools")
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.trim() == "1");
-            json!({"tools":super::tools::listed(&*s, &granted, deferred, direct_only, forge)})
+            json!({"tools":super::tools::listed(&*s, &granted, exposure, direct_only, forge)})
         }
         "tools/call" => {
-            let name = req["params"]["name"].as_str().unwrap_or("");
-            let a = &req["params"]["arguments"];
+            let exposure = super::tools::ToolExposureMode::parse(
+                h.get("t3-tool-exposure").and_then(|v| v.to_str().ok()),
+            );
+            let outer_name = req["params"]["name"].as_str().unwrap_or("");
+            let outer_args = &req["params"]["arguments"];
             let limit = h
                 .get(super::tools::MODE_LIMIT_HEADER)
                 .and_then(|v| v.to_str().ok());
             let scope = granted.thread.clone();
             let mut caller = super::tools::Caller::new(granted, limit);
             caller.origin = Some(issuer.clone());
+            caller.tool_exposure = exposure;
+            let (via_proxy, name, proxy_args_owned);
+            let a: &Value = if outer_name == "tool_call" {
+                via_proxy = true;
+                if caller.granted.thread.is_none() {
+                    return rpc_error(id, -32602, "tool_call requires an active T3 thread session.");
+                }
+                let inner_name = outer_args
+                    .as_object()
+                    .and_then(|obj| obj.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if inner_name.is_empty() {
+                    return rpc_error(id, -32602, "name is required.");
+                }
+                if matches!(inner_name, "tool_call" | "tool_search") {
+                    return rpc_error(
+                        id,
+                        -32602,
+                        &format!("Cannot invoke '{inner_name}' via tool_call."),
+                    );
+                }
+                let raw_args = outer_args.as_object().and_then(|obj| obj.get("arguments"));
+                match raw_args {
+                    None => {
+                        proxy_args_owned = json!({});
+                    }
+                    Some(Value::Object(_)) => {
+                        proxy_args_owned = raw_args.unwrap().clone();
+                    }
+                    Some(_) => {
+                        return rpc_error(id, -32602, "arguments must be a JSON object.");
+                    }
+                }
+                name = inner_name;
+                &proxy_args_owned
+            } else {
+                via_proxy = false;
+                name = outer_name;
+                outer_args
+            };
             if let Some(scope) = &scope {
                 caller.thread =
                     super::on_this_thread(super::tools::thread_caller(&*s, scope)).await;
@@ -192,9 +236,10 @@ pub(super) async fn handle<S: McpHost>(
                 Ok(None) => super::on_this_thread(super::tools::call(&s, &caller, name, a)).await,
             };
             match outcome {
-                // A search that loaded tools changes this session's tool list.
+                // A search that loaded tools changes this session's tool list (dynamic `deferred` mode only).
                 Ok(v)
                     if name == "tool_search"
+                        && exposure != super::tools::ToolExposureMode::DeferredProxy
                         && v["tools"].as_array().is_some_and(|t| !t.is_empty()) =>
                 {
                     let result = json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v,"isError":false});
@@ -210,6 +255,18 @@ pub(super) async fn handle<S: McpHost>(
                 Ok(v) => {
                     json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v,"isError":false})
                 }
+                Err(super::tools::Refusal::Rpc(-32602, message)) if via_proxy => {
+                    if let Some(schema) =
+                        super::tools::enabled_input_schema(&*s, &caller.granted, forge, name)
+                    {
+                        json!({
+                            "content": [{"type": "text", "text": format!("{message}\nExpected inputSchema: {schema}")}],
+                            "isError": true
+                        })
+                    } else {
+                        return rpc_error(id, -32602, &message);
+                    }
+                }
                 Err(super::tools::Refusal::Rpc(code, message)) => {
                     return rpc_error(id, code, &message)
                 }
@@ -217,12 +274,20 @@ pub(super) async fn handle<S: McpHost>(
                     json!({"content":[{"type":"text","text":message}],"isError":true})
                 }
                 Err(super::tools::Refusal::Tagged(tag, message)) => {
+                    #[cfg(feature = "native")]
+                    if tag != "cancelled" {
+                        if let Some(scope) = &caller.granted.thread {
+                            crate::feedback::note_tool_failure(&scope.thread_id, name, tag);
+                        }
+                    }
                     json!({"_meta":{"website.effect/toolError":{"kind":"failure","tag":tag}},"content":[{"type":"text","text":message}],"isError":true})
                 }
                 Err(super::tools::Refusal::Failure(code, msg)) => {
                     #[cfg(feature = "native")]
-                    if let Some(scope) = &caller.granted.thread {
-                        crate::feedback::note_tool_failure(&scope.thread_id, name, code);
+                    if code != "cancelled" {
+                        if let Some(scope) = &caller.granted.thread {
+                            crate::feedback::note_tool_failure(&scope.thread_id, name, code);
+                        }
                     }
                     if super::tools::text_errors(name) {
                         json!({"_meta":{"website.effect/toolError":{"kind":"failure","tag":"OrchestratorMcpFailure"}},"content":[{"type":"text","text":msg}],"isError":true})

@@ -93,8 +93,10 @@ impl Drop for AnnexLink {
 }
 
 // Verify Git's ownership, lock, submodule and dirty-state checks before removing
-// a linked worktree, matching `worktreeRemoval.ts`.
-async fn delete_linked_worktree(cwd: &str, target: &Path, force: bool) -> Result<(), Value> {
+// a linked worktree, matching `worktreeRemoval.ts`. Returns the resolved common
+// Git directory so the caller can drop metadata via `--git-dir=<common>` even
+// under `safe.bareRepository=explicit`.
+async fn delete_linked_worktree(cwd: &str, target: &Path, force: bool) -> Result<PathBuf, Value> {
     let path = target.to_string_lossy();
     let file = target.join(".git");
     let not_linked = || refusal(cwd, format!("'{path}' is not a working tree"));
@@ -103,14 +105,30 @@ async fn delete_linked_worktree(cwd: &str, target: &Path, force: bool) -> Result
             .await
             .ok_or_else(not_linked)?,
     );
-    let common = read(cwd, &["rev-parse", "--git-common-dir"])
+    // Derive the common directory from the worktree itself so bare repositories
+    // with `safe.bareRepository=explicit` work, and confirm `cwd` matches it.
+    let common_raw = read(&path, &["rev-parse", "--git-common-dir"])
         .await
         .ok_or_else(not_linked)?;
+    let common_dir = lexical_path(&target.join(&common_raw));
+    if !same_path(Path::new(cwd), &common_dir) {
+        let cwd_common = read(cwd, &["rev-parse", "--git-common-dir"])
+            .await
+            .ok_or_else(not_linked)?;
+        if !same_path(&Path::new(cwd).join(cwd_common), &common_dir) {
+            return Err(not_linked());
+        }
+    }
     let back = fs::read_to_string(admin.join("gitdir")).map_err(|_| not_linked())?;
-    if !same_path(&admin.join(back.trim()), &file)
+    let backlink = admin.join(back.trim());
+    let points_back = backlink.file_name().is_some_and(|n| n == ".git")
+        && backlink
+            .parent()
+            .is_some_and(|parent| same_path(parent, target));
+    if !points_back
         || !admin
             .parent()
-            .is_some_and(|p| same_path(p, &Path::new(cwd).join(common).join("worktrees")))
+            .is_some_and(|p| same_path(p, &common_dir.join("worktrees")))
     {
         return Err(not_linked());
     }
@@ -177,13 +195,32 @@ async fn delete_linked_worktree(cwd: &str, target: &Path, force: bool) -> Result
             ));
         }
     }
+    // Delete non-`.git` entries first so `.git` stays intact if deletion stops partway
+    // and a retry can still locate the worktree (`worktreeRemoval.ts`).
     let contents = fs::read(&file).map_err(|_| not_linked())?;
+    let failed = || refusal(cwd, format!("failed to delete '{path}'"));
+    let entries = fs::read_dir(target).map_err(|_| failed())?;
+    for entry in entries {
+        let entry = entry.map_err(|_| failed())?;
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        let entry_path = entry.path();
+        let meta = fs::symlink_metadata(&entry_path).map_err(|_| failed())?;
+        if meta.file_type().is_dir() {
+            fs::remove_dir_all(&entry_path).map_err(|_| failed())?;
+        } else {
+            unlink(&entry_path).map_err(|_| failed())?;
+        }
+    }
+    fs::remove_file(&file).map_err(|_| failed())?;
     fs::remove_dir_all(target).map_err(|_| {
         if !file.exists() {
-            let _ = fs::write(&file, contents);
+            let _ = fs::write(&file, &contents);
         }
-        refusal(cwd, format!("failed to delete '{path}'"))
-    })
+        failed()
+    })?;
+    Ok(common_dir)
 }
 
 fn remove_leftover_links(path: &Path) -> io::Result<()> {
@@ -208,6 +245,8 @@ pub(super) async fn remove(cwd: &str, path: &str, force: bool) -> Reply {
         &std::path::absolute(Path::new(cwd).join(path))
             .map_err(|e| json!({"_tag":"Die","defect":e.to_string()}))?,
     );
+    // Deleting through a symlink would only unlink the alias and leave the checkout.
+    let target = fs::canonicalize(&target).unwrap_or(target);
     let path = target.to_string_lossy();
     let _annex = AnnexLink::replace(&target).map_err(|_| {
         refusal(
@@ -215,6 +254,8 @@ pub(super) async fn remove(cwd: &str, path: &str, force: bool) -> Reply {
             format!("failed to replace '{}'", target.join(".git").display()),
         )
     })?;
+    let mut git_cwd = cwd.to_owned();
+    let mut owned_git_dir_arg = None;
     let mut args = vec![
         "-c",
         "status.showUntrackedFiles=normal",
@@ -225,11 +266,20 @@ pub(super) async fn remove(cwd: &str, path: &str, force: bool) -> Reply {
         args.push("--force");
     }
     if target.join(".git").is_file() {
-        delete_linked_worktree(cwd, &target, force).await?;
-        args = vec!["worktree", "remove", "--force", "--force"];
+        let common_dir = delete_linked_worktree(cwd, &target, force).await?;
+        let common_str = common_dir.to_string_lossy().into_owned();
+        owned_git_dir_arg = Some(format!("--git-dir={common_str}"));
+        git_cwd = common_str;
+        args = vec![
+            owned_git_dir_arg.as_deref().unwrap(),
+            "worktree",
+            "remove",
+            "--force",
+            "--force",
+        ];
     }
     args.extend(["--", &path]);
-    let result = run(cwd, &args).await;
+    let result = run(&git_cwd, &args).await;
     if let Ok(out) = &result {
         let message = String::from_utf8_lossy(&out.stderr);
         if !out.status.success()
@@ -237,10 +287,14 @@ pub(super) async fn remove(cwd: &str, path: &str, force: bool) -> Reply {
                 || message.contains("cannot remove working tree"))
             && matches!(target.try_exists(), Ok(false))
         {
+            let prune_args: Vec<&str> = match owned_git_dir_arg.as_deref() {
+                Some(git_dir) => vec![git_dir, "worktree", "prune"],
+                None => vec!["worktree", "prune"],
+            };
             checked(
-                cwd,
+                &git_cwd,
                 "pruneWorktrees",
-                &["worktree", "prune"],
+                &prune_args,
                 "git worktree prune failed",
             )
             .await?;
@@ -249,7 +303,7 @@ pub(super) async fn remove(cwd: &str, path: &str, force: bool) -> Reply {
     }
     checked_output(
         result,
-        failure_context("removeWorktree", cwd, &args),
+        failure_context("removeWorktree", &git_cwd, &args),
         "git worktree remove failed",
     )?;
     if target.exists() {

@@ -292,7 +292,7 @@ pub(crate) async fn launch<H: TurnHost>(
         }
     }
     let cwd = spec.cwd.clone();
-    thread_start_baseline(&*host, &run.thread_id, run.id, &cwd).await;
+    thread_start_baseline(&*host, &run.thread_id, &cwd).await;
     let intermediate_baseline = run_intermediate_baseline(&*host, &run, &cwd).await;
     let repositories = repository_baselines(&*host, &run.thread_id).await;
     let result = match host.workspace().start_tracked_turn(spec, cancel).await {
@@ -386,25 +386,15 @@ fn others(repositories: &[crate::workspace::CheckpointRepository], cwd: &str) ->
 /// The thread's starting point (turn 0), when its first message could not capture it: a
 /// worktree launch prepares its folder when the run starts, after the message was dispatched.
 /// The reference has it by the time it captures the run (`materializeBaseline(0)`).
-async fn thread_start_baseline<H: TurnHost>(host: &H, thread_id: &str, run_id: Uuid, cwd: &str) {
-    let baseline_ordinal = host
+async fn thread_start_baseline<H: TurnHost>(host: &H, thread_id: &str, cwd: &str) {
+    let missing = host
         .store
         .read()
         .await
         .threads
         .get(thread_id)
-        .filter(|thread| thread.checkpoints.is_empty())
-        .map(|thread| {
-            thread
-                .runs
-                .iter()
-                .position(|candidate| candidate.id == run_id)
-                .unwrap_or(0) as u64
-        });
-    let Some(baseline_ordinal) = baseline_ordinal else {
-        return;
-    };
-    if cwd.is_empty() {
+        .is_some_and(|thread| thread.checkpoints.is_empty());
+    if !missing || cwd.is_empty() {
         return;
     }
     let nested: Vec<String> = checkpoint_repositories(host, host.workspace(), thread_id)
@@ -421,7 +411,7 @@ async fn thread_start_baseline<H: TurnHost>(host: &H, thread_id: &str, run_id: U
         .commit(Event::CheckpointCaptured {
             thread_id: thread_id.to_owned(),
             checkpoint: crate::CheckpointRecord {
-                turn_count: baseline_ordinal,
+                turn_count: 0,
                 ready: tree.is_some(),
                 tree: tree.unwrap_or_default(),
                 cwd: cwd.to_owned(),

@@ -110,8 +110,6 @@ pub fn descriptor_with_link_routes(
     capability!("ignoredFileSearch", true);
     capability!("environmentIcon", true);
     capability!("environmentName", true);
-    capability!("hostPressure", true);
-    capability!("threadWorkspaceMoves", true);
     capability!("commandOutputStreaming", true);
     capability!("serverBrowser", true);
     capability!("peerLinks", true);

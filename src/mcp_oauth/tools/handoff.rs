@@ -780,6 +780,7 @@ mod tests {
             plan_only: false,
             thread: None,
             origin: None,
+            tool_exposure: super::ToolExposureMode::Full,
         }
     }
 
@@ -810,6 +811,7 @@ mod tests {
                 model_options: json!([]),
             }),
             origin: None,
+            tool_exposure: super::ToolExposureMode::Full,
         }
     }
 
@@ -982,6 +984,7 @@ mod tests {
             plan_only: false,
             thread: None,
             origin: None,
+            tool_exposure: super::ToolExposureMode::Full,
         };
         let denied = call(&state, &non_linked, "t3_thread_import", &payload).await;
         assert!(matches!(

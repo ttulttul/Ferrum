@@ -258,23 +258,7 @@ def cross_turn(args, credentials, scenario, first, second, follow_up):
         outcome["appServers"] = turns.turn_app_servers(log)
         outcome["cli"] = turns.cli_approvals(log)
         outcome["launch"] = turns.cli_launch(log, tmp)
-        mcp = []
-        for entry in turns.agent_mcp(log, tmp):
-            if entry.startswith("{"):
-                parsed = json.loads(entry)
-                if (parsed.get("request") or {}).get("tool") == "t3_environment_read":
-                    content = (parsed.get("answer") or {}).get("content")
-                    machine = content.get("machine") if isinstance(content, dict) else None
-                    if isinstance(machine, dict):
-                        if machine.get("cpuUsedPercent") is None or isinstance(machine.get("cpuUsedPercent"), (int, float)):
-                            machine["cpuUsedPercent"] = "<cpuUsedPercent>"
-                        if isinstance(machine.get("memoryAvailableGb"), (int, float)):
-                            machine["memoryAvailableGb"] = "<memoryAvailableGb>"
-                        if isinstance(machine.get("diskFreeGb"), (int, float)):
-                            machine["diskFreeGb"] = "<diskFreeGb>"
-                        entry = json.dumps(parsed, sort_keys=True)
-            mcp.append(entry)
-        outcome["mcp"] = mcp
+        outcome["mcp"] = turns.agent_mcp(log, tmp)
         return outcome
 
 

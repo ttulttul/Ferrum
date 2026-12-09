@@ -299,10 +299,21 @@ async fn rewind_provider(
             return Ok(crate::workspace::ProviderRewound::default());
         };
         let native = provider.resume.clone().unwrap_or_default();
+        // Intermediate baselines (`baseline: true && turn_count > 0`) target the
+        // start of the active provider thread (`type: "thread_start"`, `appRunOrdinal: 0`).
+        let is_intermediate_baseline = thread
+            .checkpoints
+            .iter()
+            .find(|checkpoint| checkpoint.turn_count == effect.target)
+            .is_some_and(|checkpoint| checkpoint.baseline && checkpoint.turn_count > 0);
         let rewind = match provider.driver.as_str() {
             crate::workspace::provider::CODEX => crate::workspace::ProviderRewind {
                 turns: turns_to_drop(thread, effect.target, &native),
-                target_ref: codex_target_turn_id(thread, effect.target, &native),
+                target_ref: if is_intermediate_baseline {
+                    None
+                } else {
+                    codex_target_turn_id(thread, effect.target, &native)
+                },
                 later: codex_later_turn_ids(thread, effect.target, &native),
                 ..Default::default()
             },
@@ -311,14 +322,20 @@ async fn rewind_provider(
                     // The turns to drop: something to send.
                     turns: 1,
                     boundary: opencode_boundary(thread, effect.target, &native),
-                    thread_start: effect.target == 0,
-                    target_ref: target_turn_ref(thread, effect.target),
+                    thread_start: effect.target == 0 || is_intermediate_baseline,
+                    target_ref: if is_intermediate_baseline {
+                        None
+                    } else {
+                        target_turn_ref(thread, effect.target)
+                    },
                     later: later_turn_refs(thread, effect.target, &native),
                 }
             }
             // Claude: from a turn on (the thread's start, a new session, is not ported yet).
             crate::workspace::provider::CLAUDE_AGENT
-                if effect.target > 0 && runs_to_roll_back(thread, effect.target) =>
+                if effect.target > 0
+                    && !is_intermediate_baseline
+                    && runs_to_roll_back(thread, effect.target) =>
             {
                 crate::workspace::ProviderRewind {
                     turns: 1,
@@ -331,6 +348,7 @@ async fn rewind_provider(
                     Some(entry) => crate::workspace::ProviderRewind {
                         turns: 1,
                         boundary: Some(entry),
+                        thread_start: is_intermediate_baseline,
                         ..Default::default()
                     },
                     // No later turn names where the session goes on: nothing to fork.

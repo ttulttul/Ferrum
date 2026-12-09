@@ -947,10 +947,7 @@ async fn start_run<H: CommandHost>(
             // run reads the same on both servers and sorts by ordinal there.
             let next_ordinal = t.next_run_ordinal();
             let wire_id = Some(Run::reference_id(thread_id, next_ordinal));
-            let baseline_ordinal = t
-                .checkpoints
-                .is_empty()
-                .then_some(next_ordinal.saturating_sub(1) as u64);
+            let baseline_ordinal = t.checkpoints.is_empty().then_some(0u64);
             (t.cwd.clone(), baseline_ordinal, wire_id, t.stored_row())
         })
         .ok_or_else(|| anyhow::anyhow!("thread not found"))?;
@@ -3578,14 +3575,6 @@ async fn apply_command<H: CommandHost>(
                             rewind_checkpoint(&checkpoints, target.turn_count).is_some()
                         })
                     });
-            if !target.ready
-                && !repository_target
-                && command.get("restoreFiles").and_then(Value::as_bool) != Some(false)
-            {
-                return Err(anyhow::anyhow!(format!(
-                    "Checkpoint {checkpoint_id} is missing and cannot be restored."
-                )));
-            }
             let expected_scope = crate::thread_projection::checkpoint_scope_id(thread_id);
             if command["scopeId"].as_str() != Some(expected_scope.as_str()) {
                 return Err(anyhow::anyhow!(format!(
@@ -3594,6 +3583,55 @@ async fn apply_command<H: CommandHost>(
                 )));
             }
             let restore_files = command.get("restoreFiles").and_then(Value::as_bool) != Some(false);
+            // Intermediate baseline (`ordinalWithinScope > 0`, `baseline: true`):
+            // only conversation-only rewinds backed by an inline handoff are allowed
+            // (`Orchestrator.ts:16003-16028`).
+            if target.baseline && target.turn_count > 0 {
+                if restore_files {
+                    return Err(anyhow::anyhow!(
+                        "The preceding run has no file checkpoint. Rewind the conversation and keep file changes."
+                    ));
+                }
+                let has_inline_handoff = {
+                    let store = state.store.read().await;
+                    store.threads.get(thread_id).is_some_and(|thread| {
+                        let source_idx = target.turn_count.saturating_sub(1) as usize;
+                        let source_failed = thread
+                            .runs
+                            .get(source_idx)
+                            .is_some_and(|r| r.status == "failed");
+                        let dest_wire_id = thread
+                            .runs
+                            .get(target.turn_count as usize)
+                            .map(crate::Run::wire_id);
+                        source_failed
+                            && dest_wire_id.is_some_and(|dest_id| {
+                                let stored_handoffs = thread
+                                    .stored
+                                    .as_ref()
+                                    .and_then(|s| s.get()["contextHandoffs"].as_array());
+                                thread
+                                    .context_handoffs
+                                    .iter()
+                                    .chain(stored_handoffs.into_iter().flatten())
+                                    .any(|handoff| {
+                                        handoff["targetRunId"].as_str() == Some(dest_id.as_str())
+                                            && handoff["delivery"]["status"].as_str()
+                                                == Some("inline")
+                                    })
+                            })
+                    })
+                };
+                if !has_inline_handoff {
+                    return Err(anyhow::anyhow!(
+                        "The provider conversation cannot be restored to the start of this handoff."
+                    ));
+                }
+            } else if !target.ready && !repository_target && restore_files {
+                return Err(anyhow::anyhow!(format!(
+                    "Checkpoint {checkpoint_id} is missing and cannot be restored."
+                )));
+            }
             // A thread in its project folder shares it with everyone else's changes: its files
             // are never restored (`isCheckpointRestoreIsolated`).
             let folder = {
