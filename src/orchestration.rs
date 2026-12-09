@@ -655,6 +655,7 @@ async fn close_pending_link_requests<H: CommandHost>(
 /// Why the reference detaches the provider session for a thread change
 /// (`provider-session.detached`), or `None` when the change keeps it.
 const PROVIDER_CHANGED: &str = "Provider or model selection changed.";
+const TOOLS_CHANGED: &str = "Tools changed.";
 
 fn detach_reason(command_type: &str, command: &Value, row: &Value) -> Option<&'static str> {
     match command_type {
@@ -687,6 +688,11 @@ fn detach_reason(command_type: &str, command: &Value, row: &Value) -> Option<&'s
             let next = command["modelSelection"]["instanceId"].as_str();
             (next.is_some() && next != current).then_some(PROVIDER_CHANGED)
         }
+        "thread.tool-overrides.set" => (!crate::mcp_gateway::thread_tool_overrides_equal(
+            row.get("toolOverrides"),
+            command.get("toolOverrides"),
+        ))
+        .then_some(TOOLS_CHANGED),
         _ => None,
     }
 }
@@ -2062,6 +2068,7 @@ async fn apply_command<H: CommandHost>(
         | "thread.runtime-mode.set"
         | "thread.interaction-mode.set"
         | "thread.model-selection.set"
+        | "thread.tool-overrides.set"
         | "thread.tag.set"
         | "thread.auto-settle.set"
         | "thread.pin.reorder"
@@ -2407,6 +2414,16 @@ async fn apply_command<H: CommandHost>(
                         row["tags"] = json!(tags);
                         patch.insert("tags".into(), serde_json::json!(tags));
                     }
+                    "thread.tool-overrides.set" => {
+                        let overrides =
+                            crate::mcp_gateway::validate_tool_overrides(&command["toolOverrides"])
+                                .map_err(anyhow::Error::msg)?;
+                        // Preserve `updatedAt` (matches Orchestrator.ts `thread.tool-overrides.set`).
+                        if let Some(obj) = row.as_object_mut() {
+                            obj.shift_remove("updatedAt");
+                            obj.insert("toolOverrides".into(), overrides);
+                        }
+                    }
                     _ => {}
                 }
                 patch.insert("row".into(), row);
@@ -2416,6 +2433,11 @@ async fn apply_command<H: CommandHost>(
                     {
                         return Err(anyhow::anyhow!(format!(
                             "Thread {thread_id} has an active turn. Wait for it to finish, then retry the provider selection change."
+                        )));
+                    }
+                    if reason == TOOLS_CHANGED && thread_has_active_run(&state, thread_id).await {
+                        return Err(anyhow::anyhow!(format!(
+                            "Thread {thread_id} has an active turn. Wait for it to finish, then retry the tool change."
                         )));
                     }
                 }

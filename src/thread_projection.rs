@@ -4,13 +4,30 @@ use serde_json::{json, Map, Value};
 const APP_FIELDS: &[&str] = include!(concat!(env!("OUT_DIR"), "/OrchestrationV2AppThread.rs"));
 const SHELL_FIELDS: &[&str] = include!(concat!(env!("OUT_DIR"), "/OrchestrationV2ThreadShell.rs"));
 
-fn ordered(fields: &[&str], row: &Value) -> Value {
-    Value::Object(
-        fields
-            .iter()
-            .filter_map(|&k| row.get(k).map(|v| (k.to_string(), v.clone())))
-            .collect(),
-    )
+/// Orders `OrchestrationV2AppThread` fields, inserting `toolOverrides` right
+/// after `tags` ONLY when present as an object (Phase-1 CI compatibility:
+/// threads without overrides serialize identically to `2e830d77`).
+fn ordered_app_thread(row: &Value) -> Value {
+    let mut out = Map::new();
+    let mut inserted_overrides = false;
+    let overrides = row.get("toolOverrides").filter(|v| v.is_object());
+    for &k in APP_FIELDS {
+        if let Some(v) = row.get(k) {
+            out.insert(k.to_string(), v.clone());
+        }
+        if k == "tags" {
+            if let Some(ov) = overrides {
+                out.insert("toolOverrides".to_string(), ov.clone());
+                inserted_overrides = true;
+            }
+        }
+    }
+    if !inserted_overrides {
+        if let Some(ov) = overrides {
+            out.insert("toolOverrides".to_string(), ov.clone());
+        }
+    }
+    Value::Object(out)
 }
 
 /// `withMessageSenderNote`: `text` as the provider reads it, after a line
@@ -355,6 +372,9 @@ pub(crate) fn created(command: &Value, at: &str) -> Value {
                 row[key] = command[key].clone();
             }
         }
+    }
+    if command.get("toolOverrides").is_some_and(Value::is_object) {
+        row["toolOverrides"] = command["toolOverrides"].clone();
     }
     row
 }
@@ -1371,7 +1391,7 @@ impl Thread {
                 .map(crate::wire_items::wire_item)
                 .collect();
         }
-        let mut app = ordered(APP_FIELDS, &row);
+        let mut app = ordered_app_thread(&row);
         if let Some(handoff) = row.get("handoff").filter(|v| v.is_object()) {
             app["handoff"] = handoff.clone();
         }
@@ -1810,7 +1830,7 @@ fn stored_projection_owned(
     let mut projection = stored;
     // The thread's fields in the contract's order, as the reference encodes
     // it; a change made here adds its fields at the end of the stored record.
-    let mut thread = ordered(APP_FIELDS, &projection["thread"]);
+    let mut thread = ordered_app_thread(&projection["thread"]);
     if let Some(handoff) = projection["thread"]
         .get("handoff")
         .filter(|v| v.is_object())
