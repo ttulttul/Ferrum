@@ -1,4 +1,5 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use futures_util::StreamExt;
 use indexmap::IndexMap;
 use rand::{rngs::OsRng, RngCore};
 use reqwest::Client;
@@ -17,6 +18,8 @@ const EXCHANGE_PATH: &str = "/api/v1/auth/keys";
 // OpenRouter's codes last ten minutes; a sign-in left open longer is abandoned.
 const SIGN_IN_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const MAX_PENDING: usize = 16;
+pub(crate) const MAX_OUTCOMES: usize = 64;
+pub(crate) const MAX_EXCHANGE_BODY_BYTES: usize = 64 * 1024;
 
 pub(crate) const SIGN_IN_PAGE_HEADERS: [(&str, &str); 4] = [
     ("cache-control", "no-store"),
@@ -152,12 +155,17 @@ impl OpenRouterSignIn {
                 Ok(()) => "signed-in",
                 Err(reason) => reason.as_str(),
             };
+            let now = Instant::now();
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.outcomes.retain(|_, entry| entry.expires_at > now);
+            while guard.outcomes.len() >= MAX_OUTCOMES {
+                guard.outcomes.shift_remove_index(0);
+            }
             guard.outcomes.insert(
                 state.to_owned(),
                 FinishedSignIn {
                     status,
-                    expires_at: Instant::now() + SIGN_IN_LIFETIME,
+                    expires_at: now + SIGN_IN_LIFETIME,
                 },
             );
         }
@@ -206,10 +214,17 @@ impl OpenRouterSignIn {
         struct ExchangedKey {
             key: String,
         }
-        let exchanged = response
-            .json::<ExchangedKey>()
-            .await
-            .map_err(|_| OpenRouterSignInErrorReason::Unavailable)?;
+        let mut stream = response.bytes_stream();
+        let mut body = Vec::new();
+        while let Some(next) = stream.next().await {
+            let chunk = next.map_err(|_| OpenRouterSignInErrorReason::Unavailable)?;
+            if body.len().saturating_add(chunk.len()) > MAX_EXCHANGE_BODY_BYTES {
+                return Err(OpenRouterSignInErrorReason::Unavailable);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let exchanged: ExchangedKey =
+            serde_json::from_slice(&body).map_err(|_| OpenRouterSignInErrorReason::Unavailable)?;
 
         save_key(exchanged.key)
             .await

@@ -1,12 +1,13 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::{Stream, StreamExt};
+use indexmap::IndexMap;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -32,6 +33,8 @@ pub(crate) const WORD_TIMING_MODEL_ID: &str = "word-timing";
 const WORD_TIMING_MODEL_SIZE: u64 = 205_171_744;
 const CLOUD_SYNTHESIS_TEXT_LIMIT: usize = 1_000;
 const MAX_SYNTHESIS_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_SYNTHESIS_JOBS: usize = 64;
+const MAX_SAFE_INT: u64 = (1u64 << 53) - 1;
 // Upper bound on raw NDJSON bytes buffered before a newline (covers base64 audio + alignment JSON).
 const MAX_NDJSON_LINE_BYTES: usize = MAX_SYNTHESIS_BYTES * 2;
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
@@ -159,11 +162,14 @@ pub(crate) fn parse_synthesis_request(input: &Value) -> Result<SynthesisRequest,
 
 pub(crate) fn parse_non_negative_int(value: &Value) -> Option<usize> {
     if let Some(n) = value.as_u64() {
-        return usize::try_from(n).ok();
+        if n <= MAX_SAFE_INT {
+            return usize::try_from(n).ok();
+        }
+        return None;
     }
     if let Some(n) = value.as_f64() {
-        if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= usize::MAX as f64 {
-            return Some(n as usize);
+        if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= MAX_SAFE_INT as f64 {
+            return usize::try_from(n as u64).ok();
         }
     }
     None
@@ -1017,7 +1023,9 @@ struct JobInner {
     words: Vec<SynthesisWord>,
     levels: Vec<SynthesisLevel>,
     duration: Mp3Duration,
+    pcm_duration_seconds: f64,
     failed: bool,
+    expired: bool,
     readers: usize,
     ever_read: bool,
     idle: u64,
@@ -1038,7 +1046,9 @@ impl StreamJob {
                 words: Vec::new(),
                 levels: Vec::new(),
                 duration: Mp3Duration::new(),
+                pcm_duration_seconds: 0.0,
                 failed: false,
+                expired: false,
                 readers: 0,
                 ever_read: false,
                 idle: 0,
@@ -1052,6 +1062,16 @@ impl StreamJob {
         let count = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.duration.push(&chunk);
+            guard.chunks.push(chunk);
+            guard.chunks.len()
+        };
+        self.progress_tx.send_modify(|p| p.chunks = count);
+    }
+
+    fn push_pcm_chunk(&self, chunk: Vec<u8>, duration_seconds: f64) {
+        let count = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pcm_duration_seconds += duration_seconds;
             guard.chunks.push(chunk);
             guard.chunks.len()
         };
@@ -1100,7 +1120,7 @@ pub(crate) struct SynthesisService {
     installed: Mutex<HashSet<String>>,
     linked: Mutex<HashMap<String, String>>,
     openrouter_catalog: AsyncMutex<Option<(Instant, Vec<Value>)>>,
-    jobs: Arc<Mutex<HashMap<String, Arc<StreamJob>>>>,
+    jobs: Arc<Mutex<IndexMap<String, Arc<StreamJob>>>>,
 }
 
 impl SynthesisService {
@@ -1109,8 +1129,64 @@ impl SynthesisService {
             installed: Mutex::new(HashSet::new()),
             linked: Mutex::new(HashMap::new()),
             openrouter_catalog: AsyncMutex::new(None),
-            jobs: Arc::new(Mutex::new(HashMap::new())),
+            jobs: Arc::new(Mutex::new(IndexMap::new())),
         }
+    }
+
+    fn has_job_capacity_or_evictable(&self) -> bool {
+        let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if jobs.len() < MAX_SYNTHESIS_JOBS {
+            return true;
+        }
+        jobs.values().any(|existing| {
+            let inner = existing.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.readers == 0
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn job_count(&self) -> usize {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn abort_job(&self, token: &str) -> bool {
+        let job = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(token)
+            .cloned();
+        let Some(job) = job else {
+            return false;
+        };
+        let abort = job
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .abort_handle
+            .clone();
+        if let Some(handle) = abort {
+            handle.abort();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_job_expired(&self, token: &str) -> bool {
+        let job = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(token)
+            .cloned();
+        let Some(job) = job else {
+            return false;
+        };
+        job.inner.lock().unwrap_or_else(|e| e.into_inner()).expired = true;
+        true
     }
 
     pub(crate) fn word_timing_model(&self) -> Value {
@@ -1564,12 +1640,27 @@ impl SynthesisService {
             self.check_local_stream_ready(&request.model)?;
             unreachable!();
         }
+        if !self.has_job_capacity_or_evictable() {
+            return Err(SpeechError::Synthesis(provider, "unavailable"));
+        }
         let job = StreamJob::new();
         let (first_tx, first_rx) = oneshot::channel::<Result<(), SpeechError>>();
         let this = Arc::clone(self);
         let job_clone = Arc::clone(&job);
 
         let handle = tokio::spawn(async move {
+            // Ensure abnormal task termination (abort or panic) wakes any active
+            // audio/timings subscribers with `done = true, failed = true` instead of hanging.
+            struct FinishOnDrop(Option<Arc<StreamJob>>);
+            impl Drop for FinishOnDrop {
+                fn drop(&mut self) {
+                    if let Some(job) = self.0.take() {
+                        job.finish(true);
+                    }
+                }
+            }
+            let mut finish_guard = FinishOnDrop(Some(Arc::clone(&job_clone)));
+
             let mut first_tx = Some(first_tx);
             let res = run_cloud_synthesis(
                 &this,
@@ -1590,6 +1681,7 @@ impl SynthesisService {
                 .chunks
                 .is_empty();
             job_clone.finish(failed);
+            finish_guard.0 = None;
             if let Some(tx) = first_tx.take() {
                 match res {
                     Err(err) => {
@@ -1632,11 +1724,42 @@ impl SynthesisService {
         }
 
         let token = Uuid::new_v4().to_string();
-        self.jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(token.clone(), Arc::clone(&job));
+        let evicted_aborts: Vec<tokio::task::AbortHandle> = {
+            let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut aborts = Vec::new();
+            while jobs.len() >= MAX_SYNTHESIS_JOBS {
+                let victim_idx = jobs
+                    .iter()
+                    .enumerate()
+                    .find_map(|(idx, (_, existing))| {
+                        let done = existing.progress_tx.borrow().done;
+                        let inner = existing.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        (done && inner.readers == 0).then_some(idx)
+                    })
+                    .or_else(|| {
+                        jobs.iter().enumerate().find_map(|(idx, (_, existing))| {
+                            let inner = existing.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            (inner.readers == 0).then_some(idx)
+                        })
+                    });
+                let Some(idx) = victim_idx else {
+                    return Err(SpeechError::Synthesis(provider, "unavailable"));
+                };
+                if let Some((_, victim)) = jobs.shift_remove_index(idx) {
+                    let mut inner = victim.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.expired = true;
+                    if let Some(abort) = inner.abort_handle.clone() {
+                        aborts.push(abort);
+                    }
+                }
+            }
+            jobs.insert(token.clone(), Arc::clone(&job));
+            aborts
+        };
         abort_guard.0 = None;
+        for abort in evicted_aborts {
+            abort.abort();
+        }
         schedule_idle_expiry(Arc::clone(&self.jobs), token.clone(), job);
         Ok(token)
     }
@@ -1687,7 +1810,7 @@ impl SynthesisService {
             out["levels"] = json!(levels);
         }
         if timed && !guard.failed {
-            out["durationSeconds"] = json!(guard.duration.seconds);
+            out["durationSeconds"] = json!(guard.duration.seconds + guard.pcm_duration_seconds);
         }
         out
     }
@@ -1705,6 +1828,9 @@ impl SynthesisService {
             .cloned()?;
         let (head, served) = {
             let mut guard = job.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.expired {
+                return None;
+            }
             let head = if let Some(seconds) = at {
                 let bytes = join_chunks(&guard.chunks);
                 let frame = mp3_frame_at(&bytes, seconds)?;
@@ -1723,7 +1849,7 @@ impl SynthesisService {
         let token_owned = token.to_owned();
 
         struct ReaderGuard {
-            jobs: Arc<Mutex<HashMap<String, Arc<StreamJob>>>>,
+            jobs: Arc<Mutex<IndexMap<String, Arc<StreamJob>>>>,
             token: String,
             job: Arc<StreamJob>,
         }
@@ -1817,7 +1943,7 @@ where
 }
 
 fn schedule_idle_expiry(
-    jobs: Arc<Mutex<HashMap<String, Arc<StreamJob>>>>,
+    jobs: Arc<Mutex<IndexMap<String, Arc<StreamJob>>>>,
     token: String,
     job: Arc<StreamJob>,
 ) {
@@ -1837,15 +1963,16 @@ fn schedule_idle_expiry(
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
         let abort = {
-            let inner = job.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if inner.idle != generation || inner.readers > 0 {
+            let mut inner = job.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.idle != generation || inner.readers > 0 || inner.expired {
                 return;
             }
+            inner.expired = true;
             inner.abort_handle.clone()
         };
         jobs.lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&token);
+            .shift_remove(&token);
         if let Some(handle) = abort {
             handle.abort();
         }
@@ -1944,6 +2071,7 @@ async fn run_cloud_synthesis(
     });
 
     let mut elapsed = 0.0_f64;
+    let mut total_size = 0usize;
     for (span_start, span_text) in spans {
         let piece_req = SynthesisRequest {
             text: span_text.clone(),
@@ -1951,6 +2079,7 @@ async fn run_cloud_synthesis(
         };
         let piece_offset = elapsed;
         let mut piece_duration = Mp3Duration::new();
+        let mut piece_pcm_seconds = 0.0_f64;
 
         // Snapshot credential before any async model lookup (mirrors CloudSpeech.ts).
         let initial_source = settings
@@ -2069,7 +2198,6 @@ async fn run_cloud_synthesis(
             ));
         }
 
-        let mut total_size = 0usize;
         if provider == "elevenlabs" {
             let mut aligner = AlignedWords::new(&piece_req.text);
             let mut line_buf: Vec<u8> = Vec::new();
@@ -2153,7 +2281,7 @@ async fn run_cloud_synthesis(
                 if chunk.is_empty() {
                     continue;
                 }
-                total_size += chunk.len();
+                total_size = total_size.saturating_add(chunk.len());
                 if total_size > MAX_SYNTHESIS_BYTES {
                     return Err(SpeechError::Synthesis(provider, "unavailable"));
                 }
@@ -2161,6 +2289,7 @@ async fn run_cloud_synthesis(
                     pcm_pending.extend_from_slice(&chunk);
                     let frame_bytes = (channels as usize) * 2;
                     let whole = pcm_pending.len() - (pcm_pending.len() % frame_bytes);
+                    let mut chunk_pcm_seconds = 0.0_f64;
                     if whole > 0 {
                         let samples = decode_mono_pcm16(&pcm_pending[..whole], channels);
                         pcm_pending.drain(..whole);
@@ -2169,15 +2298,20 @@ async fn run_cloud_synthesis(
                             rate,
                             pcm_seconds + MP3_ENCODER_DELAY_SAMPLES / rate as f64,
                         );
-                        pcm_seconds += samples.len() as f64 / rate as f64;
+                        let delta = samples.len() as f64 / rate as f64;
+                        pcm_seconds += delta;
+                        piece_pcm_seconds += delta;
+                        chunk_pcm_seconds = delta;
                         emit_levels(levels, &mut lead, job);
                     }
+                    emit_pcm_chunk(chunk.to_vec(), chunk_pcm_seconds, &mut lead, job, first_tx);
+                } else {
+                    piece_duration.push(&chunk);
+                    emit_chunk(chunk.to_vec(), &mut lead, job, first_tx);
                 }
-                piece_duration.push(&chunk);
-                emit_chunk(chunk.to_vec(), &mut lead, job, first_tx);
             }
         }
-        elapsed = piece_offset + piece_duration.seconds;
+        elapsed = piece_offset + piece_duration.seconds + piece_pcm_seconds;
     }
 
     if let Some(buf) = lead.as_mut() {
@@ -2248,6 +2382,20 @@ fn expand_home_path(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+/// Resolves parent directory symlinks / `..` segments while preserving the final
+/// file component's name (so symlinked model caches like HuggingFace snapshots keep
+/// their human-readable filename instead of collapsing to a blob SHA-256).
+fn normalize_file_path(path: &Path) -> PathBuf {
+    if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                return canon_parent.join(file_name);
+            }
+        }
+    }
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 fn resolve_link_root(raw_path: &str) -> Option<PathBuf> {
     let resolve = |candidate: &str| {
         let expanded = expand_home_path(candidate);
@@ -2258,10 +2406,15 @@ fn resolve_link_root(raw_path: &str) -> Option<PathBuf> {
                 .map(|cwd| cwd.join(&expanded))
                 .unwrap_or(expanded)
         };
-        std::fs::canonicalize(&abs).ok()
+        let meta = std::fs::metadata(&abs).ok()?;
+        if meta.is_file() {
+            Some(normalize_file_path(&abs))
+        } else {
+            std::fs::canonicalize(&abs).ok()
+        }
     };
-    if let Some(canon) = resolve(raw_path) {
-        return Some(canon);
+    if let Some(resolved) = resolve(raw_path) {
+        return Some(resolved);
     }
     let trimmed = raw_path.trim();
     if trimmed != raw_path {
@@ -2291,6 +2444,7 @@ fn scan_local_link_candidates(raw_path: &str) -> Vec<(&'static str, String)> {
     };
     let mut matched: Vec<(&'static str, String)> = Vec::new();
     let mut seen_models: HashSet<&'static str> = HashSet::new();
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     let mut pending: Vec<(PathBuf, usize)> = vec![(root, LINK_SEARCH_DEPTH)];
     let mut visited = 0usize;
     while let Some((entry, depth)) = pending.pop() {
@@ -2302,17 +2456,40 @@ fn scan_local_link_candidates(raw_path: &str) -> Vec<(&'static str, String)> {
             continue;
         };
         if meta.is_file() {
-            let canon = std::fs::canonicalize(&entry).unwrap_or(entry);
-            if let Some(name) = canon.file_name().and_then(|n| n.to_str()) {
-                if let Some(model_id) = match_local_model_filename(name) {
-                    if seen_models.insert(model_id) {
-                        matched.push((model_id, canon.to_string_lossy().into_owned()));
-                    }
+            let entry_match = entry
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(match_local_model_filename);
+            let canon = std::fs::canonicalize(&entry).ok();
+            let model_id = entry_match.or_else(|| {
+                canon
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .and_then(match_local_model_filename)
+            });
+            if let Some(model_id) = model_id {
+                if seen_models.insert(model_id) {
+                    let linked_path = if entry_match.is_some() {
+                        normalize_file_path(&entry)
+                    } else {
+                        canon.unwrap_or_else(|| normalize_file_path(&entry))
+                    };
+                    matched.push((model_id, linked_path.to_string_lossy().into_owned()));
                 }
             }
         } else if meta.is_dir() && depth > 0 {
+            let Ok(canon_dir) = std::fs::canonicalize(&entry) else {
+                continue;
+            };
+            if !visited_dirs.insert(canon_dir) {
+                continue;
+            }
             if let Ok(entries) = std::fs::read_dir(&entry) {
                 for child in entries.flatten() {
+                    if visited + pending.len() >= LINK_SEARCH_ENTRIES {
+                        break;
+                    }
                     pending.push((child.path(), depth - 1));
                 }
             }
@@ -2364,7 +2541,7 @@ fn process_elevenlabs_line(
     if let Some(b64) = chunk.audio_base64 {
         let audio = STANDARD.decode(b64).map_err(|_| unavailable())?;
         if !audio.is_empty() {
-            *total_size += audio.len();
+            *total_size = total_size.saturating_add(audio.len());
             if *total_size > MAX_SYNTHESIS_BYTES {
                 return Err(unavailable());
             }
@@ -2377,7 +2554,7 @@ fn process_elevenlabs_line(
 
 struct LeadBuffer {
     from: usize,
-    held: Vec<Vec<u8>>,
+    held: Vec<u8>,
     words: Vec<SynthesisWord>,
     levels: Vec<SynthesisLevel>,
     cut: Option<f64>,
@@ -2401,23 +2578,26 @@ impl LeadBuffer {
         if target.is_none() && !force {
             return;
         }
-        let bytes = join_chunks(&self.held);
-        let frame = target.and_then(|s| mp3_frame_at(&bytes, s)).or_else(|| {
-            force.then_some(Mp3FrameOffset {
-                offset: 0,
-                seconds: 0.0,
-            })
-        });
+        let frame = target
+            .and_then(|s| mp3_frame_at(&self.held, s))
+            .or_else(|| {
+                force.then_some(Mp3FrameOffset {
+                    offset: 0,
+                    seconds: 0.0,
+                })
+            });
         let Some(frame) = frame else {
             return;
         };
         self.cut = Some(frame.seconds);
         let words = shift_words(&self.words, self.from, frame.seconds);
         let levels = shift_levels(&self.levels, frame.seconds);
-        self.held.clear();
+        let mut audio = std::mem::take(&mut self.held);
+        if frame.offset > 0 {
+            audio.drain(..frame.offset);
+        }
         self.words.clear();
         self.levels.clear();
-        let audio = bytes[frame.offset..].to_vec();
         if !audio.is_empty() {
             job.push_chunk(audio);
             if let Some(tx) = first_tx.take() {
@@ -2461,12 +2641,30 @@ fn emit_chunk(
 ) {
     if let Some(buf) = lead.as_mut() {
         if buf.cut.is_none() {
-            buf.held.push(chunk);
+            buf.held.extend_from_slice(&chunk);
             buf.release(false, job, first_tx);
             return;
         }
     }
     job.push_chunk(chunk);
+    if let Some(tx) = first_tx.take() {
+        let _ = tx.send(Ok(()));
+    }
+}
+
+fn emit_pcm_chunk(
+    chunk: Vec<u8>,
+    duration_seconds: f64,
+    lead: &mut Option<LeadBuffer>,
+    job: &StreamJob,
+    first_tx: &mut Option<oneshot::Sender<Result<(), SpeechError>>>,
+) {
+    if let Some(buf) = lead.as_mut() {
+        if buf.cut.is_none() {
+            buf.release(true, job, first_tx);
+        }
+    }
+    job.push_pcm_chunk(chunk, duration_seconds);
     if let Some(tx) = first_tx.take() {
         let _ = tx.send(Ok(()));
     }

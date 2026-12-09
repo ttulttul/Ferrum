@@ -86,6 +86,8 @@ struct Options {
     #[serde(rename = "speechTranslateToEnglish")]
     _translate: bool,
     speech_custom_words: Vec<Word>,
+    #[serde(default, deserialize_with = "deserialize_optional_hints")]
+    speech_hints: Option<Vec<String>>,
     speech_remove_filler_words: bool,
     speech_correction_word: Option<String>,
     #[serde(default = "yes")]
@@ -93,6 +95,12 @@ struct Options {
 }
 fn yes() -> bool {
     true
+}
+fn deserialize_optional_hints<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::<String>::deserialize(deserializer).map(Some)
 }
 fn valid_words(words: &[Word]) -> bool {
     let mut seen = HashSet::new();
@@ -106,6 +114,25 @@ fn valid_words(words: &[Word]) -> bool {
                 })
         })
 }
+fn valid_hints(hints: &[String]) -> bool {
+    hints.len() <= 8
+        && hints.iter().all(|s| {
+            let len = s.encode_utf16().count();
+            (1..=50).contains(&len)
+        })
+}
+/// Hints first, so they survive the 100-term cap that cloud providers enforce.
+fn speech_recognition_words<'a>(
+    hints: Option<&'a [String]>,
+    words: &'a [Word],
+) -> impl Iterator<Item = &'a str> {
+    hints
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .chain(words.iter().map(|w| w.term.as_str()))
+        .take(100)
+}
 fn parse_recording(data: &[u8]) -> Result<(Options, &[u8]), SpeechError> {
     let invalid = || SpeechError::Invalid("invalid_audio");
     let len = u32::from_le_bytes(data.get(..4).ok_or_else(invalid)?.try_into().unwrap()) as usize;
@@ -115,6 +142,10 @@ fn parse_recording(data: &[u8]) -> Result<(Options, &[u8]), SpeechError> {
     let options: Options = serde_json::from_slice(&data[4..4 + len]).map_err(|_| invalid())?;
     if !(2..=16).contains(&options.speech_language.encode_utf16().count())
         || !valid_words(&options.speech_custom_words)
+        || options
+            .speech_hints
+            .as_deref()
+            .is_some_and(|hints| !valid_hints(hints))
         || options
             .speech_correction_word
             .as_ref()
@@ -188,6 +219,11 @@ impl VoiceService {
         guard.xai = xai.to_owned();
         guard.openrouter = openrouter.to_owned();
         guard.elevenlabs = elevenlabs.to_owned();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthesis_service(&self) -> &Arc<synthesis::SynthesisService> {
+        &self.synthesis
     }
 
     fn cloud_endpoints(&self) -> synthesis::CloudEndpoints {
@@ -677,11 +713,12 @@ impl VoiceService {
             if known {
                 form = form.text("language_code", lang.to_owned());
             }
-            for word in &options.speech_custom_words {
-                if word.term.encode_utf16().count() <= 50
-                    && word.term.split_whitespace().count() <= 5
-                {
-                    form = form.text("keyterms", word.term.clone());
+            for term in speech_recognition_words(
+                options.speech_hints.as_deref(),
+                &options.speech_custom_words,
+            ) {
+                if term.encode_utf16().count() <= 50 && term.split_whitespace().count() <= 5 {
+                    form = form.text("keyterms", term.to_owned());
                 }
             }
             form = form.text("tag_audio_events", "false");
@@ -711,13 +748,16 @@ impl VoiceService {
                     lang.to_owned(),
                 )
             }
-            for word in &options.speech_custom_words {
-                if openai && word.term.contains(['<', '>', '\r', '\n']) {
+            for term in speech_recognition_words(
+                options.speech_hints.as_deref(),
+                &options.speech_custom_words,
+            ) {
+                if openai && term.contains(['<', '>', '\r', '\n']) {
                     continue;
                 }
                 form = form.text(
                     if openai { "keywords[]" } else { "keyterm" },
-                    word.term.clone(),
+                    term.to_owned(),
                 );
             }
             if !openai {
