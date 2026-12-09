@@ -141,6 +141,10 @@ fn parse_write_value(value: &Value) -> Result<WriteValue, Refusal> {
         return Ok(WriteValue::Stored);
     }
     if let Some(sr) = obj.get("secretRef").and_then(Value::as_str) {
+        let trimmed = crate::settings::schema::trim(sr);
+        if trimmed.is_empty() {
+            return Err(invalid_arguments());
+        }
         let prefix = match obj.get("prefix") {
             None => None,
             Some(Value::String(p)) => Some(p.clone()),
@@ -153,7 +157,7 @@ fn parse_write_value(value: &Value) -> Result<WriteValue, Refusal> {
             return Err(invalid_arguments());
         }
         return Ok(WriteValue::SecretRef {
-            secret_ref: sr.to_owned(),
+            secret_ref: trimmed.to_owned(),
             prefix,
         });
     }
@@ -430,6 +434,9 @@ fn parse_project_server_entry<S: McpHost>(
         return Err(invalid(
             "Give `command` or `url`, or only `enabled` to switch the environment's.",
         ));
+    }
+    if obj.keys().any(|k| k != "enabled") {
+        return Err(invalid_arguments());
     }
     if inherited.is_none() {
         return Err(invalid(
@@ -877,6 +884,36 @@ mod tests {
             bad_proj,
             Err(Refusal::Failure("invalid_request", _))
         ));
+
+        // Unknown key on a project `{ enabled }` switch object is rejected.
+        let extra_key = call(
+            &state,
+            &client,
+            "t3_mcp_server_update",
+            &json!({
+                "projectId": "proj-1",
+                "name": "docs",
+                "server": { "enabled": false, "bogus": 1 }
+            }),
+        )
+        .await;
+        assert!(matches!(extra_key, Err(Refusal::Rpc(-32602, _))));
+
+        // Blank/whitespace `secretRef` is rejected as invalid arguments.
+        let blank_ref = call(
+            &state,
+            &client,
+            "t3_mcp_server_update",
+            &json!({
+                "name": "docs",
+                "server": {
+                    "command": "docs-mcp",
+                    "env": { "TOKEN": { "secretRef": "   " } }
+                }
+            }),
+        )
+        .await;
+        assert!(matches!(blank_ref, Err(Refusal::Rpc(-32602, _))));
 
         // Removing the project override leaves project servers empty.
         let removed = call(

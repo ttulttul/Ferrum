@@ -200,6 +200,7 @@ impl Settings {
     /// without altering the schema-validated `internal()` / `client()` surface,
     /// materializing stored MCP server secrets from `secrets_dir`.
     pub(crate) fn mcp_tools_settings(&self) -> anyhow::Result<Value> {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let raw = self.read_raw_settings()?;
         let extracted = extract_mcp_tools_settings(&raw);
         Ok(self.materialize_mcp_tools(&extracted))
@@ -216,17 +217,13 @@ impl Settings {
         let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;
         if let Some(summary) = self.policy.summary() {
-            let locked_key = if project_id.is_some() {
-                "projectSettingsOverrides"
-            } else {
-                "mcpServers"
-            };
-            let is_locked = summary["lockedSettings"]
-                .as_array()
-                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(locked_key)));
-            if is_locked {
+            if let Some(locked_key) = locked_mcp_server_setting(summary, project_id, name) {
                 let mut e = self.error("write-managed-setting");
                 e["settingKey"] = json!(locked_key);
+                e["cause"] = json!({
+                    "name": "Error",
+                    "message": format!("Setting \"{locked_key}\" is locked by managed policy."),
+                });
                 return Err(e);
             }
         }
@@ -655,6 +652,39 @@ fn valid_account(value: &Value) -> bool {
     })
 }
 
+fn locked_mcp_server_setting(
+    summary: &Value,
+    project_id: Option<&str>,
+    name: &str,
+) -> Option<String> {
+    let locked = summary["lockedSettings"].as_array()?;
+    let env_exact = format!("mcpServers.{name}");
+    let env_prefix = format!("{env_exact}.");
+    let proj_prefixes = project_id.map(|pid| {
+        let proj = format!("projectSettingsOverrides.{pid}");
+        let proj_mcp = format!("{proj}.mcpServers");
+        let proj_exact = format!("{proj_mcp}.{name}");
+        let proj_prefix = format!("{proj_exact}.");
+        (proj, proj_mcp, proj_exact, proj_prefix)
+    });
+    for key in locked.iter().filter_map(Value::as_str) {
+        if key == "mcpServers" || key == env_exact || key.starts_with(&env_prefix) {
+            return Some(key.to_owned());
+        }
+        if let Some((proj, proj_mcp, proj_exact, proj_prefix)) = &proj_prefixes {
+            if key == "projectSettingsOverrides"
+                || key == proj
+                || key == proj_mcp
+                || key == proj_exact
+                || key.starts_with(proj_prefix)
+            {
+                return Some(key.to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn extract_disabled_skills(raw: Option<&Value>) -> Vec<Value> {
     raw.and_then(Value::as_array)
         .into_iter()
@@ -664,6 +694,19 @@ fn extract_disabled_skills(raw: Option<&Value>) -> Vec<Value> {
         .filter(|s| !s.is_empty())
         .map(|s| Value::String(s.to_owned()))
         .collect()
+}
+
+fn extract_project_disabled_skills(raw: Option<&Value>) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    for (name, value) in raw.and_then(Value::as_object).into_iter().flatten() {
+        let trimmed = schema::trim(name);
+        if !trimmed.is_empty() {
+            if let Some(flag) = value.as_bool() {
+                out.insert(trimmed.to_owned(), Value::Bool(flag));
+            }
+        }
+    }
+    out
 }
 
 fn extract_mcp_tools_settings(raw: &Value) -> Value {
@@ -686,9 +729,9 @@ fn extract_mcp_tools_settings(raw: &Value) -> Value {
             }
         }
         if let Some(raw_skills) = entry.get("disabledSkills") {
-            let skills = extract_disabled_skills(Some(raw_skills));
+            let skills = extract_project_disabled_skills(Some(raw_skills));
             if !skills.is_empty() {
-                proj.insert("disabledSkills".into(), Value::Array(skills));
+                proj.insert("disabledSkills".into(), Value::Object(skills));
             }
         }
         if !proj.is_empty() {
@@ -738,8 +781,8 @@ fn preserve_mcp_tools_fields(disk: &mut Value, raw: &Value) {
                 .is_some_and(|m| !m.is_empty());
             let has_skills = entry_obj
                 .get("disabledSkills")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty());
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty());
             if !has_servers && !has_skills {
                 continue;
             }
@@ -848,5 +891,40 @@ mod source_revision_tests {
             )
             .unwrap();
         assert_ne!(settings.source_revisions(), second, "a secret was written");
+    }
+
+    #[test]
+    fn locked_mcp_server_setting_matches_exact_and_nested_paths() {
+        use super::locked_mcp_server_setting;
+        use serde_json::json;
+
+        let summary = json!({
+            "lockedSettings": [
+                "mcpServers.linear",
+                "mcpServers.github.enabled",
+                "projectSettingsOverrides.proj-1.mcpServers.docs"
+            ]
+        });
+        assert_eq!(
+            locked_mcp_server_setting(&summary, None, "linear").as_deref(),
+            Some("mcpServers.linear")
+        );
+        assert_eq!(
+            locked_mcp_server_setting(&summary, None, "github").as_deref(),
+            Some("mcpServers.github.enabled")
+        );
+        assert_eq!(locked_mcp_server_setting(&summary, None, "docs"), None);
+        assert_eq!(
+            locked_mcp_server_setting(&summary, Some("proj-1"), "docs").as_deref(),
+            Some("projectSettingsOverrides.proj-1.mcpServers.docs")
+        );
+        assert_eq!(
+            locked_mcp_server_setting(&summary, Some("proj-2"), "docs"),
+            None
+        );
+        assert_eq!(
+            locked_mcp_server_setting(&summary, Some("proj-2"), "linear").as_deref(),
+            Some("mcpServers.linear")
+        );
     }
 }

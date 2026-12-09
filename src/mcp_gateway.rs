@@ -2349,16 +2349,21 @@ mod native {
             let mut req = self.http.post(endpoint);
             if let Some(secret) = client_secret {
                 if basic_auth_only {
-                    let encoded_id = percent_encoding::utf8_percent_encode(
-                        client_id,
-                        percent_encoding::NON_ALPHANUMERIC,
-                    )
-                    .to_string();
-                    let encoded_secret = percent_encoding::utf8_percent_encode(
-                        secret,
-                        percent_encoding::NON_ALPHANUMERIC,
-                    )
-                    .to_string();
+                    const URI_COMPONENT: &percent_encoding::AsciiSet =
+                        &percent_encoding::NON_ALPHANUMERIC
+                            .remove(b'-')
+                            .remove(b'_')
+                            .remove(b'.')
+                            .remove(b'!')
+                            .remove(b'~')
+                            .remove(b'*')
+                            .remove(b'\'')
+                            .remove(b'(')
+                            .remove(b')');
+                    let encoded_id =
+                        percent_encoding::utf8_percent_encode(client_id, URI_COMPONENT).to_string();
+                    let encoded_secret =
+                        percent_encoding::utf8_percent_encode(secret, URI_COMPONENT).to_string();
                     req = req.basic_auth(encoded_id, Some(encoded_secret));
                 } else {
                     form.push(("client_secret", secret.to_owned()));
@@ -2528,20 +2533,34 @@ mod native {
                 .host_str()
                 .is_some_and(|h| h.ends_with("google.com"));
             {
-                let mut pairs = auth_url.query_pairs_mut();
-                pairs.append_pair("response_type", "code");
-                pairs.append_pair("client_id", &client_id);
-                pairs.append_pair("redirect_uri", &redirect_uri);
-                pairs.append_pair("state", &state);
-                pairs.append_pair("code_challenge", &challenge);
-                pairs.append_pair("code_challenge_method", "S256");
-                pairs.append_pair("resource", url);
+                let mut set_params: Vec<(&str, String)> = vec![
+                    ("response_type", "code".into()),
+                    ("client_id", client_id.clone()),
+                    ("redirect_uri", redirect_uri.clone()),
+                    ("state", state.clone()),
+                    ("code_challenge", challenge.clone()),
+                    ("code_challenge_method", "S256".into()),
+                    ("resource", url.to_owned()),
+                ];
                 if !discovery.scopes.is_empty() {
-                    pairs.append_pair("scope", &discovery.scopes.join(" "));
+                    set_params.push(("scope", discovery.scopes.join(" ")));
                 }
                 if is_google {
-                    pairs.append_pair("access_type", "offline");
-                    pairs.append_pair("prompt", "consent");
+                    set_params.push(("access_type", "offline".into()));
+                    set_params.push(("prompt", "consent".into()));
+                }
+                let kept: Vec<(String, String)> = auth_url
+                    .query_pairs()
+                    .filter(|(k, _)| !set_params.iter().any(|(sk, _)| *sk == k.as_ref()))
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                let mut pairs = auth_url.query_pairs_mut();
+                pairs.clear();
+                for (k, v) in kept {
+                    pairs.append_pair(&k, &v);
+                }
+                for (k, v) in &set_params {
+                    pairs.append_pair(k, v);
                 }
             }
             let started_at = now_ms();
@@ -2589,28 +2608,28 @@ mod native {
                 .flatten()
                 .unwrap_or_default();
             let key = oauth_secret_key(server_name, url);
-            let attempt = self
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&key)
-                .cloned();
-            let now = now_ms();
-            let Some(attempt) = attempt.filter(|a| {
-                now - a.started_at <= PENDING_TTL_MS
-                    && a.url == url
-                    && grant_matches(
-                        transport,
-                        Some(a.configured_client),
-                        &a.client_id,
-                        &a.discovery.issuer,
-                        &a.discovery.token_endpoint,
-                    )
-            }) else {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&key);
+            let attempt = {
+                let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                let now = now_ms();
+                let valid = pending.get(&key).is_some_and(|a| {
+                    now - a.started_at <= PENDING_TTL_MS
+                        && a.url == url
+                        && grant_matches(
+                            transport,
+                            Some(a.configured_client),
+                            &a.client_id,
+                            &a.discovery.issuer,
+                            &a.discovery.token_endpoint,
+                        )
+                });
+                if valid {
+                    pending.get(&key).cloned()
+                } else {
+                    pending.remove(&key);
+                    None
+                }
+            };
+            let Some(attempt) = attempt else {
                 return Err(OAuthError::new(
                     server_name,
                     format!("Start the sign-in to {server_name} again."),
@@ -2839,6 +2858,7 @@ mod native {
             let url = (transport["type"] == "http")
                 .then(|| transport["url"].as_str())
                 .flatten()?;
+            parse_credential_destination(url)?;
             if self
                 .fresh_token(server_name, transport, None)
                 .await
@@ -3098,6 +3118,7 @@ mod native {
                     .await
                     .map(|token| {
                         let mut hdrs = mcp_server_variable_record(&transport["headers"]);
+                        hdrs.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
                         hdrs.insert("authorization".into(), format!("Bearer {token}"));
                         hdrs
                     })
@@ -3225,11 +3246,17 @@ mod native {
             let saved = state
                 .settings
                 .update_mcp_server(None, name, config)
-                .map_err(|_| {
-                    (
-                        "orchestration_error",
-                        "The operation could not be completed.".to_owned(),
-                    )
+                .map_err(|err| {
+                    let code = if err["operation"] == "write-managed-setting" {
+                        "capability_denied"
+                    } else {
+                        "orchestration_error"
+                    };
+                    let msg = err["cause"]["message"]
+                        .as_str()
+                        .unwrap_or("The operation could not be completed.")
+                        .to_owned();
+                    (code, msg)
                 })?;
 
             // serverSaved: sign out of old address if removed or changed.
@@ -4528,7 +4555,7 @@ mod native_tests {
             .await
             .unwrap();
 
-        // Identical overrides succeed even while a run is active.
+        // Identical overrides (including whitespace-padded keys) succeed even while a run is active.
         crate::dispatch_orchestration_command(
             state.clone(),
             json!({
@@ -4536,14 +4563,14 @@ mod native_tests {
                 "commandId": "cmd-set-overrides-same",
                 "threadId": thread_id,
                 "toolOverrides": {
-                    "mcpServers": { "linear": false }
+                    "mcpServers": { " linear ": false }
                 }
             }),
         )
         .await
         .unwrap();
 
-        // Changing overrides while a run is active fails.
+        // Changing overrides while a run is active fails with exact reference message.
         let err = crate::dispatch_orchestration_command(
             state.clone(),
             json!({
@@ -4557,10 +4584,427 @@ mod native_tests {
         )
         .await
         .unwrap_err();
-        assert!(
-            err.to_string().contains("has an active turn"),
-            "unexpected error: {err}"
+        assert_eq!(
+            err["message"],
+            "Tools can change once the thread's current work finishes."
         );
+        assert_eq!(
+            err["cause"]["cause"],
+            "Tools can change once the thread's current work finishes."
+        );
+
+        // A queued run also blocks tool override changes.
+        let queued_thread_id = "thread-tools-queued";
+        crate::dispatch_orchestration_command(
+            state.clone(),
+            json!({
+                "type": "thread.create",
+                "commandId": "cmd-create-queued-thread",
+                "threadId": queued_thread_id,
+                "projectId": project_id,
+                "title": "Queued Thread",
+                "modelSelection": { "provider": "codex", "model": "gpt-5" },
+                "runtimeMode": "full-access",
+                "interactionMode": "default",
+                "branch": null,
+                "worktreePath": null,
+                "createdBy": "user",
+                "creationSource": "web",
+            }),
+        )
+        .await
+        .unwrap();
+        let queued_run: crate::Run = serde_json::from_value(json!({
+            "id": uuid::Uuid::new_v4(),
+            "thread_id": queued_thread_id,
+            "provider": "codex",
+            "status": "queued",
+            "started_at": 11,
+            "finished_at": null,
+            "error": null,
+        }))
+        .unwrap();
+        state
+            .commit(crate::Event::RunStarted(queued_run))
+            .await
+            .unwrap();
+        let queued_err = crate::dispatch_orchestration_command(
+            state.clone(),
+            json!({
+                "type": "thread.tool-overrides.set",
+                "commandId": "cmd-queued-override-conflict",
+                "threadId": queued_thread_id,
+                "toolOverrides": { "mcpServers": { "linear": false } }
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            queued_err["message"],
+            "Tools can change once the thread's current work finishes."
+        );
+
+        // A pending runtime request (even with no active runs) blocks tool override changes.
+        let req_thread_id = "thread-tools-pending-req";
+        crate::dispatch_orchestration_command(
+            state.clone(),
+            json!({
+                "type": "thread.create",
+                "commandId": "cmd-create-req-thread",
+                "threadId": req_thread_id,
+                "projectId": project_id,
+                "title": "Pending Request Thread",
+                "modelSelection": { "provider": "codex", "model": "gpt-5" },
+                "runtimeMode": "full-access",
+                "interactionMode": "default",
+                "branch": null,
+                "worktreePath": null,
+                "createdBy": "user",
+                "creationSource": "web",
+            }),
+        )
+        .await
+        .unwrap();
+        state
+            .commit(crate::Event::ThreadPatched {
+                thread_id: req_thread_id.into(),
+                patch: json!({
+                    "row": {
+                        "runtimeRequests": [{
+                            "id": "req-1",
+                            "threadId": req_thread_id,
+                            "nodeId": "node-1",
+                            "status": "pending",
+                            "kind": "approval",
+                            "createdAt": "2026-01-01T00:00:00.000Z",
+                            "resolvedAt": null,
+                        }]
+                    }
+                }),
+            })
+            .await
+            .unwrap();
+        let req_err = crate::dispatch_orchestration_command(
+            state.clone(),
+            json!({
+                "type": "thread.tool-overrides.set",
+                "commandId": "cmd-req-override-conflict",
+                "threadId": req_thread_id,
+                "toolOverrides": { "mcpServers": { "linear": false } }
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            req_err["message"],
+            "Tools can change once the thread's current work finishes."
+        );
+    }
+
+    #[tokio::test]
+    async fn project_disabled_skills_round_trip_and_survive_update_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path(), vec![]).await.unwrap();
+        std::fs::write(
+            &state.paths.settings,
+            serde_json::to_string_pretty(&json!({
+                "disabledSkills": ["env-off"],
+                "projectSettingsOverrides": {
+                    "proj-skills": {
+                        "disabledSkills": {
+                            " env-off ": false,
+                            "proj-off": true
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let tools_before = state.settings.mcp_tools_settings().unwrap();
+        assert_eq!(
+            tools_before["projectSettingsOverrides"]["proj-skills"]["disabledSkills"],
+            json!({ "env-off": false, "proj-off": true })
+        );
+
+        // Verify `list_agent_tools` applies project `disabledSkills` overrides.
+        let providers = vec![json!({
+            "instanceId": "codex",
+            "skills": [
+                { "name": "env-off", "description": "re-enabled by project", "enabled": true },
+                { "name": "proj-off", "description": "disabled by project", "enabled": true },
+                { "name": "always-on", "description": "enabled everywhere", "enabled": true }
+            ]
+        })];
+        let listed = list_agent_tools(&tools_before, Some("proj-skills"), None, &providers, None);
+        let skills = listed["skills"].as_array().unwrap();
+        let find = |n: &str| skills.iter().find(|s| s["name"] == n).unwrap();
+        assert_eq!(find("env-off")["enabled"], true);
+        assert_eq!(find("proj-off")["enabled"], false);
+        assert_eq!(find("always-on")["enabled"], true);
+
+        // Running an unrelated `server.updateSettings` must NOT wipe project `disabledSkills`.
+        state
+            .settings
+            .update(
+                &json!({ "patch": { "enableAssistantStreaming": false } }),
+                false,
+            )
+            .unwrap();
+        let tools_after = state.settings.mcp_tools_settings().unwrap();
+        assert_eq!(
+            tools_after["projectSettingsOverrides"]["proj-skills"]["disabledSkills"],
+            json!({ "env-off": false, "proj-off": true })
+        );
+    }
+
+    #[tokio::test]
+    async fn turned_off_disallowed_url_never_probes_outbound() {
+        use axum::{routing::any, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let app = Router::new().fallback(any(move || {
+            let hits = hits_clone.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                "ok"
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path(), vec![]).await.unwrap();
+        // Userinfo in URL is rejected by `parse_credential_destination` even on loopback,
+        // and `enabled: false` gives `unavailable == "turned-off"`.
+        let disallowed_url = format!("http://user:pass@127.0.0.1:{}/mcp", addr.port());
+        std::fs::write(
+            &state.paths.settings,
+            serde_json::to_string_pretty(&json!({
+                "mcpGatewayEnabled": true,
+                "mcpServers": {
+                    "internal": {
+                        "enabled": false,
+                        "transport": { "type": "http", "url": disallowed_url, "headers": [] }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let Reply::Success(listed) = dispatch_rpc(&state, "mcpGateway.servers", &json!({}))
+            .await
+            .unwrap()
+        else {
+            panic!("expected Success");
+        };
+        assert_eq!(listed["servers"][0]["unavailable"], "turned-off");
+        assert_eq!(listed["servers"][0]["signIn"], "no-sign-in");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "must not send outbound HTTP probes to disallowed URLs"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn oauth_basic_auth_encoding_query_dedup_and_single_auth_header() {
+        use axum::{
+            http::HeaderMap,
+            routing::{get, post},
+            Json, Router,
+        };
+        use base64::engine::general_purpose::STANDARD;
+
+        let seen_basic = Arc::new(Mutex::new(Option::<String>::None));
+        let seen_mcp_auth_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_basic_clone = seen_basic.clone();
+        let seen_mcp_auth_clone = seen_mcp_auth_headers.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let base_meta = base.clone();
+
+        let app = Router::new()
+            .route(
+                "/.well-known/oauth-protected-resource/mcp",
+                get({
+                    let base = base_meta.clone();
+                    move || async move {
+                        Json(json!({
+                            "resource": format!("{base}/mcp"),
+                            "authorization_servers": [base],
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get({
+                    let base = base_meta.clone();
+                    move || async move {
+                        Json(json!({
+                            "issuer": base,
+                            "authorization_endpoint": format!("{base}/authorize?custom=keep&client_id=stale&state=stale"),
+                            "token_endpoint": format!("{base}/token"),
+                            "token_endpoint_auth_methods_supported": ["client_secret_basic"],
+                            "code_challenge_methods_supported": ["S256"],
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/token",
+                post(move |headers: HeaderMap| {
+                    let seen_basic = seen_basic_clone.clone();
+                    async move {
+                        if let Some(auth) =
+                            headers.get("authorization").and_then(|v| v.to_str().ok())
+                        {
+                            *seen_basic.lock().unwrap() = Some(auth.to_owned());
+                        }
+                        Json(json!({
+                            "access_token": "oauth-tok-1",
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/mcp",
+                post(move |headers: HeaderMap| {
+                    let seen = seen_mcp_auth_clone.clone();
+                    async move {
+                        let vals: Vec<String> = headers
+                            .get_all("authorization")
+                            .iter()
+                            .filter_map(|v| v.to_str().ok().map(str::to_owned))
+                            .collect();
+                        *seen.lock().unwrap() = vals;
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "serverInfo": {
+                                    "name": "mock",
+                                    "icons": [{ "src": "data:image/png;base64,AAAA" }]
+                                }
+                            }
+                        }))
+                    }
+                }),
+            );
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(dir.path(), vec![]).await.unwrap();
+        let client_id = "123-abc_def.apps.example.com";
+        let client_secret = "sec-1_2.3~4";
+        std::fs::write(
+            &state.paths.settings,
+            serde_json::to_string_pretty(&json!({
+                "mcpGatewayEnabled": true,
+                "mcpServers": {
+                    "custom": {
+                        "enabled": true,
+                        "transport": {
+                            "type": "http",
+                            "url": format!("{base}/mcp"),
+                            "headers": [
+                                { "name": "Authorization", "value": "Bearer static-old", "sensitive": false }
+                            ],
+                            "oauth": {
+                                "clientId": client_id,
+                                "clientSecret": { "value": client_secret, "sensitive": false }
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let Reply::Success(started) = dispatch_rpc(
+            &state,
+            "mcpGateway.signIn.start",
+            &json!({ "server": "custom" }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected signIn.start Success");
+        };
+        let auth_url = Url::parse(started["authorizationUrl"].as_str().unwrap()).unwrap();
+        let pairs: Vec<(String, String)> = auth_url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        // Preserves unrelated `custom=keep` and replaces `client_id` & `state` without duplicates.
+        assert!(pairs.iter().any(|(k, v)| k == "custom" && v == "keep"));
+        assert_eq!(pairs.iter().filter(|(k, _)| k == "client_id").count(), 1);
+        assert_eq!(pairs.iter().filter(|(k, _)| k == "state").count(), 1);
+        assert_eq!(
+            pairs.iter().find(|(k, _)| k == "client_id").unwrap().1,
+            client_id
+        );
+
+        let redirect_uri = pairs
+            .iter()
+            .find(|(k, _)| k == "redirect_uri")
+            .unwrap()
+            .1
+            .clone();
+        let oauth_state = pairs.iter().find(|(k, _)| k == "state").unwrap().1.clone();
+
+        let Reply::Success(_) = dispatch_rpc(
+            &state,
+            "mcpGateway.signIn.complete",
+            &json!({
+                "server": "custom",
+                "callbackUrl": format!("{redirect_uri}?code=xyz&state={oauth_state}")
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected signIn.complete Success");
+        };
+
+        // Basic Auth header leaves `-`, `_`, `.`, `~` unencoded per `encodeURIComponent`.
+        let expected_basic = format!(
+            "Basic {}",
+            STANDARD.encode(format!("{client_id}:{client_secret}"))
+        );
+        assert_eq!(
+            seen_basic.lock().unwrap().as_deref(),
+            Some(expected_basic.as_str())
+        );
+
+        // Fetching icons sends ONLY one `authorization` header (the OAuth bearer token).
+        let Reply::Success(icons) = dispatch_rpc(&state, "mcpGateway.serverIcons", &json!({}))
+            .await
+            .unwrap()
+        else {
+            panic!("expected serverIcons Success");
+        };
+        assert_eq!(icons["icons"]["custom"], "data:image/png;base64,AAAA");
+        assert_eq!(
+            seen_mcp_auth_headers.lock().unwrap().as_slice(),
+            &["Bearer oauth-tok-1".to_owned()]
+        );
+
+        task.abort();
     }
 
     #[test]
@@ -4619,6 +5063,26 @@ mod native_tests {
         )));
         assert!(is_defect(crate::dispatch::check(
             &full,
+            "mcpGateway.signIn.start",
+            &json!({ "server": 123 })
+        )));
+        assert!(is_defect(crate::dispatch::check(
+            &full,
+            "mcpGateway.signIn.start",
+            &json!({ "server": "BadName" })
+        )));
+        assert!(is_defect(crate::dispatch::check(
+            &full,
+            "mcpGateway.signIn.start",
+            &json!({ "server": "t3-code" })
+        )));
+        assert!(is_defect(crate::dispatch::check(
+            &full,
+            "mcpGateway.signOut",
+            &json!({ "server": "t3-code-direct" })
+        )));
+        assert!(is_defect(crate::dispatch::check(
+            &full,
             "mcpGateway.signIn.complete",
             &json!({ "server": "linear" })
         )));
@@ -4626,6 +5090,16 @@ mod native_tests {
             &full,
             "tools.list",
             &json!({ "threadId": "" })
+        )));
+        assert!(is_defect(crate::dispatch::check(
+            &full,
+            "tools.list",
+            &json!({ "threadId": null })
+        )));
+        assert!(is_defect(crate::dispatch::check(
+            &full,
+            "tools.list",
+            &json!({ "projectId": null })
         )));
         assert!(crate::dispatch::check(
             &full,

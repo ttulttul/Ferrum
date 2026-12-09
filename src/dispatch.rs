@@ -217,8 +217,13 @@ pub(crate) fn check(
         method,
         "mcpGateway.signIn.start" | "mcpGateway.signIn.complete" | "mcpGateway.signOut"
     ) {
-        if let Some(defect) = trimmed_non_blank_defect(&params["server"], "server", Some(256)) {
-            return Err(Reply::defect(defect));
+        match params.get("server") {
+            Some(Value::String(server)) => {
+                if let Err(issue) = crate::mcp_gateway::validate_mcp_server_name(server) {
+                    return Err(Reply::defect(format!("{issue}\n  at [\"server\"]")));
+                }
+            }
+            _ => return Err(Reply::defect("Expected string\n  at [\"server\"]".into())),
         }
     }
     if method == "mcpGateway.signIn.complete" {
@@ -230,7 +235,7 @@ pub(crate) fn check(
     }
     if method == "tools.list" {
         for field in ["threadId", "projectId"] {
-            if let Some(value) = params.get(field).filter(|v| !v.is_null()) {
+            if let Some(value) = params.get(field) {
                 if let Some(defect) = trimmed_non_blank_defect(value, field, None) {
                     return Err(Reply::defect(defect));
                 }

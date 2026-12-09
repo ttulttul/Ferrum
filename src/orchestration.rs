@@ -688,11 +688,16 @@ fn detach_reason(command_type: &str, command: &Value, row: &Value) -> Option<&'s
             let next = command["modelSelection"]["instanceId"].as_str();
             (next.is_some() && next != current).then_some(PROVIDER_CHANGED)
         }
-        "thread.tool-overrides.set" => (!crate::mcp_gateway::thread_tool_overrides_equal(
-            row.get("toolOverrides"),
-            command.get("toolOverrides"),
-        ))
-        .then_some(TOOLS_CHANGED),
+        "thread.tool-overrides.set" => {
+            let normalized = command
+                .get("toolOverrides")
+                .and_then(|v| crate::mcp_gateway::validate_tool_overrides(v).ok());
+            (!crate::mcp_gateway::thread_tool_overrides_equal(
+                row.get("toolOverrides"),
+                normalized.as_ref().or_else(|| command.get("toolOverrides")),
+            ))
+            .then_some(TOOLS_CHANGED)
+        }
         _ => None,
     }
 }
@@ -712,6 +717,36 @@ async fn thread_has_active_run<H: CommandHost>(state: &Arc<H>, thread_id: &str) 
                     "preparing" | "starting" | "running" | "waiting"
                 )
             })
+        })
+}
+
+/// Matches `Orchestrator.ts::threadHasUnfinishedWork`: any non-terminal run
+/// (including `"queued"`) or any pending runtime request blocks changing tools.
+async fn thread_has_unfinished_work<H: CommandHost>(state: &Arc<H>, thread_id: &str) -> bool {
+    state
+        .store
+        .read()
+        .await
+        .threads
+        .get(thread_id)
+        .is_some_and(|thread| {
+            let projection = thread.projection();
+            let unfinished_run = projection["runs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|run| {
+                    !matches!(
+                        run["status"].as_str(),
+                        Some("completed" | "failed" | "cancelled" | "interrupted" | "rolled_back")
+                    )
+                });
+            let pending_request = projection["runtimeRequests"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|request| request["status"] == "pending");
+            unfinished_run || pending_request
         })
 }
 
@@ -2435,10 +2470,12 @@ async fn apply_command<H: CommandHost>(
                             "Thread {thread_id} has an active turn. Wait for it to finish, then retry the provider selection change."
                         )));
                     }
-                    if reason == TOOLS_CHANGED && thread_has_active_run(&state, thread_id).await {
-                        return Err(anyhow::anyhow!(format!(
-                            "Thread {thread_id} has an active turn. Wait for it to finish, then retry the tool change."
-                        )));
+                    if reason == TOOLS_CHANGED
+                        && thread_has_unfinished_work(&state, thread_id).await
+                    {
+                        return Err(anyhow::anyhow!(
+                            "Tools can change once the thread's current work finishes."
+                        ));
                     }
                 }
                 let sequence = state
