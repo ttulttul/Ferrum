@@ -41,27 +41,77 @@ fn project_scope(scopes: &Value, id: Option<&str>) -> Outcome {
         })
 }
 
+/// Parsed Jira Cloud issue URL: `https://<site>.atlassian.net/browse/<PROJECT>-<n>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JiraIssueLink {
+    pub host: &'static str,
+    pub workspace: String,
+    pub scope: String,
+    pub key: String,
+}
+
+pub(crate) fn parse_jira_issue_url(url: &url::Url) -> Option<JiraIssueLink> {
+    static KEY: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^([A-Z][A-Z0-9_]*)-[1-9][0-9]*$").unwrap());
+    if url.scheme() != "https" || url.port().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    let suffix = ".atlassian.net";
+    if host.len() <= suffix.len()
+        || !host
+            .get(host.len() - suffix.len()..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+    {
+        return None;
+    }
+    let path: Vec<_> = url.path_segments()?.collect();
+    if path.len() < 2 || path[0] != "browse" {
+        return None;
+    }
+    let key = path[1];
+    let scope = KEY.captures(key)?[1].to_owned();
+    Some(JiraIssueLink {
+        host: "atlassian.net",
+        workspace: host.to_ascii_lowercase(),
+        scope,
+        key: key.to_owned(),
+    })
+}
+
 struct IssueUrl<'a> {
     tracker: &'static str,
+    host: &'static str,
     scope: String,
     key: &'a str,
-    workspace: Option<&'a str>,
+    workspace: Option<String>,
 }
 
 fn parse_issue(url: &url::Url) -> Option<IssueUrl<'_>> {
+    static KEY: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^([A-Z][A-Z0-9_]*)-[1-9][0-9]*$").unwrap());
+    if let Some(jira) = parse_jira_issue_url(url) {
+        let key = url.path_segments()?.nth(1)?;
+        return Some(IssueUrl {
+            tracker: "jira",
+            host: jira.host,
+            scope: jira.scope,
+            key,
+            workspace: Some(jira.workspace),
+        });
+    }
     let path: Vec<_> = url.path_segments()?.collect();
     match (url.scheme(), url.host_str()?, path.as_slice()) {
         ("https", "linear.app", [workspace, "issue", key, ..])
             if url.port().is_none() && !workspace.is_empty() =>
         {
-            static KEY: LazyLock<regex::Regex> =
-                LazyLock::new(|| regex::Regex::new(r"^([A-Z][A-Z0-9_]*)-[1-9][0-9]*$").unwrap());
             let captures = KEY.captures(key)?;
             Some(IssueUrl {
                 tracker: "linear",
+                host: "linear.app",
                 scope: captures[1].to_owned(),
                 key,
-                workspace: Some(workspace),
+                workspace: Some((*workspace).to_owned()),
             })
         }
         ("https" | "http", "github.com", [owner, repo, "issues", key, ..])
@@ -72,6 +122,7 @@ fn parse_issue(url: &url::Url) -> Option<IssueUrl<'_>> {
         {
             Some(IssueUrl {
                 tracker: "github",
+                host: "github.com",
                 scope: format!("{owner}/{repo}"),
                 key,
                 workspace: None,
@@ -107,12 +158,13 @@ async fn resolve<S: McpHost>(
         || message("Issue operation resolveUrl failed: This is not a recognised issue URL.");
     let url = url::Url::parse(raw).map_err(|_| invalid())?;
     let parsed = parse_issue(&url).ok_or_else(invalid)?;
+    let authority = &url[url::Position::BeforeHost..url::Position::AfterPort];
     let mut identity = rows(scopes)
         .iter()
         .filter(|s| {
             s["tracker"] == parsed.tracker
-                && s["host"].as_str()
-                    == Some(&url[url::Position::BeforeHost..url::Position::AfterPort])
+                && (s["host"].as_str() == Some(parsed.host)
+                    || s["host"].as_str() == Some(authority))
         })
         .min_by_key(|s| {
             (
@@ -124,6 +176,18 @@ async fn resolve<S: McpHost>(
             )
         })
         .cloned()
+        .or_else(|| {
+            (parsed.tracker == "jira").then(|| {
+                project.map(|pid| {
+                    json!({
+                        "projectId": pid,
+                        "tracker": "jira",
+                        "host": parsed.host,
+                        "scope": parsed.scope,
+                    })
+                })
+            })?
+        })
         .ok_or_else(|| issue_error(Value::Null))?;
     if !identity["scope"]
         .as_str()
@@ -275,6 +339,11 @@ pub(super) async fn call<S: McpHost>(
             ("issues.setState", "state")
         };
         params[key] = args[key].clone();
+        if name == "comment_on_issue" {
+            if let Some(audience) = args.get("audience").filter(|v| !v.is_null()) {
+                params["audience"] = audience.clone();
+            }
+        }
         rpc(host, op, params).await?;
         return Ok(identity);
     }
@@ -324,4 +393,48 @@ pub(super) async fn call<S: McpHost>(
     }
     identity["alreadyLinked"] = json!(existing.is_some());
     Ok(identity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_jira_linear_and_github_issue_urls() {
+        let jira = url::Url::parse("https://Acme.Atlassian.net/browse/ENG-123").unwrap();
+        let parsed = parse_issue(&jira).expect("jira url");
+        assert_eq!(parsed.tracker, "jira");
+        assert_eq!(parsed.host, "atlassian.net");
+        assert_eq!(parsed.scope, "ENG");
+        assert_eq!(parsed.key, "ENG-123");
+        assert_eq!(parsed.workspace.as_deref(), Some("acme.atlassian.net"));
+
+        assert!(
+            parse_issue(&url::Url::parse("http://acme.atlassian.net/browse/ENG-1").unwrap())
+                .is_none()
+        );
+        assert!(
+            parse_issue(&url::Url::parse("https://atlassian.net/browse/ENG-1").unwrap()).is_none()
+        );
+        assert!(
+            parse_issue(&url::Url::parse("https://acme.atlassian.net/browse/ENG-0").unwrap())
+                .is_none()
+        );
+
+        let linear = url::Url::parse("https://linear.app/acme/issue/ENG-42/title").unwrap();
+        let parsed = parse_issue(&linear).expect("linear url");
+        assert_eq!(parsed.tracker, "linear");
+        assert_eq!(parsed.host, "linear.app");
+        assert_eq!(parsed.scope, "ENG");
+        assert_eq!(parsed.key, "ENG-42");
+        assert_eq!(parsed.workspace.as_deref(), Some("acme"));
+
+        let gh = url::Url::parse("https://github.com/acme/web/issues/9").unwrap();
+        let parsed = parse_issue(&gh).expect("github url");
+        assert_eq!(parsed.tracker, "github");
+        assert_eq!(parsed.host, "github.com");
+        assert_eq!(parsed.scope, "acme/web");
+        assert_eq!(parsed.key, "9");
+        assert_eq!(parsed.workspace, None);
+    }
 }

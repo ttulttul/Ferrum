@@ -380,6 +380,9 @@ pub(super) async fn run(state: &AppState, p: &Project, op: &str, input: &Value) 
             if trimmed(&input["body"]).is_none() {
                 return Err(error(op, "A comment needs some text."));
             }
+            if input["audience"].as_str() == Some("internal") {
+                return Err(error(op, "This tracker does not support internal notes."));
+            }
             let issue = api.issue(scope, key, op, false).await?;
             api.mutate(
                 "createComment",
