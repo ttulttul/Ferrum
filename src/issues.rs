@@ -408,15 +408,20 @@ async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
     let mut total = 0;
     let mut host_error = None;
     for p in projects {
-        if cfg["bindings"][&p.id]["tracker"] == "linear" {
-            let binding = &cfg["bindings"][&p.id];
-            let bound_scopes = trackers::binding_scopes(binding);
-            let multi_scope = bound_scopes.len() > 1;
+        let gh_scope = github_remote(&p).await;
+        let binding = &cfg["bindings"][&p.id];
+        let standalone_scopes = if matches!(binding["tracker"].as_str(), Some("linear" | "jira")) {
+            trackers::binding_scopes(binding)
+        } else {
+            Vec::new()
+        };
+        let multi_scope = standalone_scopes.len() + usize::from(gh_scope.is_some()) > 1;
+        if binding["tracker"] == "linear" {
             linear_count += 1;
             if !host_order.contains(&"linear.app") {
                 host_order.push("linear.app");
             }
-            for scope in bound_scopes {
+            for scope in standalone_scopes {
                 // `listCursorKey`: an added account's scopes keep cursors of their own.
                 let key = match binding["accountId"].as_str() {
                     None => format!("linear.app {}", scope.to_lowercase()),
@@ -477,15 +482,12 @@ async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
                     }
                 }
             }
-        } else if cfg["bindings"][&p.id]["tracker"] == "jira" {
-            let binding = &cfg["bindings"][&p.id];
-            let bound_scopes = trackers::binding_scopes(binding);
-            let multi_scope = bound_scopes.len() > 1;
+        } else if binding["tracker"] == "jira" {
             jira_count += 1;
             if !host_order.contains(&jira::HOST) {
                 host_order.push(jira::HOST);
             }
-            for scope in bound_scopes {
+            for scope in standalone_scopes {
                 let key = match binding["accountId"].as_str() {
                     None => format!("{} {}", jira::HOST, scope.to_lowercase()),
                     Some(id) => format!("{} {id}/{}", jira::HOST, scope.to_lowercase()),
@@ -556,7 +558,7 @@ async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
                 }
             }
         }
-        let Some(scope) = github_remote(&p).await else {
+        let Some(scope) = gh_scope else {
             continue;
         };
         total += 1;
@@ -618,7 +620,12 @@ async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
             if matches!(f, Failure::Missing | Failure::Auth) {
                 host_error = Some(msg)
             }
-            errors.push(json!({"projectId":p.id,"projectTitle":p.name,"message":msg}));
+            let title = if multi_scope {
+                format!("{} ({scope})", p.name)
+            } else {
+                p.name.clone()
+            };
+            errors.push(json!({"projectId":p.id,"projectTitle":title,"message":msg}));
         }
     }
     if total > 0 {
@@ -646,8 +653,46 @@ async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
     } else {
         "updatedAt"
     };
-    entries.sort_by(|a, b| b[sort_field].as_str().cmp(&a[sort_field].as_str()));
+    sort_entries(&mut entries, sort_field);
     Ok(
         json!({"viewers":viewers,"trackers":trackers,"entries":entries,"errors":errors,"nextCursors":next,"scopes":scopes}),
     )
+}
+
+fn parse_sort_time(value: Option<&str>) -> Option<i128> {
+    let raw = value?;
+    time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(time::OffsetDateTime::unix_timestamp_nanos)
+}
+
+fn sort_entries(entries: &mut [Value], sort_field: &str) {
+    entries.sort_by(|a, b| {
+        let a_str = a[sort_field].as_str();
+        let b_str = b[sort_field].as_str();
+        let a_time = parse_sort_time(a_str).unwrap_or(i128::MIN);
+        let b_time = parse_sort_time(b_str).unwrap_or(i128::MIN);
+        b_time.cmp(&a_time).then_with(|| b_str.cmp(&a_str))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sorts_millisecond_and_second_rfc3339_timestamps_chronologically() {
+        let mut entries = vec![
+            json!({"key": "gh-older", "updatedAt": "2026-07-02T10:00:00Z"}),
+            json!({"key": "jira-newer", "updatedAt": "2026-07-02T10:00:00.500Z"}),
+            json!({"key": "offset-newest", "updatedAt": "2026-07-02T12:00:01+02:00"}),
+            json!({"key": "unparseable", "updatedAt": "not-a-timestamp"}),
+        ];
+        sort_entries(&mut entries, "updatedAt");
+        let keys: Vec<&str> = entries.iter().map(|e| e["key"].as_str().unwrap()).collect();
+        assert_eq!(
+            keys,
+            vec!["offset-newest", "jira-newer", "gh-older", "unparseable"]
+        );
+    }
 }

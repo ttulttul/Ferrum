@@ -350,6 +350,29 @@ fn summary(row: &Value) -> Value {
     result
 }
 
+fn check_link_ownership(
+    identity: &Value,
+    detail: &Value,
+    requested_project: Option<&str>,
+) -> Result<(), Refusal> {
+    if detail["writable"] != true {
+        if let Some(project_id) = requested_project {
+            if identity["projectId"].as_str() != Some(project_id) {
+                let host = identity["host"].as_str().unwrap_or("");
+                let scope = identity["scope"].as_str().unwrap_or("");
+                return Err(issue_error(json!({
+                    "_tag": "IssueOperationError",
+                    "operation": "link",
+                    "detail": format!(
+                        "Project {project_id} has no {host} issue tracker for {scope}."
+                    ),
+                })));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_result(target: &Value, detail: &Value) -> Value {
     let mut result = summary(detail);
     for (key, value) in target.as_object().into_iter().flatten() {
@@ -496,6 +519,7 @@ pub(super) async fn call<S: McpHost>(
     if name == "read_issue" {
         return Ok(read_result(&identity, &detail));
     }
+    check_link_ownership(&identity, &detail, project)?;
     if identity["url"].is_null() {
         identity["url"] = detail["url"].clone();
     }
@@ -691,5 +715,32 @@ mod tests {
             err,
             "Issue operation detail failed: Jira's rate limit was reached."
         );
+    }
+
+    #[test]
+    fn check_link_ownership_refuses_non_writable_lent_tracker() {
+        let lent_identity = json!({
+            "projectId": "web",
+            "tracker": "github",
+            "host": "github.com",
+            "scope": "acme/api",
+            "key": "5",
+        });
+        let read_only = json!({"writable": false});
+        let writable = json!({"writable": true});
+
+        // Different project lent its tracker and issue is non-writable -> refused.
+        let err = match check_link_ownership(&lent_identity, &read_only, Some("group")) {
+            Err(Refusal::Text(msg)) => msg,
+            _ => panic!("expected lent-tracker refusal"),
+        };
+        assert_eq!(
+            err,
+            "Issue operation link failed: Project group has no github.com issue tracker for acme/api."
+        );
+
+        // Same project (even read-only) or writable -> allowed.
+        assert!(check_link_ownership(&lent_identity, &read_only, Some("web")).is_ok());
+        assert!(check_link_ownership(&lent_identity, &writable, Some("group")).is_ok());
     }
 }

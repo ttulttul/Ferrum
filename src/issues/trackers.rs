@@ -316,7 +316,11 @@ fn extract_fields(tracker: &str, input: &Value) -> Result<serde_json::Map<String
                 &format!("Jira needs its {} too.", label.to_ascii_lowercase()),
             ));
         };
-        let Some(value) = raw.as_str().filter(|v| v.len() <= 512) else {
+        let Some(value) = raw
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && v.len() <= 512)
+        else {
             return Err(error(
                 tracker,
                 "rejected",
@@ -420,7 +424,8 @@ async fn run_with_flag(state: &AppState, method: &str, input: &Value, enable_jir
     let connected = if method == "issueTrackers.connect" && !input["token"].is_null() {
         let token = input["token"]
             .as_str()
-            .filter(|t| !t.trim().is_empty() && t.len() <= 4096)
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && t.len() <= 4096)
             .ok_or_else(|| {
                 if tracker == "jira" {
                     error("jira", "rejected", "Jira rejected the email or API token.")

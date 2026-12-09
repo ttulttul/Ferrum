@@ -319,7 +319,7 @@ fn involvement_clause(involvement: &str) -> Option<&'static str> {
 }
 
 fn same_text(a: Option<&str>, b: &str) -> bool {
-    a.is_some_and(|v| v.trim().eq_ignore_ascii_case(b.trim()))
+    a.is_some_and(|v| v.trim().to_lowercase() == b.trim().to_lowercase())
 }
 
 fn matches_user(user: &Value, named: &str) -> bool {
@@ -384,6 +384,13 @@ fn label_names(op: &str, call: &str, labels: &[Value]) -> Result<Vec<String>, Va
     Ok(out)
 }
 
+fn require_account_id(op: &str, call: &str, user: &Value) -> Result<String, Value> {
+    user["accountId"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| fail(op, call, "failed", "Jira returned an unexpected body."))
+}
+
 async fn resolve_account_id(
     api: &JiraClient<'_>,
     op: &str,
@@ -406,16 +413,16 @@ async fn resolve_account_id(
     let project = project_key(scope);
     let (users, _) = api.assignable(&project, None).await?;
     if let Some(found) = users.iter().find(|user| matches_user(user, first)) {
-        return Ok(found["accountId"].as_str().map(str::to_owned));
+        return Ok(Some(require_account_id(op, call, found)?));
     }
     let found_users = api.find_users(first).await?;
     if let Some(found) = found_users.iter().find(|user| matches_user(user, first)) {
-        return Ok(found["accountId"].as_str().map(str::to_owned));
+        return Ok(Some(require_account_id(op, call, found)?));
     }
     if !first.chars().any(|c| c.is_whitespace() || c == '@') {
         let (by_id, _) = api.assignable(&project, Some(("accountId", first))).await?;
         if let Some(found) = by_id.iter().find(|user| user["accountId"] == first) {
-            return Ok(found["accountId"].as_str().map(str::to_owned));
+            return Ok(Some(require_account_id(op, call, found)?));
         }
     }
     Err(fail(
@@ -497,7 +504,7 @@ pub(super) async fn page(
             viewers[&vkey] = to_actor(&me)["login"].clone();
         }
     }
-    let assignee = match input["assignee"].as_str() {
+    let assignee = match trimmed(&input["assignee"]) {
         None => None,
         Some(named) => {
             let users = api.find_users(named).await?;
@@ -509,11 +516,11 @@ pub(super) async fn page(
             Some(id.to_owned())
         }
     };
-    let query_str = input["query"].as_str();
+    let query_str = trimmed(&input["query"]);
     let reference = query_str.and_then(|q| {
         let pattern = format!(r"(?i)^(?:{}-|#)?([1-9][0-9]*)$", regex::escape(&proj_key));
         let re = Regex::new(&pattern).ok()?;
-        re.captures(q.trim())
+        re.captures(q)
             .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
     });
     let state_filter = input["state"].as_str().unwrap_or("all");
@@ -521,7 +528,7 @@ pub(super) async fn page(
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(Value::as_str)
+        .filter_map(trimmed)
         .collect();
     let sort_col = if input["sort"] == "created" {
         "created"
@@ -2171,5 +2178,271 @@ mod tests {
             e403["detail"],
             "This Jira account is not allowed to do that."
         );
+    }
+
+    #[tokio::test]
+    async fn connect_trims_token_and_fields_and_rejects_blank_fields() {
+        let mock = start_mock_jira(Arc::new(|req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/rest/api/3/myself") => (StatusCode::OK, None, Some(julius())),
+                ("GET", "/rest/api/3/project/search") => (
+                    StatusCode::OK,
+                    None,
+                    Some(json!({"values": [{"key": "ENG", "name": "Engineering"}]})),
+                ),
+                _ => (StatusCode::NOT_FOUND, None, Some(json!({}))),
+            }
+        }))
+        .await;
+        let (_dir, state, _proj_id) = test_state(&mock.origin).await;
+
+        let blank_site = provider_rpc::dispatch(
+            &state,
+            "issueTrackers.connect",
+            &json!({"tracker": "jira", "token": "tok", "fields": {"site": "   ", "email": "j@acme.test"}}),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(blank_site["reason"], "rejected");
+        assert_eq!(blank_site["detail"], "Jira needs its site too.");
+
+        let blank_email = provider_rpc::dispatch(
+            &state,
+            "issueTrackers.connect",
+            &json!({"tracker": "jira", "token": "tok", "fields": {"site": "acme", "email": ""}}),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(blank_email["reason"], "rejected");
+        assert_eq!(blank_email["detail"], "Jira needs its account email too.");
+
+        let connected = provider_rpc::dispatch(
+            &state,
+            "issueTrackers.connect",
+            &json!({
+                "tracker": "jira",
+                "token": "  tok_trim\n",
+                "fields": {"site": " acme ", "email": " j@acme.test "}
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            connected["fields"],
+            json!({"site": "acme", "email": "j@acme.test"})
+        );
+        let expected_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("j@acme.test:tok_trim")
+        );
+        assert_eq!(
+            mock.requests
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .auth
+                .as_deref(),
+            Some(expected_auth.as_str())
+        );
+
+        // Unpadded duplicate is caught by heldElsewhere because trimmed credentials match.
+        let dup = provider_rpc::dispatch(
+            &state,
+            "issueTrackers.connect",
+            &json!({
+                "tracker": "jira",
+                "token": "tok_trim",
+                "addAccount": true,
+                "fields": {"site": "acme", "email": "j@acme.test"}
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            dup["detail"],
+            "This credential is already connected as another account."
+        );
+    }
+
+    #[tokio::test]
+    async fn page_skips_blank_filters_and_resolve_account_id_validates_unicode_and_missing_id() {
+        let mock = start_mock_jira(Arc::new(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/rest/api/3/myself") => (StatusCode::OK, None, Some(julius())),
+            ("GET", "/rest/api/3/project/search") => (
+                StatusCode::OK,
+                None,
+                Some(json!({"values": [{"key": "ENG", "name": "Engineering"}]})),
+            ),
+            ("POST", "/rest/api/3/search/jql") => {
+                (StatusCode::OK, None, Some(json!({"issues": []})))
+            }
+            ("GET", "/rest/api/3/user/assignable/search") => {
+                if req.query.contains("startAt=0") {
+                    (
+                        StatusCode::OK,
+                        None,
+                        Some(json!([
+                            {"accountId": "acc_renee", "displayName": "Renée", "emailAddress": "renee@acme.test"},
+                            {"displayName": "Ghost", "emailAddress": "ghost@acme.test"},
+                        ])),
+                    )
+                } else {
+                    (StatusCode::OK, None, Some(json!([])))
+                }
+            }
+            ("PUT", "/rest/api/3/issue/ENG-8") => (StatusCode::NO_CONTENT, None, None),
+            _ => (StatusCode::NOT_FOUND, None, Some(json!({}))),
+        }))
+        .await;
+        let (_dir, state, proj_id) = test_state(&mock.origin).await;
+        provider_rpc::dispatch(
+            &state,
+            "issueTrackers.connect",
+            &json!({
+                "tracker": "jira",
+                "token": "tok",
+                "fields": {"site": "acme", "email": "j@acme.test"}
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        provider_rpc::dispatch(
+            &state,
+            "issueTrackers.bindProject",
+            &json!({"projectId": proj_id, "binding": {"tracker": "jira", "scope": "ENG"}}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        // Whitespace-only query/assignee and blank labels are skipped instead of emitting invalid JQL.
+        let reqs_before = mock.requests.lock().unwrap().len();
+        provider_rpc::dispatch(
+            &state,
+            "issues.list",
+            &json!({
+                "projectId": proj_id,
+                "state": "open",
+                "assignee": "   ",
+                "query": "   ",
+                "labels": ["", "  ", " bug "],
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let new_reqs: Vec<RecordedRequest> = mock.requests.lock().unwrap()[reqs_before..].to_vec();
+        assert!(new_reqs.iter().all(|r| r.path != "/rest/api/3/user/search"));
+        let search = new_reqs
+            .iter()
+            .find(|r| r.path == "/rest/api/3/search/jql")
+            .unwrap();
+        assert_eq!(
+            search.body.as_ref().unwrap()["jql"],
+            "project = \"ENG\" AND statusCategory != Done AND labels = \"bug\" ORDER BY updated DESC"
+        );
+
+        // Unicode displayName matching works case-insensitively.
+        assert!(same_text(Some("Renée"), "renée"));
+        provider_rpc::dispatch(
+            &state,
+            "issues.update",
+            &json!({"projectId": proj_id, "tracker": "jira", "scope": "ENG", "key": "ENG-8", "assignees": ["renée"]}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            mock.requests.lock().unwrap().last().unwrap().body,
+            Some(json!({"fields": {"assignee": {"accountId": "acc_renee"}}}))
+        );
+
+        // Matched user missing accountId fails instead of silently unassigning the issue.
+        let bad_user = provider_rpc::dispatch(
+            &state,
+            "issues.update",
+            &json!({"projectId": proj_id, "tracker": "jira", "scope": "ENG", "key": "ENG-8", "assignees": ["Ghost"]}),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(bad_user["detail"], "Jira returned an unexpected body.");
+    }
+
+    #[tokio::test]
+    async fn list_error_includes_scope_suffix_when_project_also_has_github_remote() {
+        let mock = start_mock_jira(Arc::new(|req| {
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/rest/api/3/myself") => (StatusCode::OK, None, Some(julius())),
+                ("GET", "/rest/api/3/project/search") => (
+                    StatusCode::OK,
+                    None,
+                    Some(json!({"values": [{"key": "ENG", "name": "Engineering"}]})),
+                ),
+                ("POST", "/rest/api/3/search/jql") => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    None,
+                    Some(json!({"errorMessages": ["Jira boom"]})),
+                ),
+                _ => (StatusCode::NOT_FOUND, None, Some(json!({}))),
+            }
+        }))
+        .await;
+        let (_dir, state, proj_id) = test_state(&mock.origin).await;
+        let proj_path = state.store.read().await.projects[&proj_id].path.clone();
+        assert!(std::process::Command::new("git")
+            .args(["-C", &proj_path, "init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .args([
+                "-C",
+                &proj_path,
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/web.git"
+            ])
+            .status()
+            .unwrap()
+            .success());
+
+        provider_rpc::dispatch(
+            &state,
+            "issueTrackers.connect",
+            &json!({
+                "tracker": "jira",
+                "token": "tok",
+                "fields": {"site": "acme", "email": "j@acme.test"}
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        provider_rpc::dispatch(
+            &state,
+            "issueTrackers.bindProject",
+            &json!({"projectId": proj_id, "binding": {"tracker": "jira", "scope": "ENG"}}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let listed = provider_rpc::dispatch(
+            &state,
+            "issues.list",
+            &json!({"projectId": proj_id, "state": "open", "host": "atlassian.net"}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(listed["errors"][0]["projectTitle"], "Web (ENG)");
     }
 }
