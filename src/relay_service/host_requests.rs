@@ -34,6 +34,8 @@ pub(crate) const HOST_PROOF_MAX_AGE_SECONDS: i64 = 5 * 60;
 pub(crate) const HOST_PROOF_CLOCK_TOLERANCE_SECONDS: i64 = 60;
 pub(crate) const HOST_REQUEST_CREATE_RATE_LIMIT: usize = 20;
 pub(crate) const HOST_REQUEST_CREATE_RATE_PERIOD_SECONDS: i64 = 60;
+const HOST_REQUEST_CREATE_RATE_MAX_BUCKETS: usize = 4_096;
+const HOST_REQUEST_CREATE_RATE_SWEEP_INTERVAL_SECONDS: i64 = 60;
 
 #[derive(Debug)]
 pub(crate) enum HostRequestError {
@@ -53,27 +55,64 @@ impl From<rusqlite::Error> for HostRequestError {
     }
 }
 
-/// Sliding-window per-IP rate limiter for public host request creation.
+#[derive(Default)]
+struct RateLimiterState {
+    buckets: HashMap<[u8; 32], VecDeque<i64>>,
+    last_sweep: i64,
+}
+
+/// Bounded sliding-window per-IP rate limiter for public host request creation.
 #[derive(Default)]
 pub(crate) struct CreateRateLimiter {
-    buckets: Mutex<HashMap<String, VecDeque<i64>>>,
+    state: Mutex<RateLimiterState>,
 }
 
 impl CreateRateLimiter {
     pub(crate) fn allow(&self, key: &str, now_secs: i64) -> bool {
-        let mut buckets = self.buckets.lock().unwrap();
+        self.allow_with_cap(key, now_secs, HOST_REQUEST_CREATE_RATE_MAX_BUCKETS)
+    }
+
+    fn allow_with_cap(&self, raw_key: &str, now_secs: i64, max_buckets: usize) -> bool {
+        let normalized = raw_key.trim();
+        let effective = if normalized.is_empty() {
+            "unknown"
+        } else {
+            normalized
+        };
+        let key_hash: [u8; 32] = Sha256::digest(effective.as_bytes()).into();
         let cutoff = now_secs.saturating_sub(HOST_REQUEST_CREATE_RATE_PERIOD_SECONDS);
-        buckets.retain(|_, entries| {
+
+        let mut state = self.state.lock().unwrap();
+        if now_secs.saturating_sub(state.last_sweep)
+            >= HOST_REQUEST_CREATE_RATE_SWEEP_INTERVAL_SECONDS
+            || state.buckets.len() >= max_buckets
+        {
+            state.buckets.retain(|_, entries| {
+                while entries.front().is_some_and(|&ts| ts <= cutoff) {
+                    entries.pop_front();
+                }
+                !entries.is_empty()
+            });
+            state.last_sweep = now_secs;
+        }
+
+        if let Some(entries) = state.buckets.get_mut(&key_hash) {
             while entries.front().is_some_and(|&ts| ts <= cutoff) {
                 entries.pop_front();
             }
-            !entries.is_empty()
-        });
-        let entries = buckets.entry(key.to_owned()).or_default();
-        if entries.len() >= HOST_REQUEST_CREATE_RATE_LIMIT {
+            if entries.len() >= HOST_REQUEST_CREATE_RATE_LIMIT {
+                return false;
+            }
+            entries.push_back(now_secs);
+            return true;
+        }
+
+        if state.buckets.len() >= max_buckets {
             return false;
         }
+        let mut entries = VecDeque::with_capacity(4);
         entries.push_back(now_secs);
+        state.buckets.insert(key_hash, entries);
         true
     }
 }
@@ -404,13 +443,17 @@ impl RelayService {
         Ok(digests)
     }
 
-    fn verify_host_proof(
+    fn verify_host_proof<T, F>(
         &self,
         token: &str,
         public_key: &str,
         environment_id: &str,
         now_secs: i64,
-    ) -> Result<Value, HostRequestError> {
+        validate_payload: F,
+    ) -> Result<T, HostRequestError>
+    where
+        F: FnOnce(&Value) -> Option<T>,
+    {
         let invalid = || HostRequestError::Invalid("invalid_proof");
         let thumbprint = host_key_thumbprint(public_key).ok_or_else(invalid)?;
         let normalized_key = public_key.replace("\\n", "\n");
@@ -432,6 +475,9 @@ impl RelayService {
         {
             return Err(invalid());
         }
+        // Validate the endpoint-specific payload schema before consuming `jti`, so a
+        // schema-invalid or misrouted proof never burns its replay nonce.
+        let validated = validate_payload(&claims).ok_or_else(invalid)?;
         let iat = claims["iat"].as_i64().ok_or_else(invalid)?;
         let exp = claims["exp"].as_i64().ok_or_else(invalid)?;
         let jti = field(&claims, "jti").ok_or_else(invalid)?.trim();
@@ -448,7 +494,7 @@ impl RelayService {
         if !consumed {
             return Err(invalid());
         }
-        Ok(claims)
+        Ok(validated)
     }
 
     fn get_host_request(&self, request_id: &str) -> rusqlite::Result<Option<HostRequestRow>> {
@@ -482,17 +528,16 @@ impl RelayService {
         let row = self
             .get_host_request(request_id)?
             .ok_or(HostRequestError::NotFound)?;
-        let claims = self.verify_host_proof(
+        self.verify_host_proof(
             proof,
             &row.environment_public_key,
             &row.environment_id,
             now_secs,
+            |claims| {
+                let (claimed_action, claimed_request_id) = validate_action_payload_shape(claims)?;
+                (claimed_action == action && claimed_request_id == request_id).then_some(())
+            },
         )?;
-        let (claimed_action, claimed_request_id) = validate_action_payload_shape(&claims)
-            .ok_or(HostRequestError::Invalid("invalid_proof"))?;
-        if claimed_action != action || claimed_request_id != request_id {
-            return Err(HostRequestError::Invalid("invalid_proof"));
-        }
         Ok(row)
     }
 
@@ -539,14 +584,14 @@ impl RelayService {
         let unverified = segment(proof, 1).ok_or_else(invalid)?;
         let (unverified_env_id, unverified_pub_key, _, _, _) =
             validate_create_payload_shape(&unverified).ok_or_else(invalid)?;
-        let claims = self.verify_host_proof(
-            proof,
-            &unverified_pub_key,
-            &unverified_env_id,
-            now.unix_timestamp(),
-        )?;
         let (environment_id, environment_public_key, address, managed_tunnels_enabled, reported) =
-            validate_create_payload_shape(&claims).ok_or_else(invalid)?;
+            self.verify_host_proof(
+                proof,
+                &unverified_pub_key,
+                &unverified_env_id,
+                now.unix_timestamp(),
+                validate_create_payload_shape,
+            )?;
         if !is_valid_address(&address) {
             return Err(HostRequestError::Invalid("invalid_address"));
         }
@@ -1435,5 +1480,125 @@ mod tests {
             utf8_percent_encode("../admin%2f1", CLERK_USER_ID_SEGMENT).to_string(),
             "%2E%2E%2Fadmin%252f1"
         );
+    }
+
+    #[test]
+    fn challenge_cannot_be_replayed_during_clock_tolerance_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mint = gen_ed25519();
+        let host = gen_ed25519();
+        let relay = make_service(dir.path(), &mint);
+        let owner_digests = vec![host_request_address_digest("theo@example.com")];
+        let thumb = host_key_thumbprint(&host.public_pem).unwrap();
+        let t0 = OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap();
+
+        let created = relay
+            .create_host_request_at(
+                &create_proof(&host, "env-replay", "theo@example.com", false, t0),
+                None,
+                t0,
+            )
+            .unwrap();
+        let req_id = created["requestId"].as_str().unwrap().to_owned();
+        relay
+            .approve_host_request_at("user_owner", &owner_digests, &req_id, &thumb, t0)
+            .unwrap();
+        let polled = relay
+            .poll_host_request_at(
+                &req_id,
+                &action_proof(&host, "env-replay", &req_id, "poll", t0),
+                None,
+                t0,
+            )
+            .unwrap();
+        let challenge = polled["challenge"].as_str().unwrap().to_owned();
+
+        // Claim at t0 (challenge exp = t0 + 300, proof exp = t0 + 300).
+        relay
+            .link_host_request_at(
+                &req_id,
+                &link_proof(&host, "env-replay", &challenge, false, t0),
+                t0,
+            )
+            .unwrap();
+
+        // At t0 + 310 (past exp, inside 60s clock-tolerance leeway), replaying the same
+        // challenge with a fresh link proof must still be rejected as challenge_invalid.
+        let t_leeway = t0 + Duration::seconds(310);
+        let fresh_body = json!({
+            "proof": link_proof(&host, "env-replay", &challenge, false, t_leeway),
+            "notificationsEnabled": true,
+            "liveActivitiesEnabled": true,
+            "managedTunnelsEnabled": false,
+        });
+        assert!(matches!(
+            relay.link_at("user_owner", &fresh_body, t_leeway),
+            Err(LinkError::Invalid("challenge_invalid"))
+        ));
+    }
+
+    #[test]
+    fn create_rate_limiter_bounds_buckets_normalizes_blank_keys_and_reclaims_after_window() {
+        let limiter = CreateRateLimiter::default();
+        let t0 = 1_796_126_400;
+
+        // Blank/whitespace keys collapse to the same "unknown" bucket.
+        for i in 0..HOST_REQUEST_CREATE_RATE_LIMIT {
+            let key = if i % 2 == 0 { "" } else { "   \t " };
+            assert!(limiter.allow_with_cap(key, t0, 4));
+        }
+        assert!(!limiter.allow_with_cap("unknown", t0, 4));
+
+        // Distinct active keys fill remaining capacity (cap = 4), including huge headers,
+        // and fail closed once at capacity.
+        let huge_ip = "203.0.113.1-".repeat(1024);
+        assert!(limiter.allow_with_cap(&huge_ip, t0, 4));
+        assert!(limiter.allow_with_cap("203.0.113.2", t0, 4));
+        assert!(limiter.allow_with_cap("203.0.113.3", t0, 4));
+        assert!(!limiter.allow_with_cap("203.0.113.4", t0, 4));
+
+        // After the 60s window expires, sweep reclaims buckets and admits new keys.
+        let t_after = t0 + HOST_REQUEST_CREATE_RATE_PERIOD_SECONDS + 1;
+        assert!(limiter.allow_with_cap("203.0.113.4", t_after, 4));
+    }
+
+    #[test]
+    fn invalid_shape_and_misrouted_proofs_do_not_consume_jti() {
+        let dir = tempfile::tempdir().unwrap();
+        let mint = gen_ed25519();
+        let host = gen_ed25519();
+        let relay = make_service(dir.path(), &mint);
+        let now = OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap();
+
+        let created = relay
+            .create_host_request_at(
+                &create_proof(&host, "env-jti", "theo@example.com", false, now),
+                None,
+                now,
+            )
+            .unwrap();
+        let req_id = created["requestId"].as_str().unwrap().to_owned();
+
+        // A valid `create` proof sent to `/poll` fails action schema validation without burning its JTI.
+        let create_jwt = create_proof(&host, "env-jti", "other@example.com", false, now);
+        assert!(matches!(
+            relay.poll_host_request_at(&req_id, &create_jwt, None, now),
+            Err(HostRequestError::Invalid("invalid_proof"))
+        ));
+        let created2 = relay
+            .create_host_request_at(&create_jwt, None, now)
+            .unwrap();
+        let req_id2 = created2["requestId"].as_str().unwrap().to_owned();
+
+        // A valid `poll` proof misrouted to `/cancel` fails without burning its JTI, so `/poll` still succeeds.
+        let poll_jwt = action_proof(&host, "env-jti", &req_id2, "poll", now);
+        assert!(matches!(
+            relay.cancel_host_request_at(&req_id2, &poll_jwt, now),
+            Err(HostRequestError::Invalid("invalid_proof"))
+        ));
+        let polled = relay
+            .poll_host_request_at(&req_id2, &poll_jwt, None, now)
+            .unwrap();
+        assert_eq!(polled["status"], "pending");
     }
 }

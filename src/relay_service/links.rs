@@ -53,8 +53,8 @@ impl RelayService {
             return Err(LinkError::Expired);
         }
         let normalized_pem = pem.replace("\\n", "\n");
-        let key =
-            DecodingKey::from_ed_pem(normalized_pem.trim().as_bytes()).map_err(|_| invalid())?;
+        let pem = normalized_pem.trim();
+        let key = DecodingKey::from_ed_pem(pem.as_bytes()).map_err(|_| invalid())?;
         let v = verified_at(
             token,
             &key,
@@ -128,10 +128,17 @@ impl RelayService {
         )? {
             return Err(LinkError::Invalid("replayed_nonce"));
         }
+        let challenge_exp = challenge["exp"].as_i64().unwrap_or(exp);
+        let challenge_iat = challenge["iat"].as_i64().unwrap_or(now_secs);
+        let challenge_replay_expires = challenge_exp
+            .min(challenge_iat.saturating_add(LINK_PROOF_MAX_AGE_SECONDS))
+            .saturating_add(LINK_PROOF_CLOCK_TOLERANCE_SECONDS)
+            .saturating_add(1)
+            .max(exp);
         if !self.consume_at(
             "relay-environment-link-challenge",
             field(&challenge, "jti").ok_or_else(challenge_error)?.trim(),
-            exp.max(challenge["exp"].as_i64().unwrap_or(exp)),
+            challenge_replay_expires,
             now_secs,
         )? {
             return Err(challenge_error());

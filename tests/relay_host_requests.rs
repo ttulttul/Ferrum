@@ -1357,6 +1357,78 @@ async fn forward_clock_skew_escaped_pem_and_padded_proofs_succeed_without_burnin
     let linked = body.unwrap();
     assert_eq!(linked["ok"], true);
     assert_eq!(linked["environmentId"], "env-skew");
+    let env_cred = linked["environmentCredential"].as_str().unwrap().to_owned();
+    let env_auth = format!("Bearer {env_cred}");
+
+    // Post-link environment-signed activity publish and tunnel recovery must succeed
+    // with the stored (normalized) key even though linking used an escaped-\n PEM.
+    let activity_state = json!({
+        "environmentId": "env-skew",
+        "threadId": "thread-1",
+        "projectTitle": "Project",
+        "threadTitle": "Thread",
+        "phase": "running",
+        "headline": "Working",
+        "modelTitle": "Model",
+        "updatedAt": "2026-12-08T17:00:00.000Z",
+        "deepLink": "/thread/thread-1"
+    });
+    let activity_proof = sign_ed(
+        &host,
+        "t3-env-activity+jwt",
+        &json!({
+            "iss": "t3-env:env-skew",
+            "aud": RELAY_ISSUER,
+            "sub": "env-skew",
+            "jti": Uuid::new_v4(),
+            "iat": now,
+            "exp": now + 120,
+            "environmentId": "env-skew",
+            "threadId": "thread-1",
+            "state": activity_state,
+        }),
+    );
+    let (status, _, body) = send(
+        &app,
+        Method::POST,
+        "/v1/environments/env-skew/threads/thread-1/agent-activity",
+        &[("authorization", &env_auth)],
+        Some(json!({ "state": activity_state, "proof": activity_proof })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.unwrap(), json!({ "ok": true, "deliveries": [] }));
+
+    let recovery_proof = sign_ed(
+        &host,
+        "t3-env-managed-tunnel-recovery+jwt",
+        &json!({
+            "iss": "t3-env:env-skew",
+            "aud": RELAY_ISSUER,
+            "sub": "env-skew",
+            "jti": Uuid::new_v4(),
+            "iat": now,
+            "exp": now + 120,
+            "action": "recover",
+            "environmentId": "env-skew",
+            "cloudUserId": "user_owner",
+            "origin": { "localHttpHost": "127.0.0.1", "localHttpPort": 3773 },
+        }),
+    );
+    let (status, _, body) = send(
+        &app,
+        Method::POST,
+        "/v1/environments/env-skew/tunnel",
+        &[("authorization", &env_auth)],
+        Some(json!({
+            "cloudUserId": "user_owner",
+            "origin": { "localHttpHost": "127.0.0.1", "localHttpPort": 3773 },
+            "proof": recovery_proof,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body.unwrap()["reason"], "upstream_unavailable");
 
     // Cancel also trims padded proof whitespace.
     let (status, _, body) = send(

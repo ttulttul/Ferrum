@@ -388,7 +388,11 @@ impl Call {
             "createHostRequest" => {
                 let body = self.json()?;
                 let proof = required(&body, "proof")?.trim();
-                let client_ip = self.header("cf-connecting-ip").unwrap_or("unknown");
+                let client_ip = self
+                    .header("cf-connecting-ip")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("unknown");
                 if !s.allow_host_request_create(client_ip) {
                     return Err(Error::HostRequest(HostRequestError::RateLimited {
                         retry_after_seconds: Some(HOST_REQUEST_CREATE_RATE_PERIOD_SECONDS as u64),
@@ -688,7 +692,8 @@ fn validate_recovery_proof(
         .filter(|p| (1..=65535).contains(p))
         .ok_or(Error::Auth("not_authorized"))?;
 
-    let key = DecodingKey::from_ed_pem(environment_public_key.as_bytes())
+    let normalized_key = environment_public_key.replace("\\n", "\n");
+    let key = DecodingKey::from_ed_pem(normalized_key.trim().as_bytes())
         .map_err(|_| Error::Auth("not_authorized"))?;
     let claims = verified(
         proof,
