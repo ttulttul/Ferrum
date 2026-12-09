@@ -291,6 +291,7 @@ async fn dispatch_claimed(
             status,
             error.as_deref(),
             next.as_deref(),
+            thread_id.as_deref().zip(message_id.as_deref()),
         );
         if let Err(error) = &result {
             tracing::warn!(%error, task_id = %id, "could not record scheduled task run");
@@ -431,10 +432,15 @@ async fn record_provider_outcome(
                 "interrupted" => "The run was stopped.",
                 "cancelled" => "The run was cancelled.",
                 "rolled_back" => "The run was rolled back.",
-                _ => return,
+                _ => {
+                    let mut database = state.scheduled_database.lock().await;
+                    let _ = database.clear_pending_outcome(&task_id, &message_id);
+                    return;
+                }
             };
             let mut database = state.scheduled_database.lock().await;
             let _ = database.record_failure(&task_id, &started_at, error);
+            let _ = database.clear_pending_outcome(&task_id, &message_id);
         } else {
             let mut database = state.scheduled_database.lock().await;
             if database
@@ -442,6 +448,8 @@ async fn record_provider_outcome(
                 .unwrap_or(false)
             {
                 let _ = state.scheduled_task_events.send(());
+            } else {
+                let _ = database.clear_pending_outcome(&task_id, &message_id);
             }
         }
         return;
@@ -479,6 +487,19 @@ pub(crate) fn spawn(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
         };
         if recovered > 0 {
             let _ = state.scheduled_task_events.send(());
+        }
+        let pending = {
+            let database = state.scheduled_database.lock().await;
+            database.pending_outcomes().unwrap_or_default()
+        };
+        for (task_id, started_at, thread_id, message_id) in pending {
+            tokio::spawn(record_provider_outcome(
+                state.clone(),
+                task_id,
+                started_at,
+                thread_id,
+                message_id,
+            ));
         }
         loop {
             if state.stopping.load(std::sync::atomic::Ordering::SeqCst) {

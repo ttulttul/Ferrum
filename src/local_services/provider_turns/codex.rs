@@ -610,11 +610,16 @@ impl Session {
             Some(thread) => thread,
             None => {
                 // Codex tags a delegated child's MCP calls with thread_source
-                // "subagent", as the reference starts it (`isDelegatedTaskThread`).
+                // "subagent", and regular threads with "user" (`CodexAdapterV2.ts`).
                 let mut params = thread_params;
-                if provider.app_thread_id.starts_with("thread:delegated-task:") {
-                    params["threadSource"] = json!("subagent");
-                }
+                params["threadSource"] = json!(if provider
+                    .app_thread_id
+                    .starts_with("thread:delegated-task:")
+                {
+                    "subagent"
+                } else {
+                    "user"
+                });
                 self.request("thread/start", params).await?
             }
         };
@@ -2013,6 +2018,7 @@ fn thread_params(spec: &TurnSpec, provider: &ProviderTurn) -> Value {
         // Code Mode runs a blocking wait as a nested call the model keeps
         // polling; a direct-only registration makes it a plain tool call.
         let mut direct = server;
+        direct["http_headers"]["t3-direct-tools"] = json!("1");
         direct["enabled_tools"] = json!(DIRECT_ONLY_T3_TOOLS);
         direct["omit_tools_from"] = json!(["code_mode", "deferred"]);
         config["mcp_servers.t3-code-direct"] = direct;
@@ -2024,19 +2030,19 @@ fn thread_params(spec: &TurnSpec, provider: &ProviderTurn) -> Value {
     thread_params
 }
 
-/// Rewinds the provider thread the turn of `spec` would resume by its last `num_turns` turns,
-/// as the reference's rollback does (`revertCodexThread`): `thread/read` (its history must be
-/// paginated), `thread/resume` when Codex no longer has it loaded, then `thread/turns/list`
-/// newest first for the turns to drop and `thread/revert` before the oldest of them. Nothing
-/// is sent for no turns. On the turns' shared app-server, started if it has none.
+/// Rewinds the provider thread the turn of `spec` would resume, as the reference's rollback does
+/// (`revertCodexThreadAfterTurn` / `revertCodexThreadFromKnownTurns`): `thread/read` (its history
+/// must be paginated), `thread/resume` when Codex no longer has it loaded, then `thread/turns/list`
+/// newest first until the kept turn (or all known reverted turns) and `thread/revert` before the
+/// oldest dropped turn. Nothing is sent for no turns.
 pub(super) async fn rollback(
     servers: &std::sync::Arc<super::codex_server::Registry>,
     spec: &TurnSpec,
     provider: &ProviderTurn,
-    num_turns: u32,
+    rewind: &crate::workspace::ProviderRewind,
     log: &crate::local_services::provider_event_log::ProviderEventLog,
 ) -> Result<(), String> {
-    if num_turns == 0 {
+    if rewind.turns == 0 {
         return Ok(());
     }
     let thread = provider
@@ -2044,6 +2050,16 @@ pub(super) async fn rollback(
         .clone()
         .filter(|id| !id.is_empty())
         .ok_or_else(|| "The provider thread has no Codex thread to roll back.".to_owned())?;
+    let known_reverted: std::collections::HashSet<String> = rewind
+        .later
+        .iter()
+        .filter_map(|id| id.as_ref().cloned())
+        .collect();
+    if rewind.target_ref.is_none() && known_reverted.is_empty() {
+        return Err(format!(
+            "Cannot roll back Codex thread {thread}: no recorded native turn IDs are available for the turns being removed."
+        ));
+    }
     let mut cli = super::codex_server::acquire(servers, spec, provider, log)
         .map_err(|error| format!("Failed to spawn Codex App Server process: {error}"))?;
     let server = cli.server.clone();
@@ -2072,34 +2088,67 @@ pub(super) async fn rollback(
         params["excludeTurns"] = json!(true);
         call(&mut cli, "thread/resume", params).await?;
     }
-    let mut remaining = num_turns;
-    let mut before = None;
-    let mut cursor = Value::Null;
-    let mut visited = Vec::new();
-    while remaining > 0 {
-        if visited.contains(&cursor) {
-            return Err("Thread history pagination repeated a cursor.".into());
+    let before = if let Some(kept_turn_id) = rewind.target_ref.as_deref() {
+        let mut oldest_reverted: Option<String> = None;
+        let mut cursor = Value::Null;
+        let mut visited = Vec::new();
+        let limit = rewind.turns.saturating_add(1).min(100);
+        'pages: loop {
+            if visited.contains(&cursor) {
+                return Err("Thread history pagination repeated a cursor.".into());
+            }
+            visited.push(cursor.clone());
+            let page = call(
+                &mut cli,
+                "thread/turns/list",
+                json!({"threadId": thread, "cursor": cursor, "limit": limit,
+                    "sortDirection": "desc", "itemsView": "summary"}),
+            )
+            .await?;
+            for turn in page["data"].as_array().into_iter().flatten() {
+                if turn["id"].as_str() == Some(kept_turn_id) {
+                    break 'pages oldest_reverted;
+                }
+                oldest_reverted = turn["id"].as_str().map(str::to_owned);
+            }
+            cursor = page["nextCursor"].clone();
+            if cursor.is_null() {
+                return Err(format!(
+                    "Turn {kept_turn_id} is not in Codex thread {thread}."
+                ));
+            }
         }
-        visited.push(cursor.clone());
-        let page = call(
-            &mut cli,
-            "thread/turns/list",
-            json!({"threadId": thread, "cursor": cursor, "limit": remaining.min(100),
-                "sortDirection": "desc", "itemsView": "summary"}),
-        )
-        .await?;
-        for turn in page["data"].as_array().into_iter().flatten() {
-            before = turn["id"].as_str().map(str::to_owned);
-            remaining -= 1;
-            if remaining == 0 {
+    } else {
+        let mut remaining = known_reverted;
+        let mut before = None;
+        let mut cursor = Value::Null;
+        let mut visited = Vec::new();
+        while !remaining.is_empty() {
+            if visited.contains(&cursor) {
+                return Err("Thread history pagination repeated a cursor.".into());
+            }
+            visited.push(cursor.clone());
+            let page = call(
+                &mut cli,
+                "thread/turns/list",
+                json!({"threadId": thread, "cursor": cursor, "limit": 100,
+                    "sortDirection": "desc", "itemsView": "summary"}),
+            )
+            .await?;
+            for turn in page["data"].as_array().into_iter().flatten() {
+                if let Some(id) = turn["id"].as_str() {
+                    if remaining.remove(id) {
+                        before = Some(id.to_owned());
+                    }
+                }
+            }
+            cursor = page["nextCursor"].clone();
+            if cursor.is_null() {
                 break;
             }
         }
-        cursor = page["nextCursor"].clone();
-        if cursor.is_null() {
-            break;
-        }
-    }
+        before
+    };
     match before {
         Some(before) => call(
             &mut cli,

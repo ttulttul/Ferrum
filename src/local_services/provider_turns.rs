@@ -233,7 +233,7 @@ pub(crate) async fn rollback(
             &processes.codex,
             &spec,
             &provider,
-            rewind.turns,
+            &rewind,
             &processes.events,
         )
         .await

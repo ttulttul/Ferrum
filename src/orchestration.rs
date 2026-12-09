@@ -928,7 +928,7 @@ async fn start_run<H: CommandHost>(
     output_schema: Option<Value>,
     fresh: bool,
 ) -> anyhow::Result<u64> {
-    let (cwd, needs_baseline, wire_id, row) = state
+    let (cwd, baseline_ordinal, wire_id, row) = state
         .store
         .read()
         .await
@@ -937,17 +937,17 @@ async fn start_run<H: CommandHost>(
         .map(|t| {
             // The reference's id (`run:thread:<thread>:ordinal:<n>`), so a
             // run reads the same on both servers and sorts by ordinal there.
-            let wire_id = Some(Run::reference_id(thread_id, t.next_run_ordinal()));
-            (
-                t.cwd.clone(),
-                t.checkpoints.is_empty(),
-                wire_id,
-                t.stored_row(),
-            )
+            let next_ordinal = t.next_run_ordinal();
+            let wire_id = Some(Run::reference_id(thread_id, next_ordinal));
+            let baseline_ordinal = t
+                .checkpoints
+                .is_empty()
+                .then_some(next_ordinal.saturating_sub(1) as u64);
+            (t.cwd.clone(), baseline_ordinal, wire_id, t.stored_row())
         })
         .ok_or_else(|| anyhow::anyhow!("thread not found"))?;
     let driver = cli_driver(&*state, &row);
-    let baseline = needs_baseline.then(|| cwd.clone());
+    let baseline = baseline_ordinal.map(|ordinal| (cwd.clone(), ordinal));
     // A run that continues one cut short still owes that run's result.
     let output_schema = match (output_schema, continues) {
         (Some(schema), _) => Some(schema),
@@ -1052,7 +1052,7 @@ async fn start_run<H: CommandHost>(
         .await?
         .id;
     if !deferred {
-        if let Some(baseline_cwd) = baseline {
+        if let Some((baseline_cwd, baseline_ordinal)) = baseline {
             // Without the repositories the thread checkpoints in their own scopes.
             let nested: Vec<String> =
                 crate::turn::checkpoint_repositories(&state, state.workspace(), thread_id)
@@ -1069,12 +1069,13 @@ async fn start_run<H: CommandHost>(
                     .commit(Event::CheckpointCaptured {
                         thread_id: thread_id.to_owned(),
                         checkpoint: crate::CheckpointRecord {
-                            turn_count: 0,
+                            turn_count: baseline_ordinal,
                             tree,
                             cwd: baseline_cwd,
                             captured_at: now(),
                             ready: true,
                             stale: false,
+                            baseline: true,
                         },
                     })
                     .await;

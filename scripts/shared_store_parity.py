@@ -163,7 +163,7 @@ def search_views(args, root, url, credential):
     assert all(len(found[name]["matches"]) == 1 for name in ["accent", "cjk", "quote"])
     assert found["skipQuote"]["totalMatches"] == 0 and found["comment"]["totalMatches"] == 1
     assert [row["id"] for row in found["settled"]["threads"]] == [THREAD]
-    assert found["scoped"]["threads"] == [] and len(found["scoped"]["matches"]) == 2
+    assert found["scoped"]["threads"] == [] and found["scoped"]["matches"] == []
     assert [item.get("complete") for item in found["stream"]["items"]] == [False, None]
     assert len(found["warm"]["items"]) == 1
     assert found["next"]["totalMatches"] == 2 and found["next"]["match"]["occurrence"] == 1
@@ -258,7 +258,23 @@ def cross_turn(args, credentials, scenario, first, second, follow_up):
         outcome["appServers"] = turns.turn_app_servers(log)
         outcome["cli"] = turns.cli_approvals(log)
         outcome["launch"] = turns.cli_launch(log, tmp)
-        outcome["mcp"] = turns.agent_mcp(log, tmp)
+        mcp = []
+        for entry in turns.agent_mcp(log, tmp):
+            if entry.startswith("{"):
+                parsed = json.loads(entry)
+                if (parsed.get("request") or {}).get("tool") == "t3_environment_read":
+                    content = (parsed.get("answer") or {}).get("content")
+                    machine = content.get("machine") if isinstance(content, dict) else None
+                    if isinstance(machine, dict):
+                        if machine.get("cpuUsedPercent") is None or isinstance(machine.get("cpuUsedPercent"), (int, float)):
+                            machine["cpuUsedPercent"] = "<cpuUsedPercent>"
+                        if isinstance(machine.get("memoryAvailableGb"), (int, float)):
+                            machine["memoryAvailableGb"] = "<memoryAvailableGb>"
+                        if isinstance(machine.get("diskFreeGb"), (int, float)):
+                            machine["diskFreeGb"] = "<diskFreeGb>"
+                        entry = json.dumps(parsed, sort_keys=True)
+            mcp.append(entry)
+        outcome["mcp"] = mcp
         return outcome
 
 
