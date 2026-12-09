@@ -67,6 +67,70 @@ fn req_non_empty_str<'a>(args: &'a Value, key: &str, tool: &str) -> Result<&'a s
     }
 }
 
+fn validate_bundle_param(bundle: &Value) -> Result<(), Refusal> {
+    let Some(obj) = bundle.as_object() else {
+        return Err(Refusal::Rpc(
+            -32602,
+            "Invalid parameters for tool 't3_thread_import': Expected object\n  at [\"bundle\"]"
+                .into(),
+        ));
+    };
+    const ALLOWED: &[&str] = &["attachmentId", "branch", "tip", "snapshot"];
+    let unknown: Vec<&String> = obj
+        .keys()
+        .filter(|k| !ALLOWED.contains(&k.as_str()))
+        .collect();
+    if !unknown.is_empty() {
+        let named: Vec<String> = unknown
+            .iter()
+            .take(5)
+            .map(|k| Value::String((*k).clone()).to_string())
+            .collect();
+        return Err(Refusal::Rpc(
+            -32602,
+            format!(
+                "Invalid parameters for tool 't3_thread_import': Unknown bundle argument{} {}. Accepted arguments: {}.",
+                if unknown.len() == 1 { "" } else { "s" },
+                named.join(", "),
+                ALLOWED.join(", ")
+            ),
+        ));
+    }
+    match obj.get("attachmentId").and_then(Value::as_str) {
+        Some(s) if !s.trim().is_empty() && s.trim().len() <= 256 => {}
+        _ => {
+            return Err(Refusal::Rpc(
+                -32602,
+                "Invalid parameters for tool 't3_thread_import': Expected a non-blank string (<= 256 chars)\n  at [\"bundle\"][\"attachmentId\"]".into(),
+            ));
+        }
+    }
+    match obj.get("branch") {
+        Some(Value::Null) => {}
+        Some(Value::String(s)) if !s.trim().is_empty() => {}
+        _ => {
+            return Err(Refusal::Rpc(
+                -32602,
+                "Invalid parameters for tool 't3_thread_import': Expected null or a non-blank string\n  at [\"bundle\"][\"branch\"]".into(),
+            ));
+        }
+    }
+    for key in ["tip", "snapshot"] {
+        match obj.get(key).and_then(Value::as_str) {
+            Some(s) if !s.trim().is_empty() && s.trim().len() <= 64 => {}
+            _ => {
+                return Err(Refusal::Rpc(
+                    -32602,
+                    format!(
+                        "Invalid parameters for tool 't3_thread_import': Expected a non-blank string (<= 64 chars)\n  at [\"bundle\"][{key:?}]"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `t3_thread_handoff`: shows a move confirmation card in the calling agent's
 /// thread (`ThreadHandoff.propose`).
 pub(super) async fn thread_handoff<S: McpHost>(
@@ -134,14 +198,23 @@ pub(super) async fn thread_handoff<S: McpHost>(
                     "running" | "starting" | "waiting" | "preparing"
                 )
             })
-            .filter(|_| thread_caller.provider_instance_id == scope.provider_instance_id)
+            .filter(|run| {
+                let run_provider = run
+                    .model_selection
+                    .as_deref()
+                    .and_then(|s| s["instanceId"].as_str())
+                    .or_else(|| (!run.provider.is_empty()).then_some(run.provider.as_str()))
+                    .or_else(|| row["providerInstanceId"].as_str())
+                    .unwrap_or(&thread_caller.provider_instance_id);
+                run_provider == scope.provider_instance_id.as_str()
+            })
             .and_then(|run| {
                 let ids = thread.provider_run_ids(run);
                 let node_id = ids
                     .map(|i| i.root_node)
                     .or_else(|| thread.starting_run_ids(run).map(|i| i.root_node))
                     .or_else(|| thread.queued_run_ids(run).map(|i| i.root_node))?;
-                Some((run.id.to_string(), node_id))
+                Some((run.wire_id(), node_id))
             });
         let Some((run_id, node_id)) = active_run else {
             return Err(failure(
@@ -368,7 +441,13 @@ pub(super) async fn thread_import<S: McpHost>(
 
     let worktree_path = opt_non_empty_str(a, "worktreePath", "t3_thread_import")?;
     let branch = opt_non_empty_str(a, "branch", "t3_thread_import")?;
-    let bundle = a.get("bundle").filter(|v| !v.is_null());
+    let bundle = match a.get("bundle") {
+        None | Some(Value::Null) => None,
+        Some(bundle) => {
+            validate_bundle_param(bundle)?;
+            Some(bundle)
+        }
+    };
     if worktree_path.is_some() && bundle.is_some() {
         return Err(failure(
             "invalid_request",
@@ -435,6 +514,15 @@ pub(super) async fn thread_import<S: McpHost>(
         (project.path.clone(), origin)
     };
 
+    let validated_worktree = match worktree_path {
+        None => None,
+        Some(wt) => Some(
+            host.validate_project_worktree(project_root.clone(), wt.to_owned())
+                .await
+                .map_err(|msg| failure("invalid_request", msg))?,
+        ),
+    };
+
     let thread_id = imported_thread_id(source_env_id, source_thread_id, handoff_id);
 
     // Check idempotent retry against an already-imported thread.
@@ -465,6 +553,7 @@ pub(super) async fn thread_import<S: McpHost>(
         }
         false
     } else {
+        let mut applied_for_undo: Option<crate::mcp_oauth::AppliedHandoffBundle> = None;
         let (final_worktree, final_branch) = if let Some(bundle) = bundle {
             let attachment_id = bundle["attachmentId"].as_str().unwrap_or_default();
             if !attachment_id.starts_with("pending-") {
@@ -483,10 +572,13 @@ pub(super) async fn thread_import<S: McpHost>(
                 .apply_handoff_bundle(project_root.clone(), handoff_id.to_owned(), bundle.clone())
                 .await;
             attachments::forget_upload(attachment_id);
-            let (wt, br) = applied.map_err(|(code, msg)| failure(code, msg))?;
+            let applied = applied.map_err(|(code, msg)| failure(code, msg))?;
+            let wt = applied.worktree_path.clone();
+            let br = applied.branch.clone();
+            applied_for_undo = Some(applied);
             (Some(wt), br)
         } else {
-            (worktree_path.map(str::to_owned), branch.map(str::to_owned))
+            (validated_worktree, branch.map(str::to_owned))
         };
 
         let mut import_cmd = json!({
@@ -507,9 +599,12 @@ pub(super) async fn thread_import<S: McpHost>(
         if let Some(origin) = &link_origin {
             import_cmd["linkOrigin"] = origin.clone();
         }
-        host.dispatch(import_cmd)
-            .await
-            .map_err(|error| failure("orchestration_error", dispatch_message(&error)))?;
+        if let Err(error) = host.dispatch(import_cmd).await {
+            if let Some(applied) = applied_for_undo {
+                host.undo_handoff_bundle(applied).await;
+            }
+            return Err(failure("orchestration_error", dispatch_message(&error)));
+        }
         true
     };
 
@@ -821,11 +916,18 @@ mod tests {
         assert_eq!(imported["created"], true);
         assert_eq!(imported["runId"], Value::Null);
 
-        // Verify imported thread history, historyOrigin, and linkOrigin.
+        // Verify imported thread history, historyOrigin, message ids/creationSource, and linkOrigin.
         {
             let store = state.store.read().await;
             let thread = &store.threads[&expected_id];
             assert_eq!(thread.messages.len(), 2);
+            assert_eq!(thread.messages[0].id, format!("{expected_id}:000000"));
+            assert_eq!(thread.messages[1].id, format!("{expected_id}:000001"));
+            assert_eq!(
+                thread.messages[0].wire.as_deref().unwrap()["creationSource"],
+                "server",
+                "imported history messages must record creationSource: server"
+            );
             assert_eq!(thread.stored_row()["historyOrigin"], "v1_import");
             assert_eq!(
                 thread.stored_row()["linkOrigin"]["sessionId"],
@@ -867,6 +969,42 @@ mod tests {
             Err(Refusal::Failure("invalid_request", _))
         ));
 
+        // Malformed or unknown-key bundle returns JSON-RPC -32602.
+        let mut bad_bundle = payload.clone();
+        bad_bundle["source"]["handoffId"] = json!("hf-bad-bundle");
+        bad_bundle["bundle"] = json!({
+            "attachmentId": "pending-1",
+            "branch": "main",
+            "tip": "abc",
+            "snapshot": "def",
+            "extra": true
+        });
+        assert!(matches!(
+            call(&state, &caller, "t3_thread_import", &bad_bundle).await,
+            Err(Refusal::Rpc(-32602, _))
+        ));
+
+        let mut missing_tip = payload.clone();
+        missing_tip["source"]["handoffId"] = json!("hf-missing-tip");
+        missing_tip["bundle"] = json!({
+            "attachmentId": "pending-1",
+            "branch": null,
+            "snapshot": "def"
+        });
+        assert!(matches!(
+            call(&state, &caller, "t3_thread_import", &missing_tip).await,
+            Err(Refusal::Rpc(-32602, _))
+        ));
+
+        // Arbitrary worktreePath outside the project's git worktrees is refused.
+        let mut bad_wt = payload.clone();
+        bad_wt["source"]["handoffId"] = json!("hf-bad-wt");
+        bad_wt["worktreePath"] = json!("/tmp/not-a-registered-worktree");
+        assert!(matches!(
+            call(&state, &caller, "t3_thread_import", &bad_wt).await,
+            Err(Refusal::Failure("invalid_request", _))
+        ));
+
         // Passing both bundle and worktreePath is rejected.
         let mut both = payload.clone();
         both["worktreePath"] = json!("/tmp/wt");
@@ -882,7 +1020,7 @@ mod tests {
             Err(Refusal::Failure("invalid_request", _))
         ));
 
-        // Importing with a continuationPrompt starts the first run and links the move message.
+        // Importing with a continuationPrompt starts the first run and preserves linkedSender.
         let mut with_prompt = payload.clone();
         with_prompt["source"]["handoffId"] = json!("hf-continue-1");
         with_prompt["continuationPrompt"] = json!("Pick up from the failing test.");
@@ -891,6 +1029,39 @@ mod tests {
             .unwrap_or_else(|_| panic!("import with continuation failed"));
         assert_eq!(continued["created"], true);
         assert!(continued["runId"].is_string());
+        {
+            let continued_id = continued["threadId"].as_str().unwrap();
+            let store = state.store.read().await;
+            let thread = &store.threads[continued_id];
+            let move_msg = thread
+                .messages
+                .iter()
+                .find(|m| m.id == thread_move_message_id(continued_id))
+                .expect("continuation message");
+            let move_wire = move_msg.wire.as_deref().unwrap();
+            assert_eq!(move_wire["linkedSender"]["environmentId"], "env-src");
+            assert_eq!(move_wire["linkedSender"]["threadId"], "t-origin");
+            assert_eq!(move_wire["linkedSender"]["title"], "Moved conversation");
+        }
+
+        // Fencing clears after threadHandoff.adopt so adopted threads are no longer fenced.
+        {
+            let store = state.store.read().await;
+            let mut moved_caller = thread_caller(&expected_id, "proj-1");
+            moved_caller.origin = None;
+            assert!(threads::fencing_origin(&store, &moved_caller).is_some());
+        }
+        let adopted =
+            crate::thread_handoff::adopt(&state, &json!({ "threadId": expected_id })).await;
+        assert!(matches!(
+            adopted,
+            crate::rpc_protocol::Reply::Success(v) if v == json!({})
+        ));
+        {
+            let store = state.store.read().await;
+            let moved_caller = thread_caller(&expected_id, "proj-1");
+            assert!(threads::fencing_origin(&store, &moved_caller).is_none());
+        }
 
         // `linked_target` must not route `t3_thread_handoff` or `t3_thread_import` away.
         assert!(matches!(
@@ -909,5 +1080,125 @@ mod tests {
             ),
             Ok(None)
         ));
+    }
+
+    #[tokio::test]
+    async fn t3_thread_handoff_checks_active_run_provider_and_uses_wire_id() {
+        let (_dir, state) = setup().await;
+        // Thread's current modelSelection is "claudeAgent", while the active run belongs to "codex".
+        dispatch_orchestration_command(
+            state.clone(),
+            json!({
+                "type": "thread.create",
+                "commandId": "cmd:create:t-wire",
+                "threadId": "t-wire",
+                "projectId": "proj-1",
+                "title": "Wire Run Thread",
+                "modelSelection": { "instanceId": "claudeAgent", "model": "claude-opus-4-6" },
+                "runtimeMode": "full-access",
+                "interactionMode": "default",
+                "branch": null,
+                "worktreePath": null,
+                "createdBy": "user",
+                "creationSource": "web",
+            }),
+        )
+        .await
+        .unwrap();
+        let codex_run = Run {
+            id: uuid::Uuid::new_v4(),
+            thread_id: "t-wire".into(),
+            provider: "codex".into(),
+            status: "running".into(),
+            started_at: crate::now(),
+            finished_at: None,
+            error: None,
+            user_message_id: None,
+            queue_held: false,
+            restart_cut: None,
+            restart_continuation_of: None,
+            requeued_at: None,
+            background_work: vec![],
+            continuation: None,
+            resend_owed: false,
+            resends: 0,
+            wire_id: Some("run:codex-1".into()),
+            driver: Some("codex".into()),
+            model_selection: Some(Box::new(json!({
+                "instanceId": "codex",
+                "model": "gpt-5"
+            }))),
+            output_schema: None,
+            fresh_context: false,
+            ordinal: Some(1),
+            cancelled_in_queue: false,
+            steering_restarts: 0,
+        };
+        state.commit(Event::RunStarted(codex_run)).await.unwrap();
+
+        let mut claude_caller = thread_caller("t-wire", "proj-1");
+        claude_caller
+            .granted
+            .thread
+            .as_mut()
+            .unwrap()
+            .provider_instance_id = "claudeAgent".into();
+        claude_caller.thread.as_mut().unwrap().provider_instance_id = "claudeAgent".into();
+
+        // Even though the thread's default provider is "claudeAgent", the active run belongs to
+        // "codex", so the "claudeAgent" caller must be rejected.
+        let denied = call(&state, &claude_caller, "t3_thread_handoff", &json!({})).await;
+        assert!(matches!(
+            denied,
+            Err(Refusal::Failure("invalid_request", _))
+        ));
+
+        // Now start a newer active run owned by "claudeAgent" with a custom wire_id.
+        let claude_run = Run {
+            id: uuid::Uuid::new_v4(),
+            thread_id: "t-wire".into(),
+            provider: "claudeAgent".into(),
+            status: "running".into(),
+            started_at: crate::now(),
+            finished_at: None,
+            error: None,
+            user_message_id: None,
+            queue_held: false,
+            restart_cut: None,
+            restart_continuation_of: None,
+            requeued_at: None,
+            background_work: vec![],
+            continuation: None,
+            resend_owed: false,
+            resends: 0,
+            wire_id: Some("run:custom-wire-123".into()),
+            driver: Some("claudeAgent".into()),
+            model_selection: Some(Box::new(json!({
+                "instanceId": "claudeAgent",
+                "model": "claude-opus-4-6"
+            }))),
+            output_schema: None,
+            fresh_context: false,
+            ordinal: Some(2),
+            cancelled_in_queue: false,
+            steering_restarts: 0,
+        };
+        state.commit(Event::RunStarted(claude_run)).await.unwrap();
+
+        let ok = call(&state, &claude_caller, "t3_thread_handoff", &json!({}))
+            .await
+            .unwrap_or_else(|e| match e {
+                Refusal::Failure(c, m) => panic!("matching provider failed: {c}: {m}"),
+                Refusal::Rpc(c, m) => panic!("matching provider rpc error: {c}: {m}"),
+                Refusal::Text(m) => panic!("matching provider text error: {m}"),
+            });
+        assert_eq!(ok["state"], "proposed");
+        let store = state.store.read().await;
+        let card = store.threads["t-wire"]
+            .link_requests
+            .iter()
+            .find(|c| c["type"] == "handoff_request")
+            .expect("handoff card");
+        assert_eq!(card["runId"], "run:custom-wire-123");
     }
 }

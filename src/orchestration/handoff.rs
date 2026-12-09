@@ -28,7 +28,7 @@ pub(super) fn refuse_moved_thread(row: &Value) -> anyhow::Result<()> {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("another environment");
-            anyhow::bail!("This thread moved to {label} and is read-only here.");
+            anyhow::bail!("This thread moved to {label}. Continue it there.");
         }
         _ => Ok(()),
     }
@@ -39,6 +39,22 @@ fn is_active_or_queued_run(run: &crate::Run) -> bool {
         run.status.as_str(),
         "preparing" | "queued" | "starting" | "running" | "waiting"
     )
+}
+
+pub(crate) fn has_pending_runtime_request(thread: &Thread) -> bool {
+    let from_row = thread
+        .stored_row()
+        .get("runtimeRequests")
+        .and_then(Value::as_array)
+        .is_some_and(|reqs| reqs.iter().any(|r| r["status"] == "pending"));
+    if from_row {
+        return true;
+    }
+    thread
+        .projection()
+        .get("runtimeRequests")
+        .and_then(Value::as_array)
+        .is_some_and(|reqs| reqs.iter().any(|r| r["status"] == "pending"))
 }
 
 /// `handoff_request.record`, internal to the server: records or updates a
@@ -273,16 +289,22 @@ pub(super) async fn update_handoff<H: CommandHost>(
             })
             .await?;
     }
-    Ok(state
+    let seq = state
         .commit_receipted(
             Event::ThreadPatched {
-                thread_id,
+                thread_id: thread_id.clone(),
                 patch: json!({"row": patched_row}),
             },
             Some(receipt.clone()),
         )
         .await?
-        .id)
+        .id;
+
+    // Resuming from a cancelled/failed pending handoff releases any queued runs held behind it.
+    if expected == Some("pending") && matches!(next_state, None | Some("failed")) {
+        let _ = super::start_next_queued(&state, receipt, &thread_id).await;
+    }
+    Ok(seq)
 }
 
 /// `thread.link-origin.adopt`, internal to the server: lifts the link fence
@@ -379,7 +401,7 @@ pub(super) async fn move_workspace<H: CommandHost>(
         if row.get("handoff").and_then(|h| h["state"].as_str()) == Some("pending") {
             anyhow::bail!("Cancel the current machine move before changing workspace.");
         }
-        if thread.runs.iter().any(is_active_or_queued_run) {
+        if thread.runs.iter().any(is_active_or_queued_run) || has_pending_runtime_request(thread) {
             anyhow::bail!("Finish or stop the thread's current work before moving it.");
         }
         if state
@@ -402,6 +424,10 @@ pub(super) async fn move_workspace<H: CommandHost>(
         let new_cwd = worktree_path
             .clone()
             .unwrap_or_else(|| target_project.path.clone());
+        #[cfg(feature = "native")]
+        if !std::path::Path::new(&new_cwd).is_dir() {
+            anyhow::bail!("The destination directory is unavailable: {new_cwd}");
+        }
         let at = crate::thread_projection::iso(crate::now());
         row["projectId"] = json!(project_id);
         row["worktreePath"] = match &worktree_path {
@@ -514,18 +540,18 @@ pub(super) async fn import_thread<H: CommandHost>(
         .map(|dt| (dt.unix_timestamp_nanos() / 1_000_000).max(0) as u64)
         .unwrap_or(at_ms);
         messages.push(ConversationMessage {
-            id: format!("thread-import:v1:thread:{thread_id}:message:{index}"),
+            id: format!("{thread_id}:{index:06}"),
             role: role.to_owned(),
             content: text.to_owned(),
             created_at: created_ms,
-            creation_source: Some("import".to_owned()),
+            creation_source: Some("server".to_owned()),
             scheduled_task_id: None,
             follows_thread_selection: false,
             notification: None,
             steer: None,
             wire: Some(Box::new(json!({
                 "createdBy": if role == "user" { "user" } else { "agent" },
-                "creationSource": "import",
+                "creationSource": "server",
                 "createdAt": created_iso,
                 "updatedAt": created_iso,
             }))),

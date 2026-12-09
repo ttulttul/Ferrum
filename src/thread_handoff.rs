@@ -423,12 +423,27 @@ mod native {
     }
 
     fn sender_header(state: &AppState, thread_id: &str, title: &str) -> String {
-        json!({
-            "environmentId": state.environment_id,
-            "threadId": thread_id,
-            "title": title,
-        })
-        .to_string()
+        let title: String = title.chars().take(200).collect();
+        format!(
+            "{}/{}/{}",
+            crate::thread_projection::uri_component(&state.environment_id),
+            crate::thread_projection::uri_component(thread_id),
+            crate::thread_projection::uri_component(&title),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn sender_header_for_test(state: &AppState, thread_id: &str, title: &str) -> String {
+        sender_header(state, thread_id, title)
+    }
+
+    #[cfg(test)]
+    pub(super) fn pack_git_bundle_for_test(
+        cwd: &Path,
+        handoff_id: &str,
+        out_dir: &Path,
+    ) -> Result<PackedBundle, String> {
+        pack_git_bundle(cwd, handoff_id, out_dir)
     }
 
     fn thread_limit(row: &Value) -> String {
@@ -702,23 +717,54 @@ mod native {
         kept
     }
 
-    struct PackedBundle {
-        bundle_path: PathBuf,
+    pub(super) struct PackedBundle {
+        pub(super) bundle_path: PathBuf,
         bundle_bytes: u64,
-        branch: Option<String>,
-        tip: String,
-        snapshot: String,
+        pub(super) branch: Option<String>,
+        pub(super) tip: String,
+        pub(super) snapshot: String,
     }
 
-    fn git_output(cwd: &Path, args: &[&str]) -> Result<String, String> {
-        let out = std::process::Command::new("git")
-            .current_dir(cwd)
+    const NO_HOOKS_ARGS: [&str; 4] = [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "submodule.recurse=false",
+    ];
+
+    const HANDOFF_IDENTITY: [(&str, &str); 4] = [
+        ("GIT_AUTHOR_NAME", "T3 Code"),
+        ("GIT_AUTHOR_EMAIL", "t3code@users.noreply.github.com"),
+        ("GIT_COMMITTER_NAME", "T3 Code"),
+        ("GIT_COMMITTER_EMAIL", "t3code@users.noreply.github.com"),
+    ];
+
+    fn handoff_ref(handoff_id: &str, name: &str) -> String {
+        format!("refs/t3code/handoff/{handoff_id}/{name}")
+    }
+
+    fn git_run(
+        cwd: &Path,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Result<std::process::Output, String> {
+        let mut cmd = std::process::Command::new("git");
+        cmd.current_dir(cwd)
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GCM_INTERACTIVE", "never")
             .env("GIT_LFS_SKIP_SMUDGE", "1")
-            .output()
-            .map_err(|e| format!("git failed: {e}"))?;
+            .env("GIT_ASKPASS", "")
+            .env("SSH_ASKPASS", "")
+            .env("SSH_ASKPASS_REQUIRE", "never");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().map_err(|e| format!("git failed: {e}"))
+    }
+
+    fn git_output(cwd: &Path, args: &[&str]) -> Result<String, String> {
+        let out = git_run(cwd, args, &[])?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
             return Err(if stderr.is_empty() {
@@ -730,96 +776,172 @@ mod native {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     }
 
+    fn git_no_hooks_output(
+        cwd: &Path,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> Result<String, String> {
+        let mut full = Vec::with_capacity(NO_HOOKS_ARGS.len() + args.len());
+        full.extend_from_slice(&NO_HOOKS_ARGS);
+        full.extend_from_slice(args);
+        let out = git_run(cwd, &full, extra_env)?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(if stderr.is_empty() {
+                format!("git {} failed", args.first().copied().unwrap_or_default())
+            } else {
+                stderr
+            });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    fn git_ok(cwd: &Path, args: &[&str]) -> bool {
+        git_run(cwd, args, &[])
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    fn read_configured_remote(repo_root: &Path, branch: Option<&str>) -> Option<String> {
+        let branch = branch?;
+        let key = format!("branch.{branch}.remote");
+        git_output(repo_root, &["config", "--get", &key])
+            .ok()
+            .filter(|s| !s.is_empty())
+    }
+
+    fn read_first_remote(repo_root: &Path, names: &[Option<&str>]) -> Option<String> {
+        for name in names.iter().flatten() {
+            if git_output(repo_root, &["remote", "get-url", name])
+                .ok()
+                .is_some_and(|u| !u.is_empty())
+            {
+                return Some((*name).to_owned());
+            }
+        }
+        None
+    }
+
     fn pack_git_bundle(
         cwd: &Path,
         handoff_id: &str,
         out_dir: &Path,
     ) -> Result<PackedBundle, String> {
-        let tip = git_output(cwd, &["rev-parse", "--verify", "HEAD"])
-            .map_err(|_| format!("{} is not a git checkout with a commit.", cwd.display()))?;
-        let branch = git_output(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
+        if !git_ok(cwd, &["rev-parse", "--verify", "HEAD"]) {
+            return Err(format!(
+                "{} is not a git checkout with a commit.",
+                cwd.display()
+            ));
+        }
+        let top_level = PathBuf::from(git_output(cwd, &["rev-parse", "--show-toplevel"])?);
+        let tip = git_output(&top_level, &["rev-parse", "HEAD"])?;
+        let branch = git_output(&top_level, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
 
-        // Create a temporary snapshot commit capturing tracked + untracked changes if dirty.
-        let status = git_output(cwd, &["status", "--porcelain"]).unwrap_or_default();
-        let snapshot = if status.is_empty() {
-            tip.clone()
-        } else {
-            let tmp_index = out_dir.join("index");
-            let git_dir = PathBuf::from(git_output(cwd, &["rev-parse", "--git-dir"])?);
-            let abs_git_dir = if git_dir.is_absolute() {
-                git_dir
-            } else {
-                cwd.join(git_dir)
+        // Always create a snapshot commit on top of `tip` using a private index so
+        // `rev-list --parents -n 1` strictly equals `<snapshot> <tip>` and the user's
+        // staging area is never modified.
+        let tmp_index = out_dir.join(format!("t3-handoff-index-{handoff_id}"));
+        let tmp_index_str = tmp_index.to_string_lossy().into_owned();
+        let mut idx_env: Vec<(&str, &str)> = vec![("GIT_INDEX_FILE", &tmp_index_str)];
+        idx_env.extend_from_slice(&HANDOFF_IDENTITY);
+
+        let snapshot = (|| -> Result<String, String> {
+            git_no_hooks_output(&top_level, &["read-tree", "HEAD"], &idx_env)?;
+            git_no_hooks_output(&top_level, &["add", "--all", "--", ":/"], &idx_env)?;
+            let tree = git_no_hooks_output(&top_level, &["write-tree"], &idx_env)?;
+            let msg = format!("T3 Code handoff {handoff_id}");
+            git_no_hooks_output(
+                &top_level,
+                &["commit-tree", &tree, "-p", &tip, "-m", &msg],
+                &idx_env,
+            )
+        })();
+        let _ = std::fs::remove_file(&tmp_index);
+        let _ = std::fs::remove_file(format!("{}.lock", tmp_index.display()));
+        let snapshot = snapshot?;
+
+        // Capture staged index content as a commit on `tip` when it differs from `tip^{tree}`.
+        let staged_index = out_dir.join(format!("t3-handoff-index-{handoff_id}-staged"));
+        let staged = (|| -> Option<String> {
+            let user_index_raw = git_output(
+                &top_level,
+                &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+            )
+            .or_else(|_| git_output(&top_level, &["rev-parse", "--git-path", "index"]))
+            .ok()?;
+            let user_index = {
+                let p = PathBuf::from(&user_index_raw);
+                if p.is_absolute() {
+                    p
+                } else {
+                    top_level.join(p)
+                }
             };
-            let existing_index = abs_git_dir.join("index");
-            if existing_index.is_file() {
-                let _ = std::fs::copy(&existing_index, &tmp_index);
+            std::fs::copy(&user_index, &staged_index).ok()?;
+            let staged_str = staged_index.to_string_lossy().into_owned();
+            let mut staged_env: Vec<(&str, &str)> = vec![("GIT_INDEX_FILE", &staged_str)];
+            staged_env.extend_from_slice(&HANDOFF_IDENTITY);
+            let staged_tree = git_no_hooks_output(&top_level, &["write-tree"], &staged_env).ok()?;
+            let tip_tree =
+                git_output(&top_level, &["rev-parse", &format!("{tip}^{{tree}}")]).ok()?;
+            if staged_tree == tip_tree {
+                return None;
             }
-            let add = std::process::Command::new("git")
-                .current_dir(cwd)
-                .args(["add", "-A"])
-                .env("GIT_INDEX_FILE", &tmp_index)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .output()
-                .map_err(|e| format!("git add failed: {e}"))?;
-            if !add.status.success() {
-                return Err(String::from_utf8_lossy(&add.stderr).trim().to_owned());
-            }
-            let tree_out = std::process::Command::new("git")
-                .current_dir(cwd)
-                .args(["write-tree"])
-                .env("GIT_INDEX_FILE", &tmp_index)
-                .output()
-                .map_err(|e| format!("git write-tree failed: {e}"))?;
-            if !tree_out.status.success() {
-                return Err(String::from_utf8_lossy(&tree_out.stderr).trim().to_owned());
-            }
-            let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_owned();
-            let commit_out = std::process::Command::new("git")
-                .current_dir(cwd)
-                .args([
+            git_no_hooks_output(
+                &top_level,
+                &[
                     "commit-tree",
-                    &tree,
+                    &staged_tree,
                     "-p",
                     &tip,
                     "-m",
-                    &format!("t3-handoff-snapshot:{handoff_id}"),
-                ])
-                .env("GIT_AUTHOR_NAME", "T3 Code")
-                .env("GIT_AUTHOR_EMAIL", "handoff@t3.codes")
-                .env("GIT_COMMITTER_NAME", "T3 Code")
-                .env("GIT_COMMITTER_EMAIL", "handoff@t3.codes")
-                .output()
-                .map_err(|e| format!("git commit-tree failed: {e}"))?;
-            if !commit_out.status.success() {
-                return Err(String::from_utf8_lossy(&commit_out.stderr)
-                    .trim()
-                    .to_owned());
-            }
-            String::from_utf8_lossy(&commit_out.stdout)
-                .trim()
-                .to_owned()
-        };
+                    "T3 Code handoff index",
+                ],
+                &staged_env,
+            )
+            .ok()
+        })();
+        let _ = std::fs::remove_file(&staged_index);
+        let _ = std::fs::remove_file(format!("{}.lock", staged_index.display()));
 
-        let ref_name = format!("refs/t3-handoff/{handoff_id}");
-        let _ = git_output(cwd, &["update-ref", &ref_name, &snapshot]);
+        let snapshot_ref = handoff_ref(handoff_id, "snapshot");
+        let staged_ref = handoff_ref(handoff_id, "index");
+        git_no_hooks_output(&top_level, &["update-ref", &snapshot_ref, &snapshot], &[])?;
+        if let Some(staged_sha) = staged.as_deref() {
+            if let Err(err) =
+                git_no_hooks_output(&top_level, &["update-ref", &staged_ref, staged_sha], &[])
+            {
+                let _ = git_no_hooks_output(&top_level, &["update-ref", "-d", &snapshot_ref], &[]);
+                return Err(err);
+            }
+        }
+
+        let configured_remote = read_configured_remote(&top_level, branch.as_deref());
+        let base_remote =
+            read_first_remote(&top_level, &[Some("origin"), configured_remote.as_deref()]);
         let bundle_path = out_dir.join(format!("{handoff_id}.bundle"));
-        let bundle_result = git_output(
-            cwd,
-            &[
-                "bundle",
-                "create",
-                bundle_path.to_str().unwrap_or_default(),
-                &ref_name,
-            ],
-        );
-        let _ = git_output(cwd, &["update-ref", "-d", &ref_name]);
+        let bundle_path_str = bundle_path.to_string_lossy().into_owned();
+        let not_remotes_arg = base_remote.as_deref().map(|r| format!("--remotes={r}"));
+        let mut bundle_args: Vec<&str> = vec!["bundle", "create", &bundle_path_str, &snapshot_ref];
+        if staged.is_some() {
+            bundle_args.push(&staged_ref);
+        }
+        if let Some(ref not_remotes) = not_remotes_arg {
+            bundle_args.push("--not");
+            bundle_args.push(not_remotes);
+        }
+        let bundle_result = git_no_hooks_output(&top_level, &bundle_args, &[]);
+        let _ = git_no_hooks_output(&top_level, &["update-ref", "-d", &snapshot_ref], &[]);
+        if staged.is_some() {
+            let _ = git_no_hooks_output(&top_level, &["update-ref", "-d", &staged_ref], &[]);
+        }
         bundle_result?;
 
         let bundle_bytes = std::fs::metadata(&bundle_path)
             .map_err(|e| format!("The bundle could not be read: {e}"))?
             .len();
         if bundle_bytes > MAX_HANDOFF_BUNDLE_BYTES {
+            let _ = std::fs::remove_file(&bundle_path);
             let mib = bundle_bytes.div_ceil(1024 * 1024);
             let max_mib = MAX_HANDOFF_BUNDLE_BYTES / 1024 / 1024;
             return Err(format!(
@@ -1600,36 +1722,50 @@ mod native {
                 continuation_prompt,
                 accepted_at: Some(crate::thread_projection::iso(crate::now())),
             };
-            if let Err(err) = set_handoff(
-                state,
-                &thread_id,
-                current_state.as_deref(),
-                Some(&pending),
-                "pending",
-                None,
-                accept_request_id.as_deref(),
-            )
-            .await
-            {
-                return fail_handoff(err);
-            }
-            settle(state.clone(), thread_id.clone()).await;
-            let settled = {
-                let store = state.store.read().await;
-                let Some(thread) = store.threads.get(&thread_id) else {
-                    return fail_handoff(ThreadHandoffError::not_found());
-                };
-                thread
-                    .stored_row()
-                    .get("handoff")
-                    .cloned()
-                    .filter(Value::is_object)
-            };
-            return match settled {
-                Some(handoff) => Reply::Success(handoff),
-                None => fail_handoff(ThreadHandoffError::new(
-                    "refused",
-                    "A message sent in the meantime keeps this thread here.",
+            let state_owned = state.clone();
+            let thread_id_owned = thread_id.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let result = async {
+                    set_handoff(
+                        &state_owned,
+                        &thread_id_owned,
+                        current_state.as_deref(),
+                        Some(&pending),
+                        "pending",
+                        None,
+                        accept_request_id.as_deref(),
+                    )
+                    .await?;
+                    settle(state_owned.clone(), thread_id_owned.clone()).await;
+                    let settled = {
+                        let store = state_owned.store.read().await;
+                        let Some(thread) = store.threads.get(&thread_id_owned) else {
+                            return Err(ThreadHandoffError::not_found());
+                        };
+                        thread
+                            .stored_row()
+                            .get("handoff")
+                            .cloned()
+                            .filter(Value::is_object)
+                    };
+                    match settled {
+                        Some(handoff) => Ok(handoff),
+                        None => Err(ThreadHandoffError::new(
+                            "refused",
+                            "A message sent in the meantime keeps this thread here.",
+                        )),
+                    }
+                }
+                .await;
+                let _ = tx.send(result);
+            });
+            return match rx.await {
+                Ok(Ok(handoff)) => Reply::Success(handoff),
+                Ok(Err(err)) => fail_handoff(err),
+                Err(_) => fail_handoff(ThreadHandoffError::new(
+                    "failed",
+                    "The handoff task exited before reporting its result.",
                 )),
             };
         }
@@ -1645,32 +1781,44 @@ mod native {
             continuation_prompt,
             confirming_import: None,
         };
-        if let Err(err) = set_handoff(
-            state,
-            &thread_id,
-            current_state.as_deref(),
-            Some(&moving),
-            "departing",
-            None,
-            accept_request_id.as_deref(),
-        )
-        .await
-        {
-            return fail_handoff(err);
-        }
-        if request_card.is_none() {
-            close_open_handoff_requests(state, &thread_id).await;
-        }
-        match depart(state, &thread_id).await {
-            Ok(Some(final_state)) => match serde_json::to_value(final_state) {
-                Ok(v) => Reply::Success(v),
-                Err(e) => fail_handoff(ThreadHandoffError::new("failed", e.to_string())),
-            },
-            Ok(None) => match serde_json::to_value(moving) {
-                Ok(v) => Reply::Success(v),
-                Err(e) => fail_handoff(ThreadHandoffError::new("failed", e.to_string())),
-            },
-            Err(err) => fail_handoff(err),
+        // Detach the move onto a server-owned task so a WebSocket disconnect or
+        // RPC Interrupt does not cancel the in-flight handoff mid-flight.
+        let state_owned = state.clone();
+        let thread_id_owned = thread_id.clone();
+        let had_request_card = request_card.is_some();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let result = async {
+                set_handoff(
+                    &state_owned,
+                    &thread_id_owned,
+                    current_state.as_deref(),
+                    Some(&moving),
+                    "departing",
+                    None,
+                    accept_request_id.as_deref(),
+                )
+                .await?;
+                if !had_request_card {
+                    close_open_handoff_requests(&state_owned, &thread_id_owned).await;
+                }
+                match depart(&state_owned, &thread_id_owned).await? {
+                    Some(final_state) => serde_json::to_value(final_state)
+                        .map_err(|e| ThreadHandoffError::new("failed", e.to_string())),
+                    None => serde_json::to_value(moving)
+                        .map_err(|e| ThreadHandoffError::new("failed", e.to_string())),
+                }
+            }
+            .await;
+            let _ = tx.send(result);
+        });
+        match rx.await {
+            Ok(Ok(val)) => Reply::Success(val),
+            Ok(Err(err)) => fail_handoff(err),
+            Err(_) => fail_handoff(ThreadHandoffError::new(
+                "failed",
+                "The handoff task exited before reporting its result.",
+            )),
         }
     }
 
@@ -1824,7 +1972,9 @@ mod native {
             {
                 return fail_workspace("This thread cannot change workspace.");
             }
-            if thread.runs.iter().any(is_busy_run) {
+            if thread.runs.iter().any(is_busy_run)
+                || crate::orchestration::has_pending_runtime_request(thread)
+            {
                 return fail_workspace(
                     "Finish or stop the thread's current work before moving it.",
                 );
@@ -1924,7 +2074,10 @@ mod native {
                         continue;
                     }
                     if candidate.id != thread_id {
-                        if crow["archivedAt"].is_null() && candidate.runs.iter().any(is_busy_run) {
+                        if crow["archivedAt"].is_null()
+                            && (candidate.runs.iter().any(is_busy_run)
+                                || crate::orchestration::has_pending_runtime_request(candidate))
+                        {
                             return fail_workspace(format!(
                                 "\"{}\" is still working in this project. Finish or stop it first.",
                                 candidate.title
@@ -1950,6 +2103,7 @@ mod native {
                 "commandId": format!("repair-project-directory:{}", crate::platform::uuid_v4()),
                 "projectId": project_id,
                 "workspaceRoot": dir_path.to_string_lossy(),
+                "expectedMissingWorkspaceRoot": project_root,
             });
             let repaired = match crate::projects::mutate_checked(state, &mutation).await {
                 Ok(row) => row,
@@ -2064,14 +2218,134 @@ mod native {
         }))
     }
 
+    /// Spawns startup settlement for `pending`/`departing` handoffs and a
+    /// 30-second background recovery loop for uncertain (`recovering`) handoffs.
+    pub(crate) fn spawn_background_recovery(state: Arc<AppState>) {
+        tokio::spawn(async move {
+            let initial: Vec<String> = {
+                let store = state.store.read().await;
+                store
+                    .threads
+                    .values()
+                    .filter(|t| {
+                        let row = t.stored_row();
+                        row["deletedAt"].is_null()
+                            && matches!(
+                                row.get("handoff").and_then(|h| h["state"].as_str()),
+                                Some("pending" | "departing")
+                            )
+                    })
+                    .map(|t| t.id.clone())
+                    .collect()
+            };
+            for thread_id in initial {
+                settle(state.clone(), thread_id).await;
+            }
+
+            let mut closing = state.closing.subscribe();
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Consume the immediate first tick so we wait a full 30s after startup sweep.
+            interval.tick().await;
+            loop {
+                let should_tick = tokio::select! {
+                    _ = closing.wait_for(|c| *c) => false,
+                    _ = interval.tick() => true,
+                };
+                if !should_tick {
+                    break;
+                }
+                let recovering: Vec<String> = state
+                    .handoff
+                    .recovering
+                    .lock()
+                    .expect("recovering lock")
+                    .keys()
+                    .cloned()
+                    .collect();
+                for thread_id in recovering {
+                    settle(state.clone(), thread_id).await;
+                }
+            }
+        });
+    }
+
+    /// Validates that `worktree_path` is a registered git worktree of `workspace_root`.
+    pub(crate) async fn validate_project_worktree(
+        workspace_root: &str,
+        worktree_path: &str,
+    ) -> Result<String, String> {
+        let root = workspace_root.to_owned();
+        let requested = worktree_path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let refusal = || {
+                "worktreePath must be one of the project's git worktrees. t3_worktree_list shows them."
+                    .to_owned()
+            };
+            let wanted = std::fs::canonicalize(&requested).map_err(|_| refusal())?;
+            let list = git_no_hooks_output(
+                Path::new(&root),
+                &["worktree", "list", "--porcelain"],
+                &[],
+            )
+            .map_err(|_| refusal())?;
+            for line in list.lines() {
+                if let Some(wt) = line.strip_prefix("worktree ") {
+                    if let Ok(canon) = std::fs::canonicalize(wt) {
+                        if canon == wanted {
+                            return Ok(wt.to_owned());
+                        }
+                    }
+                }
+            }
+            Err(refusal())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    /// Undoes a previously applied handoff bundle (worktree and branch update)
+    /// when a later step such as `thread.import` fails.
+    pub(crate) async fn undo_bundle(applied: crate::mcp_oauth::AppliedHandoffBundle) {
+        let _ = tokio::task::spawn_blocking(move || {
+            let repo = Path::new(&applied.repo_root);
+            let _ = git_no_hooks_output(
+                repo,
+                &["worktree", "remove", "--force", &applied.worktree_path],
+                &[],
+            );
+            if let (Some(branch_ref), Some(branch_tip)) =
+                (applied.branch_ref.as_deref(), applied.branch_tip.as_deref())
+            {
+                match applied.branch_prev.as_deref() {
+                    Some(prev) => {
+                        let _ = git_no_hooks_output(
+                            repo,
+                            &["update-ref", branch_ref, prev, branch_tip],
+                            &[],
+                        );
+                    }
+                    None => {
+                        let _ = git_no_hooks_output(
+                            repo,
+                            &["update-ref", "-d", branch_ref, branch_tip],
+                            &[],
+                        );
+                    }
+                }
+            }
+        })
+        .await;
+    }
+
     /// Applies an uploaded git bundle attachment into a new worktree of
-    /// `repo_root` (`HandoffImport.applyBundle`).
+    /// `repo_root` (`HandoffImport.applyBundle` / `HandoffGit.apply`).
     pub(crate) async fn apply_bundle(
         state: &AppState,
         repo_root: &str,
         handoff_id: &str,
         bundle: &Value,
-    ) -> Result<(String, Option<String>), (&'static str, String)> {
+    ) -> crate::mcp_oauth::HandoffBundleResult {
         let attachment_id = bundle["attachmentId"].as_str().unwrap_or_default();
         if !attachment_id.starts_with("pending-") {
             return Err((
@@ -2088,7 +2362,16 @@ mod native {
         let branch_opt = bundle["branch"].as_str().map(str::to_owned);
         let snapshot = bundle["snapshot"].as_str().unwrap_or_default().to_owned();
         let tip = bundle["tip"].as_str().unwrap_or_default().to_owned();
-        let worktrees_root = state.paths.base_dir.join("worktrees");
+        let worktrees_setting = state
+            .settings
+            .internal()
+            .ok()
+            .and_then(|s| s["worktreesDirectory"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let worktrees_root = crate::local_services::vcs::worktrees_parent(
+            &state.paths.state_dir,
+            &worktrees_setting,
+        );
         let repo_name = Path::new(repo_root)
             .file_name()
             .and_then(|n| n.to_str())
@@ -2115,81 +2398,309 @@ mod native {
         let handoff_id_owned = handoff_id.to_owned();
         let wt_clone = worktree_path.clone();
         let branch_clone = branch_opt.clone();
-        let result =
-            tokio::task::spawn_blocking(move || -> Result<(String, Option<String>), String> {
-                if let Some(parent) = wt_clone.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| format!("Could not create worktree directory: {e}"))?;
+        let result = tokio::task::spawn_blocking(
+            move || -> Result<crate::mcp_oauth::AppliedHandoffBundle, String> {
+                let repo = PathBuf::from(git_output(
+                    Path::new(&repo_root_owned),
+                    &["rev-parse", "--show-toplevel"],
+                )?);
+                let repo_str = repo.to_string_lossy().into_owned();
+                let bundle_str = bundle_path.to_string_lossy().into_owned();
+
+                // Verify bundle prerequisites, fetching from remotes if missing.
+                if !git_ok(&repo, &["bundle", "verify", &bundle_str]) {
+                    let remotes: Vec<String> = git_output(&repo, &["remote"])
+                        .unwrap_or_default()
+                        .lines()
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    let configured = read_configured_remote(&repo, branch_clone.as_deref());
+                    let mut candidates: Vec<String> = Vec::new();
+                    for pref in [configured.as_deref(), Some("origin")]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if remotes.iter().any(|r| r == pref)
+                            && !candidates.iter().any(|c| c == pref)
+                        {
+                            candidates.push(pref.to_owned());
+                        }
+                    }
+                    for r in remotes {
+                        if !candidates.contains(&r) {
+                            candidates.push(r);
+                        }
+                    }
+                    let mut verified = false;
+                    for name in candidates {
+                        let _ = git_no_hooks_output(
+                            &repo,
+                            &["fetch", "--quiet", "--no-recurse-submodules", &name],
+                            &[],
+                        );
+                        if git_ok(&repo, &["bundle", "verify", &bundle_str]) {
+                            verified = true;
+                            break;
+                        }
+                    }
+                    if !verified {
+                        return Err(
+                            "This checkout lacks the commits the handoff builds on, even after fetching. Push the branch where it came from, then hand off again."
+                                .into(),
+                        );
+                    }
                 }
-                let repo = Path::new(&repo_root_owned);
-                let ref_name = format!("refs/t3-handoff/{handoff_id_owned}");
-                git_output(
-                    repo,
-                    &[
-                        "fetch",
-                        bundle_path.to_str().unwrap_or_default(),
-                        &format!("{ref_name}:{ref_name}"),
-                    ],
-                )?;
-                let target_commit = if snapshot.is_empty() {
-                    &ref_name
-                } else {
-                    &snapshot
+
+                let fetched = handoff_ref(&handoff_id_owned, "snapshot");
+                let fetched_staged = handoff_ref(&handoff_id_owned, "index");
+                let has_staged = git_output(
+                    &repo,
+                    &["bundle", "list-heads", &bundle_str, &fetched_staged],
+                )
+                .ok()
+                .is_some_and(|s| !s.is_empty());
+
+                let cleanup_refs = |repo: &Path| {
+                    let _ = git_no_hooks_output(repo, &["update-ref", "-d", &fetched], &[]);
+                    let _ = git_no_hooks_output(repo, &["update-ref", "-d", &fetched_staged], &[]);
                 };
-                let add_res = if let Some(branch) = branch_clone.as_deref() {
-                    let exists = git_output(
-                        repo,
-                        &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
-                    )
-                    .is_ok();
-                    if exists {
-                        git_output(
-                            repo,
-                            &[
-                                "worktree",
-                                "add",
-                                "--detach",
-                                wt_clone.to_str().unwrap_or_default(),
-                                target_commit,
-                            ],
-                        )
-                    } else {
-                        git_output(
-                            repo,
-                            &[
-                                "worktree",
-                                "add",
-                                "-b",
-                                branch,
-                                wt_clone.to_str().unwrap_or_default(),
-                                target_commit,
-                            ],
-                        )
+
+                let snap_spec = format!("+{fetched}:{fetched}");
+                let staged_spec = format!("+{fetched_staged}:{fetched_staged}");
+                let mut fetch_args = vec![
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    &bundle_str,
+                    &snap_spec,
+                ];
+                if has_staged {
+                    fetch_args.push(&staged_spec);
+                }
+                if let Err(err) = git_no_hooks_output(&repo, &fetch_args, &[]) {
+                    cleanup_refs(&repo);
+                    return Err(err);
+                }
+
+                // Verify snapshot commit and lineage against the sent metadata.
+                let fetched_sha = match git_output(&repo, &["rev-parse", &fetched]) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        cleanup_refs(&repo);
+                        return Err(e);
+                    }
+                };
+                if fetched_sha != snapshot {
+                    cleanup_refs(&repo);
+                    return Err("The bundle does not hold the snapshot it was sent with.".into());
+                }
+                let lineage = git_output(&repo, &["rev-list", "--parents", "-n", "1", &fetched])
+                    .unwrap_or_default();
+                if lineage != format!("{snapshot} {tip}") {
+                    cleanup_refs(&repo);
+                    return Err("The snapshot was not made on the commit it was sent with.".into());
+                }
+                let staged_commit = if has_staged {
+                    match git_output(&repo, &["rev-parse", &fetched_staged]) {
+                        Ok(sc) => {
+                            let sl =
+                                git_output(&repo, &["rev-list", "--parents", "-n", "1", &sc])
+                                    .unwrap_or_default();
+                            if sl != format!("{sc} {tip}") {
+                                cleanup_refs(&repo);
+                                return Err(
+                                    "The staged changes were not made on the commit they were sent with."
+                                        .into(),
+                                );
+                            }
+                            Some(sc)
+                        }
+                        Err(e) => {
+                            cleanup_refs(&repo);
+                            return Err(e);
+                        }
                     }
                 } else {
-                    git_output(
-                        repo,
-                        &[
-                            "worktree",
-                            "add",
-                            "--detach",
-                            wt_clone.to_str().unwrap_or_default(),
-                            target_commit,
-                        ],
-                    )
+                    None
                 };
-                let _ = git_output(repo, &["update-ref", "-d", &ref_name]);
-                add_res?;
-                // If snapshot != tip, reset mixed back to tip so working tree edits remain uncommitted.
-                if !tip.is_empty() && tip != snapshot {
-                    let _ = git_output(&wt_clone, &["reset", "--mixed", &tip]);
+
+                // Update or create the branch ref safely (fast-forward only, never clobber
+                // checked-out or diverged local branches).
+                let mut target_branch = branch_clone;
+                let mut branch_ref_updated: Option<(String, Option<String>)> = None;
+                if let Some(branch_name) = target_branch.clone() {
+                    let ref_full = format!("refs/heads/{branch_name}");
+                    let existing = git_output(&repo, &["rev-parse", "--verify", "--quiet", &ref_full]);
+                    match existing {
+                        Ok(current) => {
+                            let wt_list = git_output(&repo, &["worktree", "list", "--porcelain"])
+                                .unwrap_or_default();
+                            let needle = format!("branch {ref_full}");
+                            let checked_out = wt_list.lines().any(|l| l == needle);
+                            if checked_out && current != tip {
+                                cleanup_refs(&repo);
+                                return Err(format!(
+                                    "{branch_name} is checked out in another worktree here and differs. Switch that checkout off it, then hand off again."
+                                ));
+                            }
+                            if current != tip {
+                                if !git_ok(&repo, &["merge-base", "--is-ancestor", &current, &tip]) {
+                                    cleanup_refs(&repo);
+                                    return Err(format!(
+                                        "{branch_name} here has commits the handed-off work lacks. Reconcile the branches, then hand off again."
+                                    ));
+                                }
+                                if let Err(err) = git_no_hooks_output(
+                                    &repo,
+                                    &["update-ref", &ref_full, &tip, &current],
+                                    &[],
+                                ) {
+                                    cleanup_refs(&repo);
+                                    return Err(err);
+                                }
+                                branch_ref_updated = Some((ref_full, Some(current)));
+                            }
+                            if checked_out {
+                                target_branch = None;
+                            }
+                        }
+                        Err(_) => {
+                            if let Err(err) =
+                                git_no_hooks_output(&repo, &["update-ref", &ref_full, &tip, ""], &[])
+                            {
+                                cleanup_refs(&repo);
+                                return Err(err);
+                            }
+                            branch_ref_updated = Some((ref_full, None));
+                        }
+                    }
                 }
-                let actual_branch =
-                    git_output(&wt_clone, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
-                Ok((wt_clone.to_string_lossy().into_owned(), actual_branch))
-            })
-            .await
-            .map_err(|e| ("invalid_request", e.to_string()))?;
+
+                let rollback_local = |repo: &Path,
+                                      wt: Option<&Path>,
+                                      branch_update: &Option<(String, Option<String>)>,
+                                      tip: &str| {
+                    if let Some(wt_path) = wt {
+                        let _ = git_no_hooks_output(
+                            repo,
+                            &["worktree", "remove", "--force", &wt_path.to_string_lossy()],
+                            &[],
+                        );
+                    }
+                    if let Some((bref, prev)) = branch_update {
+                        match prev {
+                            Some(p) => {
+                                let _ = git_no_hooks_output(
+                                    repo,
+                                    &["update-ref", bref, p, tip],
+                                    &[],
+                                );
+                            }
+                            None => {
+                                let _ = git_no_hooks_output(
+                                    repo,
+                                    &["update-ref", "-d", bref, tip],
+                                    &[],
+                                );
+                            }
+                        }
+                    }
+                    cleanup_refs(repo);
+                };
+
+                if wt_clone.exists() {
+                    rollback_local(&repo, None, &branch_ref_updated, &tip);
+                    return Err("A checkout already sits where this one would go.".into());
+                }
+                if let Some(parent) = wt_clone.parent() {
+                    if let Err(e) = std::fs::create_dir_all(parent) {
+                        rollback_local(&repo, None, &branch_ref_updated, &tip);
+                        return Err(format!("Could not create worktree directory: {e}"));
+                    }
+                }
+
+                let wt_str = wt_clone.to_string_lossy().into_owned();
+                let add_res = match target_branch.as_deref() {
+                    None => git_no_hooks_output(
+                        &repo,
+                        &["worktree", "add", "--no-checkout", "--detach", &wt_str, &tip],
+                        &[],
+                    ),
+                    Some(br) => git_no_hooks_output(
+                        &repo,
+                        &["worktree", "add", "--no-checkout", &wt_str, br],
+                        &[],
+                    ),
+                };
+                if let Err(err) = add_res {
+                    rollback_local(&repo, Some(&wt_clone), &branch_ref_updated, &tip);
+                    return Err(err);
+                }
+                if git_output(&wt_clone, &["rev-parse", "HEAD"]).ok().as_deref()
+                    != Some(tip.as_str())
+                {
+                    rollback_local(&repo, Some(&wt_clone), &branch_ref_updated, &tip);
+                    return Err(
+                        "The branch moved while the handed-off work was being checked out.".into(),
+                    );
+                }
+
+                // Populate working tree from snapshot (no hooks, no submodules), then reset
+                // index to the staged commit (or tip) so changes appear uncommitted.
+                let snapshot_has_files = git_output(
+                    &wt_clone,
+                    &["ls-tree", "-z", "--name-only", &snapshot],
+                )
+                .ok()
+                .is_some_and(|s| !s.is_empty());
+                if snapshot_has_files {
+                    if let Err(err) = git_no_hooks_output(
+                        &wt_clone,
+                        &[
+                            "checkout",
+                            "--no-overlay",
+                            "--ignore-skip-worktree-bits",
+                            &snapshot,
+                            "--",
+                            ".",
+                        ],
+                        &[],
+                    ) {
+                        rollback_local(&repo, Some(&wt_clone), &branch_ref_updated, &tip);
+                        return Err(err);
+                    }
+                }
+                let reset_target = staged_commit.as_deref().unwrap_or(&tip);
+                let mut reset_args = Vec::new();
+                if !snapshot_has_files {
+                    reset_args.push("-c");
+                    reset_args.push("core.sparseCheckout=false");
+                }
+                reset_args.extend_from_slice(&["reset", "--quiet", reset_target, "--", "."]);
+                if let Err(err) = git_no_hooks_output(&wt_clone, &reset_args, &[]) {
+                    rollback_local(&repo, Some(&wt_clone), &branch_ref_updated, &tip);
+                    return Err(err);
+                }
+
+                cleanup_refs(&repo);
+                let (branch_ref, branch_prev) = match branch_ref_updated {
+                    Some((bref, prev)) => (Some(bref), prev),
+                    None => (None, None),
+                };
+                Ok(crate::mcp_oauth::AppliedHandoffBundle {
+                    worktree_path: wt_str,
+                    branch: target_branch,
+                    repo_root: repo_str,
+                    branch_ref,
+                    branch_prev,
+                    branch_tip: Some(tip),
+                })
+            },
+        )
+        .await
+        .map_err(|e| ("invalid_request", e.to_string()))?;
 
         crate::asset_http::delete_pending(state, attachment_id).await;
         result.map_err(|msg| ("invalid_request", msg))
@@ -2197,14 +2708,17 @@ mod native {
 }
 
 #[cfg(feature = "native")]
-pub(crate) use native::{adopt, apply_bundle, cancel, move_workspace, options, settle, start};
+pub(crate) use native::{
+    adopt, apply_bundle, cancel, move_workspace, options, settle, spawn_background_recovery, start,
+    undo_bundle, validate_project_worktree,
+};
 
 #[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
     use crate::rpc_protocol::Reply;
     use crate::{dispatch_orchestration_command, AppState, Event, Project};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     async fn test_state() -> (tempfile::TempDir, Arc<AppState>) {
         let dir = tempfile::tempdir().unwrap();
@@ -2522,8 +3036,26 @@ mod tests {
         assert_ne!(val["projectId"], "proj-b");
         assert!(Path::new(val["cwd"].as_str().unwrap()).is_dir());
 
-        // Repair project directory on a rooted thread.
+        // Repair project directory is refused while the original project directory still exists.
         create_thread(&state, "t-root", "proj-a", json!({})).await;
+        let still_exists = move_workspace(
+            &state,
+            &json!({
+                "threadId": "t-root",
+                "target": { "type": "project-directory", "path": repaired_dir.to_string_lossy() }
+            }),
+        )
+        .await;
+        let Reply::Failure(err) = still_exists else {
+            panic!("expected failure when project root still exists, got {still_exists:?}");
+        };
+        assert_eq!(
+            err["error"]["message"],
+            "The project directory is available. Reopen the thread and try again."
+        );
+
+        // Once the project directory is actually missing, project-directory repair succeeds.
+        std::fs::remove_dir_all(&repo_a).unwrap();
         let repaired = move_workspace(
             &state,
             &json!({
@@ -2553,6 +3085,31 @@ mod tests {
         )
         .await;
         assert!(matches!(rel, Reply::Failure(_)));
+
+        // Pending runtime request blocks workspace move.
+        {
+            let mut store = state.store.write().await;
+            store.threads.get_mut("t-root").unwrap().row["runtimeRequests"] = json!([{
+                "requestId": "req-1",
+                "status": "pending",
+                "kind": "approval",
+            }]);
+        }
+        let blocked = move_workspace(
+            &state,
+            &json!({
+                "threadId": "t-root",
+                "target": { "type": "project", "projectId": "proj-b" }
+            }),
+        )
+        .await;
+        let Reply::Failure(err) = blocked else {
+            panic!("expected refusal while runtime request is pending");
+        };
+        assert_eq!(
+            err["error"]["message"],
+            "Finish or stop the thread's current work before moving it."
+        );
     }
 
     #[tokio::test]
@@ -2613,8 +3170,27 @@ mod tests {
                 "creationSource": "web"
             }),
         )
-        .await;
-        assert!(msg_err.is_err());
+        .await
+        .unwrap_err();
+        assert_eq!(
+            msg_err["cause"]["cause"],
+            "This thread moved to Remote. Continue it there."
+        );
+
+        let resume_err = dispatch_orchestration_command(
+            state.clone(),
+            json!({
+                "type": "queue.resume",
+                "commandId": "cmd:resume:after-depart",
+                "threadId": "t-gone"
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            resume_err["cause"]["cause"],
+            "This thread moved to Remote. Continue it there."
+        );
 
         let mv = move_workspace(
             &state,
@@ -2625,6 +3201,177 @@ mod tests {
         )
         .await;
         assert!(matches!(mv, Reply::Failure(_)));
+    }
+
+    #[tokio::test]
+    async fn sender_header_uses_percent_encoded_triple() {
+        let (_dir, state) = test_state().await;
+        let long_title = format!("fix/a b?c {}", "x".repeat(250));
+        let header = native::sender_header_for_test(&state, "thread:1/2", &long_title);
+        let parts: Vec<&str> = header.split('/').collect();
+        assert_eq!(parts.len(), 3);
+        assert_eq!(
+            percent_encoding::percent_decode_str(parts[0])
+                .decode_utf8()
+                .unwrap(),
+            state.environment_id
+        );
+        assert_eq!(
+            percent_encoding::percent_decode_str(parts[1])
+                .decode_utf8()
+                .unwrap(),
+            "thread:1/2"
+        );
+        let decoded_title = percent_encoding::percent_decode_str(parts[2])
+            .decode_utf8()
+            .unwrap();
+        assert_eq!(decoded_title.chars().count(), 200);
+        assert!(decoded_title.starts_with("fix/a b?c "));
+    }
+
+    #[tokio::test]
+    async fn git_bundle_pack_apply_undo_and_worktree_validation_roundtrip() {
+        let (dir, state) = test_state().await;
+        let custom_wt_dir = dir.path().join("custom-worktrees");
+        let _ = state.settings.update(
+            &json!({ "patch": { "worktreesDirectory": custom_wt_dir.to_string_lossy() } }),
+            false,
+        );
+
+        let src_repo = dir.path().join("src-repo");
+        let dst_repo = dir.path().join("dst-repo");
+        std::fs::create_dir_all(&src_repo).unwrap();
+
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+
+        git(&src_repo, &["init", "-b", "main"]);
+        std::fs::write(src_repo.join("base.txt"), "base\n").unwrap();
+        git(&src_repo, &["add", "base.txt"]);
+        git(&src_repo, &["commit", "-m", "initial"]);
+
+        // Clone destination repo from src_repo so they share history.
+        git(
+            dir.path(),
+            &[
+                "clone",
+                src_repo.to_str().unwrap(),
+                dst_repo.to_str().unwrap(),
+            ],
+        );
+
+        // Install a poisoned post-checkout hook in dst_repo to prove NO_HOOKS_ARGS prevents it.
+        let hook_marker = dir.path().join("hook-ran");
+        let hook_path = dst_repo.join(".git/hooks/post-checkout");
+        std::fs::write(
+            &hook_path,
+            format!("#!/bin/sh\ntouch {}\n", hook_marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&hook_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&hook_path, perms).unwrap();
+        }
+
+        // Make a new branch + commit + staged + unstaged + untracked changes in src_repo.
+        git(&src_repo, &["checkout", "-b", "feat/handoff"]);
+        std::fs::write(src_repo.join("base.txt"), "committed\n").unwrap();
+        git(&src_repo, &["add", "base.txt"]);
+        git(&src_repo, &["commit", "-m", "feat commit"]);
+        std::fs::write(src_repo.join("staged.txt"), "staged\n").unwrap();
+        git(&src_repo, &["add", "staged.txt"]);
+        std::fs::write(src_repo.join("untracked.txt"), "untracked\n").unwrap();
+
+        let out_dir = dir.path().join("bundles");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let packed = native::pack_git_bundle_for_test(&src_repo, "hf-pack-1", &out_dir).unwrap();
+        assert_eq!(packed.branch.as_deref(), Some("feat/handoff"));
+        assert_ne!(packed.snapshot, packed.tip);
+
+        // Stage the bundle as a pending attachment on state using a valid pending-<uuid>-bundle id.
+        let pending_id = format!("pending-{}-bundle", uuid::Uuid::new_v4());
+        std::fs::create_dir_all(&state.paths.attachments).unwrap();
+        std::fs::copy(
+            &packed.bundle_path,
+            state.paths.attachments.join(format!("{pending_id}.bundle")),
+        )
+        .unwrap();
+
+        let applied = apply_bundle(
+            &state,
+            dst_repo.to_str().unwrap(),
+            "hf-pack-1",
+            &json!({
+                "attachmentId": pending_id,
+                "branch": packed.branch,
+                "tip": packed.tip,
+                "snapshot": packed.snapshot,
+            }),
+        )
+        .await
+        .expect("apply_bundle should succeed");
+
+        assert!(
+            !hook_marker.exists(),
+            "post-checkout hook must never run during apply_bundle"
+        );
+        assert!(
+            Path::new(&applied.worktree_path).starts_with(&custom_wt_dir),
+            "worktree must respect worktreesDirectory setting"
+        );
+        assert_eq!(applied.branch.as_deref(), Some("feat/handoff"));
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&applied.worktree_path).join("untracked.txt"))
+                .unwrap(),
+            "untracked\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&applied.worktree_path).join("staged.txt")).unwrap(),
+            "staged\n"
+        );
+
+        // validate_project_worktree accepts the created worktree and rejects arbitrary dirs.
+        assert!(
+            validate_project_worktree(dst_repo.to_str().unwrap(), &applied.worktree_path)
+                .await
+                .is_ok()
+        );
+        assert!(validate_project_worktree(
+            dst_repo.to_str().unwrap(),
+            dir.path().to_str().unwrap()
+        )
+        .await
+        .is_err());
+
+        // undo_bundle removes the worktree and deletes the newly created branch ref.
+        let wt_path_check = PathBuf::from(&applied.worktree_path);
+        undo_bundle(applied).await;
+        assert!(!wt_path_check.exists());
+        let branch_check = std::process::Command::new("git")
+            .current_dir(&dst_repo)
+            .args(["rev-parse", "--verify", "refs/heads/feat/handoff"])
+            .output()
+            .unwrap();
+        assert!(!branch_check.status.success());
     }
 
     #[test]

@@ -1664,6 +1664,7 @@ where
     let startup = state.clone();
     tokio::spawn(async move {
         startup.clone().continue_restarted_runs().await;
+        crate::thread_handoff::spawn_background_recovery(startup.clone());
         // Title requests the other server (or this one) left unanswered.
         for effect in startup.pending_title_effects().await {
             tokio::spawn(crate::title_generation::execute(startup.clone(), effect));
@@ -1920,15 +1921,17 @@ impl mcp_oauth::McpHost for AppState {
                 )
                 .await
             } else {
-                let viewer_appearance = input["threadId"]
+                let viewer_theme = input["threadId"]
                     .as_str()
-                    .and_then(|tid| state.preview_themes.current(tid))
-                    .map(|t| t.appearance);
-                let appearance = input["appearance"]
-                    .as_str()
-                    .or(viewer_appearance.as_deref());
-                crate::html_render::preview(&paths, source, input["width"].as_f64(), appearance)
-                    .await
+                    .and_then(|tid| state.preview_themes.current(tid));
+                crate::html_render::preview(
+                    &paths,
+                    source,
+                    input["width"].as_f64(),
+                    input["appearance"].as_str(),
+                    viewer_theme.as_ref(),
+                )
+                .await
             };
             result.map_err(|error| {
                 let code = if error.invalid_page() {
@@ -1979,6 +1982,23 @@ impl mcp_oauth::McpHost for AppState {
         let state = self.clone();
         Box::pin(async move {
             crate::thread_handoff::apply_bundle(&state, &repo_root, &handoff_id, &bundle).await
+        })
+    }
+    fn undo_handoff_bundle(
+        self: &Arc<Self>,
+        applied: mcp_oauth::AppliedHandoffBundle,
+    ) -> mcp_oauth::HostFuture<()> {
+        Box::pin(async move {
+            crate::thread_handoff::undo_bundle(applied).await;
+        })
+    }
+    fn validate_project_worktree(
+        self: &Arc<Self>,
+        workspace_root: String,
+        worktree_path: String,
+    ) -> mcp_oauth::HostFuture<Result<String, String>> {
+        Box::pin(async move {
+            crate::thread_handoff::validate_project_worktree(&workspace_root, &worktree_path).await
         })
     }
     fn clone_repository(
