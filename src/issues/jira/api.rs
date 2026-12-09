@@ -622,6 +622,14 @@ impl<'a> JiraClient<'a> {
                 false,
             )
             .await?;
+        if !issue["fields"].is_object() {
+            return Err(fail(
+                self.op,
+                "addComment",
+                "failed",
+                "Jira returned an unexpected body.",
+            ));
+        }
         let service_desk = issue["fields"]["project"]["projectTypeKey"] == "service_desk";
         if !service_desk && audience == Some("internal") {
             return Err(fail(

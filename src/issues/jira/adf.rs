@@ -873,11 +873,13 @@ fn parse_markdown(markdown: &str) -> Vec<MdBlock> {
             Event::Rule => {
                 push_block(&mut stack, MdBlock::ThematicBreak);
             }
-            Event::TaskListMarker(checked) => {
-                if let Some(Container::Item { checked: slot, .. }) = stack.last_mut() {
+            Event::TaskListMarker(checked) => match stack.as_mut_slice() {
+                [.., Container::Item { checked: slot, .. }]
+                | [.., Container::Item { checked: slot, .. }, Container::Paragraph(_)] => {
                     *slot = Some(checked);
                 }
-            }
+                _ => {}
+            },
             Event::Html(html) => {
                 let text = html.trim_end_matches(['\r', '\n']);
                 if !text.is_empty() {
@@ -1243,5 +1245,50 @@ mod tests {
         }
         assert!(has_unwritable_content(&document));
         assert_eq!(adf_to_markdown(&Value::Null), "");
+    }
+
+    #[test]
+    fn preserves_loose_and_multi_paragraph_and_nested_task_lists() {
+        // Single-paragraph loose checklist emits ADF taskList/taskItem.
+        let loose = markdown_to_adf("- [x] shipped\n\n- [ ] review");
+        assert_eq!(loose["content"][0]["type"], "taskList");
+        assert_eq!(loose["content"][0]["content"][0]["type"], "taskItem");
+        assert_eq!(loose["content"][0]["content"][0]["attrs"]["state"], "DONE");
+        assert_eq!(
+            loose["content"][0]["content"][0]["content"][0]["text"],
+            "shipped"
+        );
+        assert_eq!(loose["content"][0]["content"][1]["attrs"]["state"], "TODO");
+        assert_eq!(
+            loose["content"][0]["content"][1]["content"][0]["text"],
+            "review"
+        );
+
+        // Multi-paragraph task item cannot be a Jira taskItem; falls back to bulletList with "[x] ".
+        let multi = markdown_to_adf("- [x] first\n\n  second\n\n- [ ] third");
+        assert_eq!(multi["content"][0]["type"], "bulletList");
+        let items = multi["content"][0]["content"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["content"][0]["content"][0]["text"], "[x] ");
+        assert_eq!(items[0]["content"][0]["content"][1]["text"], "first");
+        assert_eq!(items[0]["content"][1]["content"][0]["text"], "second");
+        assert_eq!(items[1]["content"][0]["content"][0]["text"], "[ ] ");
+        assert_eq!(items[1]["content"][0]["content"][1]["text"], "third");
+
+        // Nested task list falls back to bulletList preserving checkboxes on both levels.
+        let nested = markdown_to_adf("- [x] parent\n  - [ ] child");
+        assert_eq!(nested["content"][0]["type"], "bulletList");
+        let parent = &nested["content"][0]["content"][0];
+        assert_eq!(parent["content"][0]["content"][0]["text"], "[x] ");
+        assert_eq!(parent["content"][0]["content"][1]["text"], "parent");
+        assert_eq!(parent["content"][1]["type"], "bulletList");
+        assert_eq!(
+            parent["content"][1]["content"][0]["content"][0]["content"][0]["text"],
+            "[ ] "
+        );
+        assert_eq!(
+            parent["content"][1]["content"][0]["content"][0]["content"][1]["text"],
+            "child"
+        );
     }
 }

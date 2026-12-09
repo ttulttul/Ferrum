@@ -26,19 +26,61 @@ async fn rpc<S: McpHost>(host: &Arc<S>, method: &str, params: Value) -> Outcome 
         .map_err(issue_error)
 }
 
-fn project_scope(scopes: &Value, id: Option<&str>) -> Outcome {
+fn project_scope(
+    scopes: &Value,
+    id: Option<&str>,
+    named_scope: Option<&str>,
+    key: Option<&str>,
+) -> Outcome {
     let id = id.ok_or_else(|| {
         message("Pass projectId: this MCP client is not running inside a T3 thread.")
     })?;
-    rows(scopes)
+    let owned: Vec<&Value> = rows(scopes)
         .iter()
-        .find(|s| s["projectId"] == id)
-        .cloned()
-        .ok_or_else(|| {
-            message(format!(
-                "Project {id} was not found or has no issue tracker."
-            ))
-        })
+        .filter(|s| s["projectId"] == id)
+        .collect();
+    if owned.is_empty() {
+        return Err(message(format!(
+            "Project {id} was not found or has no issue tracker."
+        )));
+    }
+    if let Some(named) = named_scope.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = owned.iter().find(|s| {
+            s["scope"]
+                .as_str()
+                .is_some_and(|sc| sc.eq_ignore_ascii_case(named))
+        }) {
+            return Ok((*found).clone());
+        }
+        let mut available: Vec<&str> = Vec::new();
+        for s in &owned {
+            if let Some(sc) = s["scope"].as_str() {
+                if !available.contains(&sc) {
+                    available.push(sc);
+                }
+            }
+        }
+        return Err(issue_error(json!({
+            "_tag": "IssueOperationError",
+            "operation": "scope",
+            "reason": "not-found",
+            "detail": format!(
+                "This project does not track {named}. Use one of: {}.",
+                available.join(", ")
+            ),
+        })));
+    }
+    if let Some(key) = key.map(str::trim).filter(|k| !k.is_empty()) {
+        let lower = key.to_ascii_lowercase();
+        if let Some(found) = owned.iter().find(|s| {
+            s["scope"]
+                .as_str()
+                .is_some_and(|sc| lower.starts_with(&format!("{}-", sc.to_ascii_lowercase())))
+        }) {
+            return Ok((*found).clone());
+        }
+    }
+    Ok(owned[0].clone())
 }
 
 /// Parsed Jira Cloud issue URL: `https://<site>.atlassian.net/browse/<PROJECT>-<n>`.
@@ -137,17 +179,42 @@ struct Target {
     detail: Option<Value>,
 }
 
+fn is_not_found_error(err: &Value) -> bool {
+    err["_tag"] == "IssueOperationError" && err["reason"] == "not-found"
+}
+
 async fn resolve<S: McpHost>(
     host: &Arc<S>,
     scopes: &Value,
     project: Option<&str>,
     args: &Value,
 ) -> Result<Target, Refusal> {
+    resolve_with(scopes, project, args, |identity| {
+        let host = host.clone();
+        async move {
+            host.provider_dispatch("issues.detail".to_owned(), identity)
+                .await
+                .unwrap_or(Err(Value::Null))
+        }
+    })
+    .await
+}
+
+async fn resolve_with<F, Fut>(
+    scopes: &Value,
+    project: Option<&str>,
+    args: &Value,
+    mut fetch_detail: F,
+) -> Result<Target, Refusal>
+where
+    F: FnMut(Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, Value>>,
+{
     let Some(raw) = args["url"].as_str() else {
         let key = args["key"].as_str().ok_or_else(|| {
             message("Pass either url, or key (with projectId when not running inside a T3 thread).")
         })?;
-        let mut identity = project_scope(scopes, project)?;
+        let mut identity = project_scope(scopes, project, args["scope"].as_str(), Some(key))?;
         identity["key"] = json!(key);
         return Ok(Target {
             identity,
@@ -159,61 +226,103 @@ async fn resolve<S: McpHost>(
     let url = url::Url::parse(raw).map_err(|_| invalid())?;
     let parsed = parse_issue(&url).ok_or_else(invalid)?;
     let authority = &url[url::Position::BeforeHost..url::Position::AfterPort];
-    let mut identity = rows(scopes)
+    let mut matching: Vec<&Value> = rows(scopes)
         .iter()
         .filter(|s| {
             s["tracker"] == parsed.tracker
                 && (s["host"].as_str() == Some(parsed.host)
                     || s["host"].as_str() == Some(authority))
         })
-        .min_by_key(|s| {
-            (
-                !s["scope"]
-                    .as_str()
-                    .unwrap_or("")
-                    .eq_ignore_ascii_case(&parsed.scope),
-                s["projectId"].as_str() != project,
-            )
-        })
-        .cloned()
-        .or_else(|| {
-            (parsed.tracker == "jira").then(|| {
-                project.map(|pid| {
-                    json!({
-                        "projectId": pid,
-                        "tracker": "jira",
-                        "host": parsed.host,
-                        "scope": parsed.scope,
-                    })
-                })
-            })?
-        })
-        .ok_or_else(|| issue_error(Value::Null))?;
-    if !identity["scope"]
-        .as_str()
-        .unwrap_or("")
-        .eq_ignore_ascii_case(&parsed.scope)
-    {
-        identity["scope"] = json!(parsed.scope);
-    }
-    identity["key"] = json!(parsed.key);
-    identity["url"] = json!(raw);
-    let detail = if let Some(workspace) = parsed.workspace {
-        let detail = rpc(host, "issues.detail", identity.clone()).await?;
-        let canonical = detail["url"].as_str().and_then(|u| url::Url::parse(u).ok());
-        if canonical
-            .as_ref()
-            .and_then(parse_issue)
-            .and_then(|p| p.workspace)
-            != Some(workspace)
+        .collect();
+    matching.sort_by_key(|s| {
+        (
+            !s["scope"]
+                .as_str()
+                .unwrap_or("")
+                .eq_ignore_ascii_case(&parsed.scope),
+            s["projectId"].as_str() != project,
+        )
+    });
+
+    let prepare = |mut identity: Value| {
+        if !identity["scope"]
+            .as_str()
+            .unwrap_or("")
+            .eq_ignore_ascii_case(&parsed.scope)
         {
-            return Err(message("Issue operation resolveUrl failed: This issue URL does not belong to the connected workspace."));
+            identity["scope"] = json!(parsed.scope);
         }
-        Some(detail)
-    } else {
-        None
+        identity["key"] = json!(parsed.key);
+        identity["url"] = json!(raw);
+        identity
     };
-    Ok(Target { identity, detail })
+
+    let Some(workspace) = parsed.workspace else {
+        let identity = matching
+            .first()
+            .copied()
+            .cloned()
+            .ok_or_else(|| issue_error(Value::Null))?;
+        return Ok(Target {
+            identity: prepare(identity),
+            detail: None,
+        });
+    };
+
+    // Deduplicate candidate bindings by projectId in preference order so each
+    // bound project/account is tried at most once (exact scope & preferred project first).
+    let mut candidates: Vec<Value> = Vec::new();
+    let mut seen_projects: Vec<&str> = Vec::new();
+    for s in matching {
+        let pid = s["projectId"].as_str().unwrap_or("");
+        if !seen_projects.contains(&pid) {
+            seen_projects.push(pid);
+            candidates.push(s.clone());
+        }
+    }
+    if let (true, "jira", Some(pid)) = (candidates.is_empty(), parsed.tracker, project) {
+        candidates.push(json!({
+            "projectId": pid,
+            "tracker": "jira",
+            "host": parsed.host,
+            "scope": parsed.scope,
+        }));
+    }
+    if candidates.is_empty() {
+        return Err(issue_error(Value::Null));
+    }
+
+    let mut failure: Option<Value> = None;
+    for candidate in candidates {
+        let identity = prepare(candidate);
+        match fetch_detail(identity.clone()).await {
+            Ok(detail) => {
+                let canonical = detail["url"].as_str().and_then(|u| url::Url::parse(u).ok());
+                if canonical
+                    .as_ref()
+                    .and_then(parse_issue)
+                    .and_then(|p| p.workspace)
+                    == Some(workspace.clone())
+                {
+                    return Ok(Target {
+                        identity,
+                        detail: Some(detail),
+                    });
+                }
+            }
+            Err(err) => {
+                if failure.as_ref().is_none_or(is_not_found_error) {
+                    failure = Some(err);
+                }
+            }
+        }
+    }
+    match failure {
+        Some(err) => Err(issue_error(err)),
+        None => Err(message(
+            "Issue operation resolveUrl failed: This issue URL does not belong to the connected workspace.",
+        )),
+    }
 }
 
 fn summary(row: &Value) -> Value {
@@ -257,7 +366,21 @@ fn read_result(target: &Value, detail: &Value) -> Value {
     ] {
         result[key] = detail[key].clone();
     }
-    result["comments"]=json!(rows(&detail["comments"]).iter().map(|c|json!({"id":c["id"],"author":c["author"]["login"],"body":c["body"],"createdAt":c["createdAt"]})).collect::<Vec<_>>());
+    result["comments"] = json!(rows(&detail["comments"])
+        .iter()
+        .map(|c| {
+            let mut comment = json!({
+                "id": c["id"],
+                "author": c["author"]["login"],
+                "body": c["body"],
+                "createdAt": c["createdAt"],
+            });
+            if c["internal"] == true {
+                comment["internal"] = json!(true);
+            }
+            comment
+        })
+        .collect::<Vec<_>>());
     result["commentsTruncated"] = json!(!detail["commentsCursor"].is_null());
     result["linkedPullRequests"] = json!(rows(&detail["linkedPullRequests"])
         .iter()
@@ -295,7 +418,7 @@ pub(super) async fn call<S: McpHost>(
         .or_else(|| caller.thread.as_ref().map(|t| t.project_id.as_str()));
     let scopes = rpc(host, "issues.projectScopes", json!({})).await?;
     if name == "list_issues" {
-        let scope = project_scope(&scopes, project)?;
+        let scope = project_scope(&scopes, project, None, None)?;
         let mut params = fields(args, &["query", "limit", "cursors"]);
         params["projectId"] = scope["projectId"].clone();
         params["state"] = json!(args["state"].as_str().unwrap_or("open"));
@@ -314,7 +437,7 @@ pub(super) async fn call<S: McpHost>(
         );
     }
     if name == "create_issue" {
-        let mut scope = project_scope(&scopes, project)?;
+        let mut scope = project_scope(&scopes, project, args["scope"].as_str(), None)?;
         let mut params = scope.clone();
         params["title"] = args["title"].clone();
         params["body"] = json!(args["body"].as_str().unwrap_or(""));
@@ -436,5 +559,137 @@ mod tests {
         assert_eq!(parsed.scope, "acme/web");
         assert_eq!(parsed.key, "9");
         assert_eq!(parsed.workspace, None);
+    }
+
+    #[test]
+    fn read_result_preserves_internal_comments_only_when_true() {
+        let target = json!({"projectId": "p1", "tracker": "jira", "host": "atlassian.net", "scope": "HELP", "key": "HELP-1"});
+        let detail = json!({
+            "projectId": "p1",
+            "tracker": "jira",
+            "host": "atlassian.net",
+            "scope": "HELP",
+            "key": "HELP-1",
+            "displayKey": "HELP-1",
+            "title": "Help",
+            "url": "https://acme.atlassian.net/browse/HELP-1",
+            "author": {"login": "Julius"},
+            "state": {"category": "open", "name": "Open"},
+            "assignees": [],
+            "labels": [],
+            "writable": true,
+            "capabilities": {},
+            "states": [],
+            "createdAt": "2026-07-01T00:00:00.000Z",
+            "updatedAt": "2026-07-01T00:00:00.000Z",
+            "closedAt": null,
+            "body": "desc",
+            "comments": [
+                {"id": "c1", "author": {"login": "Theo"}, "body": "Internal note", "createdAt": "2026-07-01T01:00:00.000Z", "internal": true},
+                {"id": "c2", "author": {"login": "Julius"}, "body": "Public reply", "createdAt": "2026-07-01T02:00:00.000Z"},
+            ],
+            "commentsCursor": null,
+            "linkedPullRequests": [],
+        });
+        let result = read_result(&target, &detail);
+        assert_eq!(result["comments"][0]["internal"], true);
+        assert!(result["comments"][1].get("internal").is_none());
+    }
+
+    #[test]
+    fn project_scope_selects_explicit_scope_and_key_prefix() {
+        let scopes = json!([
+            {"projectId": "p1", "tracker": "jira", "host": "atlassian.net", "scope": "ENG"},
+            {"projectId": "p1", "tracker": "jira", "host": "atlassian.net", "scope": "OPS"},
+            {"projectId": "p1", "tracker": "github", "host": "github.com", "scope": "acme/web"},
+        ]);
+        // Explicit scope (case-insensitive)
+        assert_eq!(
+            project_scope(&scopes, Some("p1"), Some("ops"), None)
+                .ok()
+                .expect("explicit scope")["scope"],
+            "OPS"
+        );
+        // Unknown scope produces exact IssueOperationError wording
+        let err = match project_scope(&scopes, Some("p1"), Some("NOPE"), None) {
+            Err(Refusal::Text(msg)) => msg,
+            _ => panic!("expected text refusal"),
+        };
+        assert_eq!(
+            err,
+            "Issue operation scope failed: This project does not track NOPE. Use one of: ENG, OPS, acme/web."
+        );
+        // Key prefix matches additionalScopes case-insensitively
+        assert_eq!(
+            project_scope(&scopes, Some("p1"), None, Some("ops-42"))
+                .ok()
+                .expect("prefix scope")["scope"],
+            "OPS"
+        );
+        // Unmatched key falls back to first scope
+        assert_eq!(
+            project_scope(&scopes, Some("p1"), None, Some("123"))
+                .ok()
+                .expect("fallback scope")["scope"],
+            "ENG"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_tries_multiple_standalone_accounts_and_preserves_non_not_found_errors() {
+        let scopes = json!([
+            {"projectId": "work", "tracker": "jira", "host": "atlassian.net", "scope": "ENG"},
+            {"projectId": "home", "tracker": "jira", "host": "atlassian.net", "scope": "ENG"},
+        ]);
+        // First account (preferred project "work") returns acme.atlassian.net; second ("home") matches other.atlassian.net.
+        let mut tried = Vec::new();
+        let resolved = resolve_with(
+            &scopes,
+            Some("work"),
+            &json!({"url": "https://other.atlassian.net/browse/ENG-7"}),
+            |identity| {
+                let pid = identity["projectId"].as_str().unwrap().to_owned();
+                tried.push(pid.clone());
+                async move {
+                    if pid == "work" {
+                        Ok(json!({"url": "https://acme.atlassian.net/browse/ENG-7", "title": "first"}))
+                    } else {
+                        Ok(json!({"url": "https://other.atlassian.net/browse/ENG-7", "title": "second"}))
+                    }
+                }
+            },
+        )
+        .await
+        .ok()
+        .expect("resolved via second account");
+        assert_eq!(tried, vec!["work", "home"]);
+        assert_eq!(resolved.identity["projectId"], "home");
+        assert_eq!(resolved.detail.unwrap()["title"], "second");
+
+        // Preferred account returning not-found does not mask a rate-limited error from the second account.
+        let err = match resolve_with(
+            &scopes,
+            Some("work"),
+            &json!({"url": "https://other.atlassian.net/browse/ENG-7"}),
+            |identity| {
+                let pid = identity["projectId"].as_str().unwrap().to_owned();
+                async move {
+                    if pid == "work" {
+                        Err(json!({"_tag": "IssueOperationError", "operation": "detail", "reason": "not-found", "detail": "Not found"}))
+                    } else {
+                        Err(json!({"_tag": "IssueOperationError", "operation": "detail", "reason": "rate-limited", "detail": "Jira's rate limit was reached."}))
+                    }
+                }
+            },
+        )
+        .await
+        {
+            Err(Refusal::Text(msg)) => msg,
+            _ => panic!("expected text refusal"),
+        };
+        assert_eq!(
+            err,
+            "Issue operation detail failed: Jira's rate limit was reached."
+        );
     }
 }

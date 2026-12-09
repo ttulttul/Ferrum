@@ -637,7 +637,7 @@ pub(super) async fn run(state: &AppState, project: &Project, op: &str, input: &V
         "update"
             if ["title", "body", "labels", "assignees"]
                 .iter()
-                .all(|k| input.get(k).is_none()) =>
+                .all(|k| input.get(k).is_none_or(Value::is_null)) =>
         {
             return Err(error(op, "Nothing to change."));
         }
@@ -845,7 +845,7 @@ pub(super) async fn run(state: &AppState, project: &Project, op: &str, input: &V
         }
         "update" => {
             let key = require_project_key(op, "update", scope, key)?;
-            if input.get("body").is_some() {
+            if input.get("body").is_some_and(Value::is_string) {
                 let current = api.get_issue(&key).await?;
                 if has_unwritable_content(&current["fields"]["description"]) {
                     return Err(fail(
@@ -879,6 +879,9 @@ pub(super) async fn run(state: &AppState, project: &Project, op: &str, input: &V
                         Some(id) => json!({"accountId": id}),
                     },
                 );
+            }
+            if fields.is_empty() {
+                return Err(error(op, "Nothing to change."));
             }
             api.update_issue(&key, Value::Object(fields)).await?;
             Ok(Value::Null)
@@ -1364,6 +1367,53 @@ mod tests {
             "This credential is already connected as another account."
         );
 
+        // Empty additionalScopes is omitted from the stored binding; invalid entries are rejected.
+        provider_rpc::dispatch(
+            &state,
+            "issueTrackers.bindProject",
+            &json!({
+                "projectId": proj_id,
+                "binding": {"tracker": "jira", "scope": "ENG", "additionalScopes": []}
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let listed_empty = dispatch_with_jira_enabled(&state, "issueTrackers.list", &json!({}))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(listed_empty["bindings"][&proj_id]
+            .get("additionalScopes")
+            .is_none());
+
+        let blank_extra = provider_rpc::dispatch(
+            &state,
+            "issueTrackers.bindProject",
+            &json!({
+                "projectId": proj_id,
+                "binding": {"tracker": "jira", "scope": "ENG", "additionalScopes": ["  "]}
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(blank_extra["reason"], "failed");
+
+        let too_many: Vec<String> = (0..251).map(|i| format!("S{i}")).collect();
+        let over_limit = provider_rpc::dispatch(
+            &state,
+            "issueTrackers.bindProject",
+            &json!({
+                "projectId": proj_id,
+                "binding": {"tracker": "jira", "scope": "ENG", "additionalScopes": too_many}
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(over_limit["reason"], "failed");
+
         // Bind project with additionalScopes, verify projectScopes & list.
         provider_rpc::dispatch(
             &state,
@@ -1519,6 +1569,11 @@ mod tests {
                 StatusCode::FORBIDDEN,
                 None,
                 Some(json!({})),
+            ),
+            ("GET", "/rest/api/3/issue/ENG-500") => (
+                StatusCode::OK,
+                None,
+                Some(json!({"key": "ENG-500"})),
             ),
             ("GET", "/rest/api/3/issue/HELP-3") => (
                 StatusCode::OK,
@@ -1930,6 +1985,48 @@ mod tests {
         assert_eq!(
             mock.requests.lock().unwrap().last().unwrap().body,
             Some(json!({"fields": {"summary": "Renamed", "assignee": null}}))
+        );
+
+        // Explicit JSON null fields are treated as absent: all-null returns "Nothing to change.",
+        // and null body alongside a title skips the unwritable-description fetch.
+        let null_only = provider_rpc::dispatch(
+            &state,
+            "issues.update",
+            &json!({"projectId": proj_id, "tracker": "jira", "scope": "ENG", "key": "ENG-8", "title": null}),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(null_only["detail"], "Nothing to change.");
+
+        let reqs_before = mock.requests.lock().unwrap().len();
+        provider_rpc::dispatch(
+            &state,
+            "issues.update",
+            &json!({"projectId": proj_id, "tracker": "jira", "scope": "ENG", "key": "ENG-8", "body": null, "title": "Renamed Again"}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let new_reqs: Vec<String> = mock.requests.lock().unwrap()[reqs_before..]
+            .iter()
+            .map(|r| format!("{} {}", r.method, r.path))
+            .collect();
+        assert_eq!(new_reqs, vec!["PUT /rest/api/3/issue/ENG-8"]);
+
+        // Malformed issue payload in add_comment (missing fields object) fails rather than
+        // silently defaulting service_desk to false.
+        let malformed_comment = provider_rpc::dispatch(
+            &state,
+            "issues.comment",
+            &json!({"projectId": proj_id, "tracker": "jira", "scope": "ENG", "key": "ENG-500", "body": "Hi"}),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            malformed_comment["detail"],
+            "Jira returned an unexpected body."
         );
     }
 

@@ -672,16 +672,45 @@ async fn run_with_flag(state: &AppState, method: &str, input: &Value, enable_jir
                     ));
                 }
                 // `tracker`, the account, then `scope` (and optional `additionalScopes`).
+                const MAX_ISSUE_TRACKER_ADDITIONAL_SCOPES: usize = 250;
                 let mut binding = json!({"tracker": binding_tracker});
                 if let Some(id) = &account_id {
                     binding["accountId"] = json!(id);
                 }
                 binding["scope"] = input["binding"]["scope"].clone();
-                if let Some(extra) = input["binding"]
+                if let Some(raw_extra) = input["binding"]
                     .get("additionalScopes")
-                    .and_then(Value::as_array)
+                    .filter(|v| !v.is_null())
                 {
-                    binding["additionalScopes"] = json!(extra);
+                    let Some(items) = raw_extra.as_array() else {
+                        return Err(error(
+                            binding_tracker,
+                            "failed",
+                            "The project binding could not be saved.",
+                        ));
+                    };
+                    if items.len() > MAX_ISSUE_TRACKER_ADDITIONAL_SCOPES {
+                        return Err(error(
+                            binding_tracker,
+                            "failed",
+                            "The project binding could not be saved.",
+                        ));
+                    }
+                    let mut validated = Vec::with_capacity(items.len());
+                    for item in items {
+                        let Some(s) = item.as_str().filter(|s| !s.is_empty() && s.trim() == *s)
+                        else {
+                            return Err(error(
+                                binding_tracker,
+                                "failed",
+                                "The project binding could not be saved.",
+                            ));
+                        };
+                        validated.push(json!(s));
+                    }
+                    if !validated.is_empty() {
+                        binding["additionalScopes"] = Value::Array(validated);
+                    }
                 }
                 record["bindings"][project] = binding;
             }
