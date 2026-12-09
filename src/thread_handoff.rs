@@ -314,12 +314,79 @@ pub(crate) fn parse_workspace_destination(
     Ok((thread_id, destination))
 }
 
+/// Validates `source.handoffId` against path-traversal and git ref/option-injection characters.
+pub(crate) fn validate_handoff_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > 128 {
+        return Err("Expected a non-blank handoffId (<= 128 bytes)".into());
+    }
+    if id == "."
+        || id == ".."
+        || id.starts_with('-')
+        || id.starts_with('.')
+        || id.ends_with('.')
+        || id.contains("..")
+        || id.contains("@{")
+        || id.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '/' | '\\' | ':' | '~' | '^' | '?' | '*' | '[' | '\x7f')
+        })
+    {
+        return Err("handoffId contains unsafe path or git ref characters".into());
+    }
+    Ok(())
+}
+
+/// Validates a branch name against option injection, path traversal, and invalid git ref syntax.
+pub(crate) fn validate_branch_name(branch: &str) -> Result<(), String> {
+    if branch.is_empty() || branch.len() > 256 {
+        return Err("Expected a non-blank branch name".into());
+    }
+    if branch == "@"
+        || branch == "."
+        || branch == ".."
+        || branch.starts_with('-')
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch.starts_with('.')
+        || branch.ends_with('.')
+        || branch.contains("//")
+        || branch.contains("..")
+        || branch.contains("@{")
+        || branch.contains("/.")
+        || branch.contains(".lock/")
+        || branch.ends_with(".lock")
+        || branch.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '\\' | ':' | '~' | '^' | '?' | '*' | '[' | '\x7f')
+        })
+    {
+        return Err("Expected a valid git branch name".into());
+    }
+    #[cfg(feature = "native")]
+    {
+        let status = std::process::Command::new("git")
+            .args(["check-ref-format", "--branch", branch])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|e| format!("git check-ref-format failed: {e}"))?;
+        if !status.success() {
+            return Err("Expected a valid git branch name".into());
+        }
+    }
+    Ok(())
+}
+
 /// In-memory coordination state for in-flight handoffs and workspace moves.
 #[derive(Default)]
 pub(crate) struct HandoffRuntime {
     departing: Mutex<HashSet<String>>,
     recovering: Mutex<HashMap<String, String>>,
     workspace_moves: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    repo_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl HandoffRuntime {
@@ -328,6 +395,15 @@ impl HandoffRuntime {
             .lock()
             .expect("workspace moves lock")
             .entry(thread_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub(crate) fn repo_lock(&self, common_dir: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.repo_locks
+            .lock()
+            .expect("repo locks lock")
+            .entry(common_dir.to_owned())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
@@ -622,12 +698,9 @@ mod native {
                 .threads
                 .get(thread_id)
                 .map(|t| {
-                    t.link_requests
-                        .iter()
-                        .filter(|c| {
-                            c["type"] == "handoff_request" && c["handoffStatus"] == "pending"
-                        })
-                        .cloned()
+                    crate::orchestration::handoff_request_cards(t)
+                        .into_iter()
+                        .filter(|c| c["handoffStatus"] == "pending")
                         .collect()
                 })
                 .unwrap_or_default()
@@ -1633,11 +1706,9 @@ mod native {
             let request_card = match turn_item_id.as_deref() {
                 None => None,
                 Some(id) => {
-                    let card = thread
-                        .link_requests
-                        .iter()
-                        .find(|c| c["id"] == id && c["type"] == "handoff_request")
-                        .cloned();
+                    let card = crate::orchestration::handoff_request_cards(thread)
+                        .into_iter()
+                        .find(|c| c["id"] == id);
                     if card
                         .as_ref()
                         .is_none_or(|c| c["handoffStatus"] != "pending")
@@ -1844,11 +1915,9 @@ mod native {
                 else {
                     return fail_handoff(ThreadHandoffError::not_found());
                 };
-                thread
-                    .link_requests
-                    .iter()
-                    .find(|c| c["id"] == card_id && c["type"] == "handoff_request")
-                    .cloned()
+                crate::orchestration::handoff_request_cards(thread)
+                    .into_iter()
+                    .find(|c| c["id"] == card_id)
             };
             let Some(card) = card.filter(|c| c["handoffStatus"] == "pending") else {
                 return fail_handoff(ThreadHandoffError::new(
@@ -2305,13 +2374,30 @@ mod native {
     }
 
     /// Undoes a previously applied handoff bundle (worktree and branch update)
-    /// when a later step such as `thread.import` fails.
-    pub(crate) async fn undo_bundle(applied: crate::mcp_oauth::AppliedHandoffBundle) {
+    /// when a later step such as `thread.import` fails, serialized under the
+    /// repository's `git-common-dir` lock (`HandoffGit.ts`).
+    pub(crate) async fn undo_bundle(
+        state: &AppState,
+        applied: crate::mcp_oauth::AppliedHandoffBundle,
+    ) {
+        let lock_key = if applied.common_dir.is_empty() {
+            applied.repo_root.clone()
+        } else {
+            applied.common_dir.clone()
+        };
+        let repo_lock = state.handoff.repo_lock(&lock_key);
+        let _guard = repo_lock.lock().await;
         let _ = tokio::task::spawn_blocking(move || {
             let repo = Path::new(&applied.repo_root);
             let _ = git_no_hooks_output(
                 repo,
-                &["worktree", "remove", "--force", &applied.worktree_path],
+                &[
+                    "worktree",
+                    "remove",
+                    "--force",
+                    "--",
+                    &applied.worktree_path,
+                ],
                 &[],
             );
             if let (Some(branch_ref), Some(branch_tip)) =
@@ -2346,6 +2432,9 @@ mod native {
         handoff_id: &str,
         bundle: &Value,
     ) -> crate::mcp_oauth::HandoffBundleResult {
+        if let Err(reason) = validate_handoff_id(handoff_id) {
+            return Err(("invalid_request", reason));
+        }
         let attachment_id = bundle["attachmentId"].as_str().unwrap_or_default();
         if !attachment_id.starts_with("pending-") {
             return Err((
@@ -2353,13 +2442,18 @@ mod native {
                 "The bundle must be a pending upload from t3_attachment_prepare_upload.".into(),
             ));
         }
+        let branch_opt = bundle["branch"].as_str().map(str::trim).map(str::to_owned);
+        if let Some(br) = branch_opt.as_deref() {
+            if let Err(reason) = validate_branch_name(br) {
+                return Err(("invalid_request", reason));
+            }
+        }
         let Some(bundle_path) = crate::asset_http::attachment_file(state, attachment_id) else {
             return Err((
                 "invalid_request",
                 "The bundle upload was not found. Upload it again.".into(),
             ));
         };
-        let branch_opt = bundle["branch"].as_str().map(str::to_owned);
         let snapshot = bundle["snapshot"].as_str().unwrap_or_default().to_owned();
         let tip = bundle["tip"].as_str().unwrap_or_default().to_owned();
         let worktrees_setting = state
@@ -2375,37 +2469,90 @@ mod native {
         let repo_name = Path::new(repo_root)
             .file_name()
             .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty() && *n != "." && *n != "..")
             .unwrap_or("repo");
+        let repo_worktrees_dir = worktrees_root.join(repo_name);
         let trimmed = branch_opt
             .as_deref()
             .unwrap_or_default()
-            .replace('/', "-")
+            .replace(['/', '\\'], "-")
             .trim()
             .to_owned();
-        let folder_name = if trimmed.is_empty() || trimmed == "." {
+        let folder_name = if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.contains(['/', '\\'])
+            || trimmed.contains("..")
+        {
             format!("handoff-{handoff_id}")
         } else {
             trimmed
         };
-        let preferred = worktrees_root.join(repo_name).join(&folder_name);
-        let worktree_path = if preferred.exists() {
-            let short = handoff_id.get(..8).unwrap_or(handoff_id);
-            PathBuf::from(format!("{}-{short}", preferred.display()))
-        } else {
-            preferred
-        };
-        let repo_root_owned = repo_root.to_owned();
-        let handoff_id_owned = handoff_id.to_owned();
-        let wt_clone = worktree_path.clone();
-        let branch_clone = branch_opt.clone();
-        let result = tokio::task::spawn_blocking(
-            move || -> Result<crate::mcp_oauth::AppliedHandoffBundle, String> {
+        let preferred = repo_worktrees_dir.join(&folder_name);
+        let short_id: String = handoff_id.chars().take(8).collect();
+        let fallback_name = format!("{folder_name}-{short_id}");
+
+        // Resolve repository root and git-common-dir so all ref updates, path claims,
+        // worktree creation, and rollbacks serialize per repository (`HandoffGit.repoLocks`).
+        let repo_root_probe = repo_root.to_owned();
+        let (repo, common_dir) =
+            tokio::task::spawn_blocking(move || -> Result<(PathBuf, String), String> {
                 let repo = PathBuf::from(git_output(
-                    Path::new(&repo_root_owned),
+                    Path::new(&repo_root_probe),
                     &["rev-parse", "--show-toplevel"],
                 )?);
+                let common_raw = git_output(
+                    &repo,
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                )
+                .or_else(|_| git_output(&repo, &["rev-parse", "--git-common-dir"]))?;
+                let common_path = {
+                    let p = PathBuf::from(&common_raw);
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        repo.join(p)
+                    }
+                };
+                let common_dir = std::fs::canonicalize(&common_path)
+                    .unwrap_or(common_path)
+                    .to_string_lossy()
+                    .into_owned();
+                Ok((repo, common_dir))
+            })
+            .await
+            .map_err(|e| ("invalid_request", e.to_string()))?
+            .map_err(|msg| ("invalid_request", msg))?;
+
+        let repo_lock = state.handoff.repo_lock(&common_dir);
+        let _repo_guard = repo_lock.lock().await;
+
+        let handoff_id_owned = handoff_id.to_owned();
+        let branch_clone = branch_opt.clone();
+        let common_dir_clone = common_dir.clone();
+        let result = tokio::task::spawn_blocking(
+            move || -> Result<crate::mcp_oauth::AppliedHandoffBundle, String> {
                 let repo_str = repo.to_string_lossy().into_owned();
                 let bundle_str = bundle_path.to_string_lossy().into_owned();
+
+                // Pick worktree path under the per-repo lock so concurrent imports on the
+                // same branch never claim the same directory, and enforce strict containment.
+                let wt_clone = if preferred.exists() {
+                    repo_worktrees_dir.join(&fallback_name)
+                } else {
+                    preferred
+                };
+                let valid_containment = wt_clone.parent() == Some(repo_worktrees_dir.as_path())
+                    && wt_clone.starts_with(&repo_worktrees_dir)
+                    && wt_clone
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| {
+                            !n.is_empty() && n != "." && n != ".." && !n.contains(['/', '\\'])
+                        });
+                if !valid_containment {
+                    return Err("Invalid worktree destination path.".into());
+                }
 
                 // Verify bundle prerequisites, fetching from remotes if missing.
                 if !git_ok(&repo, &["bundle", "verify", &bundle_str]) {
@@ -2585,7 +2732,13 @@ mod native {
                     if let Some(wt_path) = wt {
                         let _ = git_no_hooks_output(
                             repo,
-                            &["worktree", "remove", "--force", &wt_path.to_string_lossy()],
+                            &[
+                                "worktree",
+                                "remove",
+                                "--force",
+                                "--",
+                                &wt_path.to_string_lossy(),
+                            ],
                             &[],
                         );
                     }
@@ -2625,12 +2778,20 @@ mod native {
                 let add_res = match target_branch.as_deref() {
                     None => git_no_hooks_output(
                         &repo,
-                        &["worktree", "add", "--no-checkout", "--detach", &wt_str, &tip],
+                        &[
+                            "worktree",
+                            "add",
+                            "--no-checkout",
+                            "--detach",
+                            "--",
+                            &wt_str,
+                            &tip,
+                        ],
                         &[],
                     ),
                     Some(br) => git_no_hooks_output(
                         &repo,
-                        &["worktree", "add", "--no-checkout", &wt_str, br],
+                        &["worktree", "add", "--no-checkout", "--", &wt_str, br],
                         &[],
                     ),
                 };
@@ -2693,6 +2854,7 @@ mod native {
                     worktree_path: wt_str,
                     branch: target_branch,
                     repo_root: repo_str,
+                    common_dir: common_dir_clone,
                     branch_ref,
                     branch_prev,
                     branch_tip: Some(tip),
@@ -3364,7 +3526,7 @@ mod tests {
 
         // undo_bundle removes the worktree and deletes the newly created branch ref.
         let wt_path_check = PathBuf::from(&applied.worktree_path);
-        undo_bundle(applied).await;
+        undo_bundle(&state, applied).await;
         assert!(!wt_path_check.exists());
         let branch_check = std::process::Command::new("git")
             .current_dir(&dst_repo)
@@ -3372,6 +3534,362 @@ mod tests {
             .output()
             .unwrap();
         assert!(!branch_check.status.success());
+    }
+
+    #[tokio::test]
+    async fn git_bundle_rejects_option_injection_and_path_traversal_and_handles_multibyte_handoff_id(
+    ) {
+        assert!(validate_branch_name("feat/handoff").is_ok());
+        for bad_branch in [
+            "",
+            "--detach",
+            "-f",
+            "..",
+            ".",
+            "a\\b",
+            "foo..bar",
+            "bad\nbranch",
+            "foo.lock",
+        ] {
+            assert!(
+                validate_branch_name(bad_branch).is_err(),
+                "branch {bad_branch:?} should be rejected"
+            );
+        }
+        assert!(validate_handoff_id("hf-abc_123").is_ok());
+        assert!(validate_handoff_id("hf-ééééééééé").is_ok());
+        for bad_id in [
+            "",
+            "..",
+            ".",
+            "-flag",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "bad id",
+            "bad\nid",
+        ] {
+            assert!(
+                validate_handoff_id(bad_id).is_err(),
+                "handoffId {bad_id:?} should be rejected"
+            );
+        }
+
+        let (dir, state) = test_state().await;
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let fake_pending = format!("pending-{}-bundle", uuid::Uuid::new_v4());
+        std::fs::create_dir_all(&state.paths.attachments).unwrap();
+        std::fs::write(
+            state
+                .paths
+                .attachments
+                .join(format!("{fake_pending}.bundle")),
+            b"not-a-bundle",
+        )
+        .unwrap();
+
+        let err_branch = apply_bundle(
+            &state,
+            repo.to_str().unwrap(),
+            "hf-safe",
+            &json!({
+                "attachmentId": fake_pending,
+                "branch": "--detach",
+                "tip": "deadbeef",
+                "snapshot": "cafebabe",
+            }),
+        )
+        .await;
+        assert!(matches!(err_branch, Err(("invalid_request", _))));
+
+        let err_id = apply_bundle(
+            &state,
+            repo.to_str().unwrap(),
+            "../escape",
+            &json!({
+                "attachmentId": fake_pending,
+                "branch": "main",
+                "tip": "deadbeef",
+                "snapshot": "cafebabe",
+            }),
+        )
+        .await;
+        assert!(matches!(err_id, Err(("invalid_request", _))));
+    }
+
+    #[tokio::test]
+    async fn concurrent_apply_bundle_serializes_per_repo_and_creates_distinct_worktrees() {
+        let (dir, state) = test_state().await;
+        let src_repo = dir.path().join("src-concurrent");
+        let dst_repo = dir.path().join("dst-concurrent");
+        std::fs::create_dir_all(&src_repo).unwrap();
+
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+
+        git(&src_repo, &["init", "-b", "main"]);
+        std::fs::write(src_repo.join("base.txt"), "base\n").unwrap();
+        git(&src_repo, &["add", "base.txt"]);
+        git(&src_repo, &["commit", "-m", "initial"]);
+        git(
+            dir.path(),
+            &[
+                "clone",
+                src_repo.to_str().unwrap(),
+                dst_repo.to_str().unwrap(),
+            ],
+        );
+
+        git(&src_repo, &["checkout", "-b", "feat/race"]);
+        std::fs::write(src_repo.join("base.txt"), "race\n").unwrap();
+        git(&src_repo, &["add", "base.txt"]);
+        git(&src_repo, &["commit", "-m", "race commit"]);
+
+        let out_dir = dir.path().join("bundles");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        // Use a multibyte handoffId on the second call to verify safe char slicing too.
+        let hid1 = "hf-race-11111111";
+        let hid2 = "hf-éééééééé-2222";
+        let p1 = native::pack_git_bundle_for_test(&src_repo, hid1, &out_dir).unwrap();
+        let p2 = native::pack_git_bundle_for_test(&src_repo, hid2, &out_dir).unwrap();
+
+        std::fs::create_dir_all(&state.paths.attachments).unwrap();
+        let att1 = format!("pending-{}-bundle", uuid::Uuid::new_v4());
+        let att2 = format!("pending-{}-bundle", uuid::Uuid::new_v4());
+        std::fs::copy(
+            &p1.bundle_path,
+            state.paths.attachments.join(format!("{att1}.bundle")),
+        )
+        .unwrap();
+        std::fs::copy(
+            &p2.bundle_path,
+            state.paths.attachments.join(format!("{att2}.bundle")),
+        )
+        .unwrap();
+
+        let b1 = json!({
+            "attachmentId": att1,
+            "branch": p1.branch,
+            "tip": p1.tip,
+            "snapshot": p1.snapshot,
+        });
+        let b2 = json!({
+            "attachmentId": att2,
+            "branch": p2.branch,
+            "tip": p2.tip,
+            "snapshot": p2.snapshot,
+        });
+        let (r1, r2) = tokio::join!(
+            apply_bundle(&state, dst_repo.to_str().unwrap(), hid1, &b1),
+            apply_bundle(&state, dst_repo.to_str().unwrap(), hid2, &b2),
+        );
+        let a1 = r1.expect("first concurrent apply_bundle should succeed");
+        let a2 = r2.expect("second concurrent apply_bundle should succeed");
+        assert_ne!(a1.worktree_path, a2.worktree_path);
+        assert!(Path::new(&a1.worktree_path).is_dir());
+        assert!(Path::new(&a2.worktree_path).is_dir());
+        // Exactly one got the branch and the other fell back to detached HEAD.
+        assert_ne!(a1.branch.is_some(), a2.branch.is_some());
+    }
+
+    #[tokio::test]
+    async fn workspace_move_clears_branch_on_change_preserves_on_repair_and_detaches_session_fresh()
+    {
+        let (dir, state) = test_state().await;
+        let repo_a = dir.path().join("repo-a");
+        let repo_b = dir.path().join("repo-b");
+        let repaired_dir = dir.path().join("repaired-a");
+        add_project(&state, "proj-a", "A", &repo_a).await;
+        add_project(&state, "proj-b", "B", &repo_b).await;
+        std::fs::create_dir_all(&repaired_dir).unwrap();
+
+        create_thread(&state, "t-ws", "proj-a", json!({ "branch": "feat/old" })).await;
+        // Seed a branchPullRequest and a completed historical run + resumable provider thread.
+        let fixed_updated_at = "2025-01-01T00:00:00.000Z";
+        {
+            let mut store = state.store.write().await;
+            let thread = store.threads.get_mut("t-ws").unwrap();
+            thread.row["branch"] = json!("feat/old");
+            thread.row["branchPullRequest"] =
+                json!({ "number": 42, "url": "https://example.com/42" });
+            thread.row["updatedAt"] = json!(fixed_updated_at);
+            let hist_run = crate::Run {
+                id: uuid::Uuid::new_v4(),
+                thread_id: "t-ws".into(),
+                provider: "codex".into(),
+                status: "completed".into(),
+                started_at: crate::now(),
+                finished_at: Some(crate::now()),
+                error: None,
+                user_message_id: None,
+                queue_held: false,
+                restart_cut: None,
+                restart_continuation_of: None,
+                requeued_at: None,
+                background_work: vec![],
+                continuation: None,
+                resend_owed: false,
+                resends: 0,
+                wire_id: None,
+                driver: Some("codex".into()),
+                model_selection: None,
+                output_schema: None,
+                fresh_context: false,
+                ordinal: Some(1),
+                cancelled_in_queue: false,
+                steering_restarts: 0,
+            };
+            thread.runs.push(hist_run);
+        }
+
+        // In-place project-directory repair keeps branch, branchPullRequest, and updatedAt intact.
+        std::fs::remove_dir_all(&repo_a).unwrap();
+        let repaired = move_workspace(
+            &state,
+            &json!({
+                "threadId": "t-ws",
+                "target": { "type": "project-directory", "path": repaired_dir.to_string_lossy() }
+            }),
+        )
+        .await;
+        assert!(matches!(repaired, Reply::Success(_)));
+        {
+            let store = state.store.read().await;
+            let row = store.threads["t-ws"].stored_row();
+            assert_eq!(row["branch"], "feat/old");
+            assert_eq!(row["branchPullRequest"]["number"], 42);
+            assert_eq!(row["updatedAt"], fixed_updated_at);
+        }
+
+        // Moving to another project clears branch & branchPullRequest and bumps updatedAt,
+        // without corrupting historical completed runs in provider.detached_runs.
+        let moved = move_workspace(
+            &state,
+            &json!({
+                "threadId": "t-ws",
+                "target": { "type": "project", "projectId": "proj-b" }
+            }),
+        )
+        .await;
+        assert!(matches!(moved, Reply::Success(_)));
+        {
+            let store = state.store.read().await;
+            let thread = &store.threads["t-ws"];
+            let row = thread.stored_row();
+            assert_eq!(row["branch"], Value::Null);
+            assert_eq!(row["branchPullRequest"], Value::Null);
+            assert_ne!(row["updatedAt"], fixed_updated_at);
+            assert!(thread.provider.detached_runs.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_handoff_request_card_survives_statev2_reload() {
+        let (dir, state) = test_state().await;
+        let repo = dir.path().join("repo");
+        add_project(&state, "proj-1", "Demo", &repo).await;
+        create_thread(&state, "t-reload", "proj-1", json!({})).await;
+
+        let run = crate::Run {
+            id: uuid::Uuid::new_v4(),
+            thread_id: "t-reload".into(),
+            provider: "codex".into(),
+            status: "running".into(),
+            started_at: crate::now(),
+            finished_at: None,
+            error: None,
+            user_message_id: None,
+            queue_held: false,
+            restart_cut: None,
+            restart_continuation_of: None,
+            requeued_at: None,
+            background_work: vec![],
+            continuation: None,
+            resend_owed: false,
+            resends: 0,
+            wire_id: Some("run:reload-1".into()),
+            driver: Some("codex".into()),
+            model_selection: None,
+            output_schema: None,
+            fresh_context: false,
+            ordinal: Some(1),
+            cancelled_in_queue: false,
+            steering_restarts: 0,
+        };
+        state.commit(Event::RunStarted(run)).await.unwrap();
+        let node_id = {
+            let store = state.store.read().await;
+            let t = &store.threads["t-reload"];
+            t.starting_run_ids(&t.runs[0]).unwrap().root_node
+        };
+
+        dispatch_orchestration_command(
+            state.clone(),
+            json!({
+                "type": "handoff_request.record",
+                "commandId": "cmd:reload:card-1",
+                "threadId": "t-reload",
+                "runId": "run:reload-1",
+                "nodeId": node_id,
+                "turnItemId": "turn-item:handoff-request:reload-1",
+                "handoffStatus": "pending",
+                "environmentId": "env-remote",
+                "label": "Remote Box",
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Simulate a server restart / statev2 reload where `link_requests` starts empty
+        // and the pending handoff_request card lives only in `stored["turnItems"]`.
+        let original_ordinal = {
+            let mut store = state.store.write().await;
+            let snapshot = store.threads["t-reload"].full_projection();
+            let card_in_stored = snapshot["turnItems"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["id"] == "turn-item:handoff-request:reload-1")
+                .expect("card persisted in projection turnItems");
+            let ord = card_in_stored["ordinal"].as_u64().unwrap();
+            let reloaded = crate::Thread::from_stored(snapshot, Some(repo.to_str().unwrap()));
+            assert!(reloaded.link_requests.is_empty());
+            store.threads.insert("t-reload".into(), reloaded);
+            ord
+        };
+
+        // Declining the reloaded card via threadHandoff.cancel must find and update it.
+        let declined = cancel(
+            &state,
+            &json!({
+                "threadId": "t-reload",
+                "turnItemId": "turn-item:handoff-request:reload-1"
+            }),
+        )
+        .await;
+        assert!(matches!(declined, Reply::Success(v) if v == json!({})));
+        {
+            let store = state.store.read().await;
+            let cards = crate::orchestration::handoff_request_cards(&store.threads["t-reload"]);
+            let card = cards
+                .iter()
+                .find(|c| c["id"] == "turn-item:handoff-request:reload-1")
+                .expect("updated card present");
+            assert_eq!(card["handoffStatus"], "declined");
+            assert_eq!(card["ordinal"].as_u64(), Some(original_ordinal));
+        }
     }
 
     #[test]

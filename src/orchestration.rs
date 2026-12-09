@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 mod feedback_request;
 mod handoff;
-pub(crate) use handoff::has_pending_runtime_request;
+pub(crate) use handoff::{handoff_request_cards, has_pending_runtime_request};
 mod secret_request;
 mod steer;
 

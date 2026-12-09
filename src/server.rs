@@ -1988,8 +1988,9 @@ impl mcp_oauth::McpHost for AppState {
         self: &Arc<Self>,
         applied: mcp_oauth::AppliedHandoffBundle,
     ) -> mcp_oauth::HostFuture<()> {
+        let state = self.clone();
         Box::pin(async move {
-            crate::thread_handoff::undo_bundle(applied).await;
+            crate::thread_handoff::undo_bundle(&state, applied).await;
         })
     }
     fn validate_project_worktree(

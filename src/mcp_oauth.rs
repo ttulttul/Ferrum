@@ -105,6 +105,7 @@ pub struct AppliedHandoffBundle {
     pub worktree_path: String,
     pub branch: Option<String>,
     pub repo_root: String,
+    pub common_dir: String,
     pub branch_ref: Option<String>,
     pub branch_prev: Option<String>,
     pub branch_tip: Option<String>,

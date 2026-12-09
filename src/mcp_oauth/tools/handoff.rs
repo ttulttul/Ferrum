@@ -4,7 +4,8 @@
 //!   moved thread with its history and optional continuation turn.
 use super::*;
 use crate::thread_handoff::{
-    imported_thread_id, link_origin_is_fenced, thread_move_message_id, STILL_FENCED,
+    imported_thread_id, link_origin_is_fenced, thread_move_message_id, validate_branch_name,
+    validate_handoff_id, STILL_FENCED,
 };
 
 fn check_allowed_keys(name: &str, args: &Value, allowed: &[&str]) -> Result<(), Refusal> {
@@ -107,7 +108,16 @@ fn validate_bundle_param(bundle: &Value) -> Result<(), Refusal> {
     }
     match obj.get("branch") {
         Some(Value::Null) => {}
-        Some(Value::String(s)) if !s.trim().is_empty() => {}
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            if let Err(reason) = validate_branch_name(s.trim()) {
+                return Err(Refusal::Rpc(
+                    -32602,
+                    format!(
+                        "Invalid parameters for tool 't3_thread_import': {reason}\n  at [\"bundle\"][\"branch\"]"
+                    ),
+                ));
+            }
+        }
         _ => {
             return Err(Refusal::Rpc(
                 -32602,
@@ -222,11 +232,9 @@ pub(super) async fn thread_handoff<S: McpHost>(
                 "Asking to move a thread requires an active run of that thread's own agent.",
             ));
         };
-        let open_cards: Vec<Value> = thread
-            .link_requests
-            .iter()
-            .filter(|c| c["type"] == "handoff_request" && c["handoffStatus"] == "pending")
-            .cloned()
+        let open_cards: Vec<Value> = crate::orchestration::handoff_request_cards(thread)
+            .into_iter()
+            .filter(|c| c["handoffStatus"] == "pending")
             .collect();
         (run_id, node_id, open_cards)
     };
@@ -356,7 +364,18 @@ pub(super) async fn thread_import<S: McpHost>(
         }
     };
     let handoff_id = match source.get("handoffId").and_then(Value::as_str) {
-        Some(s) if !s.trim().is_empty() && s.trim().len() <= 128 => s.trim(),
+        Some(s) if !s.trim().is_empty() && s.trim().len() <= 128 => {
+            let trimmed = s.trim();
+            if let Err(reason) = validate_handoff_id(trimmed) {
+                return Err(Refusal::Rpc(
+                    -32602,
+                    format!(
+                        "Invalid parameters for tool 't3_thread_import': {reason}\n  at [\"source\"][\"handoffId\"]"
+                    ),
+                ));
+            }
+            trimmed
+        }
         _ => {
             return Err(Refusal::Rpc(
                 -32602,
@@ -376,20 +395,42 @@ pub(super) async fn thread_import<S: McpHost>(
 
     // Validate `modelSelection`
     let selection = match a.get("modelSelection") {
-        Some(sel) if sel.is_object() && sel["model"].is_string() => {
-            let mut sel = sel.clone();
-            if sel["instanceId"].is_null() {
-                sel["instanceId"] = sel
+        Some(sel) if sel.is_object() => {
+            let Some(model) = sel
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(Refusal::Rpc(
+                    -32602,
+                    "Invalid parameters for tool 't3_thread_import': Expected a non-blank string\n  at [\"modelSelection\"][\"model\"]".into(),
+                ));
+            };
+            let instance_id = match sel.get("instanceId") {
+                Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+                None | Some(Value::Null) => sel
                     .get("provider")
-                    .cloned()
-                    .filter(Value::is_string)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
                     .ok_or_else(|| {
                         Refusal::Rpc(
                             -32602,
-                            "Invalid parameters for tool 't3_thread_import': Expected string\n  at [\"modelSelection\"][\"instanceId\"]".into(),
+                            "Invalid parameters for tool 't3_thread_import': Expected a non-blank string\n  at [\"modelSelection\"][\"instanceId\"]".into(),
                         )
-                    })?;
-            }
+                    })?,
+                Some(_) => {
+                    return Err(Refusal::Rpc(
+                        -32602,
+                        "Invalid parameters for tool 't3_thread_import': Expected a non-blank string\n  at [\"modelSelection\"][\"instanceId\"]".into(),
+                    ));
+                }
+            };
+            let mut sel = sel.clone();
+            sel["model"] = json!(model);
+            sel["instanceId"] = json!(instance_id);
             if let Some(obj) = sel.as_object_mut() {
                 obj.remove("provider");
             }
@@ -441,6 +482,16 @@ pub(super) async fn thread_import<S: McpHost>(
 
     let worktree_path = opt_non_empty_str(a, "worktreePath", "t3_thread_import")?;
     let branch = opt_non_empty_str(a, "branch", "t3_thread_import")?;
+    if let Some(br) = branch {
+        if let Err(reason) = validate_branch_name(br) {
+            return Err(Refusal::Rpc(
+                -32602,
+                format!(
+                    "Invalid parameters for tool 't3_thread_import': {reason}\n  at [\"branch\"]"
+                ),
+            ));
+        }
+    }
     let bundle = match a.get("bundle") {
         None | Some(Value::Null) => None,
         Some(bundle) => {
@@ -525,122 +576,155 @@ pub(super) async fn thread_import<S: McpHost>(
 
     let thread_id = imported_thread_id(source_env_id, source_thread_id, handoff_id);
 
-    // Check idempotent retry against an already-imported thread.
-    let existing = {
-        let store = host.control_state().store.read().await;
-        store
-            .threads
-            .get(&thread_id)
-            .map(|t| (t.project_id.clone(), t.stored_row()["linkOrigin"].clone()))
-    };
+    // Serialize check-apply-create per imported `thread_id` (`ThreadImportService.imports.withLock`).
+    let import_lock = host.control_state().thread_import_lock(&thread_id);
+    let created = {
+        let _import_guard = import_lock.lock().await;
 
-    let created = if let Some((existing_project_id, existing_origin)) = existing {
-        if existing_project_id != project_id {
-            return Err(failure(
-                "invalid_request",
-                format!(
-                    "This handoff was already imported into another project ({existing_project_id})."
-                ),
-            ));
-        }
-        let caller_session = link_origin.as_ref().and_then(|o| o["sessionId"].as_str());
-        let existing_session = existing_origin["sessionId"].as_str();
-        if existing_session != caller_session {
-            return Err(failure(
-                "invalid_request",
-                "This handoff was already imported over another link.",
-            ));
-        }
-        false
-    } else {
-        let mut applied_for_undo: Option<crate::mcp_oauth::AppliedHandoffBundle> = None;
-        let (final_worktree, final_branch) = if let Some(bundle) = bundle {
-            let attachment_id = bundle["attachmentId"].as_str().unwrap_or_default();
-            if !attachment_id.starts_with("pending-") {
-                return Err(failure(
-                    "invalid_request",
-                    "The bundle must be a pending upload from t3_attachment_prepare_upload.",
-                ));
-            }
-            if !attachments::owns_upload(caller, attachment_id) {
-                return Err(failure(
-                    "invalid_request",
-                    "Only the caller that prepared a pending upload can import it.",
-                ));
-            }
-            let applied = host
-                .apply_handoff_bundle(project_root.clone(), handoff_id.to_owned(), bundle.clone())
-                .await;
-            attachments::forget_upload(attachment_id);
-            let applied = applied.map_err(|(code, msg)| failure(code, msg))?;
-            let wt = applied.worktree_path.clone();
-            let br = applied.branch.clone();
-            applied_for_undo = Some(applied);
-            (Some(wt), br)
-        } else {
-            (validated_worktree, branch.map(str::to_owned))
+        // Check idempotent retry against an already-imported thread.
+        let existing = {
+            let store = host.control_state().store.read().await;
+            store
+                .threads
+                .get(&thread_id)
+                .map(|t| (t.project_id.clone(), t.stored_row()["linkOrigin"].clone()))
         };
 
-        let mut import_cmd = json!({
-            "type": "thread.import",
-            "commandId": format!("thread-import:v1:thread:{thread_id}:created"),
-            "threadId": thread_id,
-            "projectId": project_id,
-            "title": title,
-            "modelSelection": selection,
-            "runtimeMode": runtime_mode,
-            "interactionMode": interaction_mode,
-            "branch": final_branch,
-            "worktreePath": final_worktree,
-            "createdBy": "agent",
-            "creationSource": "mcp",
-            "messages": messages,
-        });
-        if let Some(origin) = &link_origin {
-            import_cmd["linkOrigin"] = origin.clone();
-        }
-        if let Err(error) = host.dispatch(import_cmd).await {
-            if let Some(applied) = applied_for_undo {
-                host.undo_handoff_bundle(applied).await;
+        if let Some((existing_project_id, existing_origin)) = existing {
+            if existing_project_id != project_id {
+                return Err(failure(
+                    "invalid_request",
+                    format!(
+                        "This handoff was already imported into another project ({existing_project_id})."
+                    ),
+                ));
             }
-            return Err(failure("orchestration_error", dispatch_message(&error)));
+            let caller_session = link_origin.as_ref().and_then(|o| o["sessionId"].as_str());
+            let existing_session = existing_origin["sessionId"].as_str();
+            if existing_session != caller_session {
+                return Err(failure(
+                    "invalid_request",
+                    "This handoff was already imported over another link.",
+                ));
+            }
+            false
+        } else {
+            let mut applied_for_undo: Option<crate::mcp_oauth::AppliedHandoffBundle> = None;
+            let (final_worktree, final_branch) = if let Some(bundle) = bundle {
+                let attachment_id = bundle["attachmentId"].as_str().unwrap_or_default();
+                if !attachment_id.starts_with("pending-") {
+                    return Err(failure(
+                        "invalid_request",
+                        "The bundle must be a pending upload from t3_attachment_prepare_upload.",
+                    ));
+                }
+                if !attachments::owns_upload(caller, attachment_id) {
+                    return Err(failure(
+                        "invalid_request",
+                        "Only the caller that prepared a pending upload can import it.",
+                    ));
+                }
+                let applied = host
+                    .apply_handoff_bundle(
+                        project_root.clone(),
+                        handoff_id.to_owned(),
+                        bundle.clone(),
+                    )
+                    .await;
+                attachments::forget_upload(attachment_id);
+                let applied = applied.map_err(|(code, msg)| failure(code, msg))?;
+                let wt = applied.worktree_path.clone();
+                let br = applied.branch.clone();
+                applied_for_undo = Some(applied);
+                (Some(wt), br)
+            } else {
+                (validated_worktree, branch.map(str::to_owned))
+            };
+
+            let mut import_cmd = json!({
+                "type": "thread.import",
+                "commandId": format!("thread-import:v1:thread:{thread_id}:created"),
+                "threadId": thread_id,
+                "projectId": project_id,
+                "title": title,
+                "modelSelection": selection,
+                "runtimeMode": runtime_mode,
+                "interactionMode": interaction_mode,
+                "branch": final_branch,
+                "worktreePath": final_worktree,
+                "createdBy": "agent",
+                "creationSource": "mcp",
+                "messages": messages,
+            });
+            if let Some(origin) = &link_origin {
+                import_cmd["linkOrigin"] = origin.clone();
+            }
+            if let Err(error) = host.dispatch(import_cmd).await {
+                if let Some(applied) = applied_for_undo {
+                    host.undo_handoff_bundle(applied).await;
+                }
+                return Err(failure("orchestration_error", dispatch_message(&error)));
+            }
+            true
         }
-        true
     };
 
     // Start the continuation turn once if requested; a retry replays the same commandId.
+    // Enforce DispatchModeLimit { runtimeMode, interactionMode } against the thread's
+    // current modes in case the user on this machine raised them since import.
     let run_id = if let Some(prompt) = continuation_prompt {
-        let move_msg_id = thread_move_message_id(&thread_id);
-        let dispatch_cmd = json!({
-            "type": "message.dispatch",
-            "commandId": format!("command:thread-import:{thread_id}:continue"),
-            "threadId": thread_id,
-            "messageId": move_msg_id,
-            "linkedSender": {
-                "environmentId": source_env_id,
-                "threadId": source_thread_id,
-                "title": title,
-            },
-            "text": prompt,
-            "attachments": [],
-            "modelSelection": selection,
-            "dispatchMode": { "type": "start_immediately" },
-            "createdBy": "agent",
-            "creationSource": "mcp",
-        });
-        match host.dispatch(dispatch_cmd).await {
-            Ok(_) => {
-                let store = host.control_state().store.read().await;
-                store.threads.get(&thread_id).and_then(|t| {
-                    t.runs
-                        .iter()
-                        .find(|r| r.user_message_id.as_deref() == Some(move_msg_id.as_str()))
-                        .map(|r| r.wire_id())
-                })
-            }
-            Err(error) => {
-                tracing::warn!(%error, thread_id, "thread-import continuation failed");
-                None
+        let within_mode_limit = {
+            let store = host.control_state().store.read().await;
+            store.threads.get(&thread_id).is_some_and(|t| {
+                let row = t.stored_row();
+                let cur_rt = row["runtimeMode"].as_str().unwrap_or("full-access");
+                let cur_im = row["interactionMode"].as_str().unwrap_or("default");
+                let rt_ok = rank(cur_rt).unwrap_or(usize::MAX) <= rank(&runtime_mode).unwrap_or(0);
+                let im_ok = !(interaction_mode == "plan" && cur_im != "plan");
+                rt_ok && im_ok
+            })
+        };
+        if !within_mode_limit {
+            tracing::warn!(
+                thread_id,
+                runtime_mode,
+                interaction_mode,
+                "thread-import continuation refused: thread modes exceed DispatchModeLimit"
+            );
+            None
+        } else {
+            let move_msg_id = thread_move_message_id(&thread_id);
+            let dispatch_cmd = json!({
+                "type": "message.dispatch",
+                "commandId": format!("command:thread-import:{thread_id}:continue"),
+                "threadId": thread_id,
+                "messageId": move_msg_id,
+                "linkedSender": {
+                    "environmentId": source_env_id,
+                    "threadId": source_thread_id,
+                    "title": title,
+                },
+                "text": prompt,
+                "attachments": [],
+                "modelSelection": selection,
+                "dispatchMode": { "type": "start_immediately" },
+                "createdBy": "agent",
+                "creationSource": "mcp",
+            });
+            match host.dispatch(dispatch_cmd).await {
+                Ok(_) => {
+                    let store = host.control_state().store.read().await;
+                    store.threads.get(&thread_id).and_then(|t| {
+                        t.runs
+                            .iter()
+                            .find(|r| r.user_message_id.as_deref() == Some(move_msg_id.as_str()))
+                            .map(|r| r.wire_id())
+                    })
+                }
+                Err(error) => {
+                    tracing::warn!(%error, thread_id, "thread-import continuation failed");
+                    None
+                }
             }
         }
     } else {
@@ -1200,5 +1284,99 @@ mod tests {
             .find(|c| c["type"] == "handoff_request")
             .expect("handoff card");
         assert_eq!(card["runId"], "run:custom-wire-123");
+    }
+
+    #[tokio::test]
+    async fn t3_thread_import_validates_inputs_serializes_concurrent_calls_and_enforces_mode_limit()
+    {
+        let (_dir, state) = setup().await;
+        let caller = linked_caller("link-sess-r2", "auto");
+        let base_payload = json!({
+            "source": {
+                "environmentId": "env-src",
+                "threadId": "t-r2",
+                "handoffId": "hf-r2-valid"
+            },
+            "projectId": "proj-1",
+            "title": "Round 2 test",
+            "modelSelection": { "instanceId": "codex", "model": "gpt-5" },
+            "runtimeMode": "auto",
+            "interactionMode": "default",
+            "messages": [
+                { "role": "user", "text": "hi", "createdAt": "2026-01-01T00:00:00.000Z" }
+            ]
+        });
+
+        // Blank model, blank instanceId, and non-string instanceId return -32602.
+        for bad_sel in [
+            json!({ "instanceId": "codex", "model": "   " }),
+            json!({ "instanceId": "   ", "model": "gpt-5" }),
+            json!({ "instanceId": 123, "model": "gpt-5" }),
+            json!({ "instanceId": null, "provider": "  ", "model": "gpt-5" }),
+        ] {
+            let mut p = base_payload.clone();
+            p["modelSelection"] = bad_sel;
+            assert!(matches!(
+                call(&state, &caller, "t3_thread_import", &p).await,
+                Err(Refusal::Rpc(-32602, _))
+            ));
+        }
+
+        // Unsafe branch and handoffId return -32602.
+        for bad_branch in ["--detach", "-f", "..", "a\\b"] {
+            let mut p = base_payload.clone();
+            p["branch"] = json!(bad_branch);
+            assert!(matches!(
+                call(&state, &caller, "t3_thread_import", &p).await,
+                Err(Refusal::Rpc(-32602, _))
+            ));
+            let mut pb = base_payload.clone();
+            pb["bundle"] = json!({
+                "attachmentId": "pending-1",
+                "branch": bad_branch,
+                "tip": "abc",
+                "snapshot": "def"
+            });
+            assert!(matches!(
+                call(&state, &caller, "t3_thread_import", &pb).await,
+                Err(Refusal::Rpc(-32602, _))
+            ));
+        }
+        let mut bad_hid = base_payload.clone();
+        bad_hid["source"]["handoffId"] = json!("../escape");
+        assert!(matches!(
+            call(&state, &caller, "t3_thread_import", &bad_hid).await,
+            Err(Refusal::Rpc(-32602, _))
+        ));
+
+        // Two concurrent t3_thread_import calls for the same handoff serialize: exactly one
+        // creates the thread (`created: true`) and the other observes the existing thread (`created: false`).
+        let (res_a, res_b) = tokio::join!(
+            call(&state, &caller, "t3_thread_import", &base_payload),
+            call(&state, &caller, "t3_thread_import", &base_payload),
+        );
+        let a = res_a.unwrap_or_else(|_| panic!("concurrent import A failed"));
+        let b = res_b.unwrap_or_else(|_| panic!("concurrent import B failed"));
+        assert_eq!(a["threadId"], b["threadId"]);
+        assert_ne!(a["created"], b["created"]);
+
+        // If the destination user raises the thread's runtimeMode above the caller's DispatchModeLimit
+        // before a retry with continuationPrompt, continuation dispatch is refused (runId: null).
+        let tid = a["threadId"].as_str().unwrap().to_owned();
+        {
+            let mut store = state.store.write().await;
+            store.threads.get_mut(&tid).unwrap().row["runtimeMode"] = json!("full-access");
+        }
+        let mut retry_cont = base_payload.clone();
+        retry_cont["continuationPrompt"] = json!("Should not run above ceiling.");
+        let retried = call(&state, &caller, "t3_thread_import", &retry_cont)
+            .await
+            .unwrap_or_else(|_| panic!("retry should still confirm the import"));
+        assert_eq!(retried["created"], false);
+        assert_eq!(retried["runId"], Value::Null);
+        {
+            let store = state.store.read().await;
+            assert!(store.threads[&tid].runs.is_empty());
+        }
     }
 }

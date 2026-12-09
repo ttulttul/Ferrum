@@ -57,6 +57,31 @@ pub(crate) fn has_pending_runtime_request(thread: &Thread) -> bool {
         .is_some_and(|reqs| reqs.iter().any(|r| r["status"] == "pending"))
 }
 
+/// Returns all `handoff_request` turn items on `thread`, merging persisted
+/// `statev2` turn items with any newer in-memory `link_requests` updates.
+pub(crate) fn handoff_request_cards(thread: &Thread) -> Vec<Value> {
+    let mut cards: Vec<Value> = thread.with_stored_turn_items(|items| {
+        items
+            .iter()
+            .filter(|item| item["type"] == "handoff_request")
+            .cloned()
+            .collect()
+    });
+    for card in &thread.link_requests {
+        if card["type"] != "handoff_request" {
+            continue;
+        }
+        match cards
+            .iter_mut()
+            .find(|existing| existing["id"] == card["id"])
+        {
+            Some(existing) => *existing = card.clone(),
+            None => cards.push(card.clone()),
+        }
+    }
+    cards
+}
+
 /// `handoff_request.record`, internal to the server: records or updates a
 /// `handoff_request` card in a thread (`dispatchHandoffRequestRecord`).
 pub(super) async fn record_handoff_request<H: CommandHost>(
@@ -75,7 +100,8 @@ pub(super) async fn record_handoff_request<H: CommandHost>(
             .threads
             .get(&thread_id)
             .ok_or_else(|| anyhow::anyhow!("thread not found"))?;
-        let existing = thread.link_requests.iter().find(|c| c["id"] == card_id);
+        let existing_cards = handoff_request_cards(thread);
+        let existing = existing_cards.iter().find(|c| c["id"] == card_id);
         if existing.is_some_and(|c| c["type"] != "handoff_request" || c["runId"] != run_id) {
             anyhow::bail!("Turn item {card_id} is not a move request of run {run_id}.");
         }
@@ -183,6 +209,12 @@ fn build_handoff_card(
             card[field] = value.clone();
         }
     }
+    if let Some(ordinal) = existing
+        .and_then(|c| c.get("ordinal"))
+        .filter(|v| v.is_u64())
+    {
+        card["ordinal"] = ordinal.clone();
+    }
     card[crate::thread_projection::LINK_CARD_POSITION] = match existing {
         Some(existing) => existing[crate::thread_projection::LINK_CARD_POSITION].clone(),
         None => {
@@ -243,8 +275,8 @@ pub(super) async fn update_handoff<H: CommandHost>(
             if !matches!(next_state, Some("pending" | "departing")) {
                 anyhow::bail!("A move request can only be accepted when starting a move.");
             }
-            let request = thread
-                .link_requests
+            let cards = handoff_request_cards(thread);
+            let request = cards
                 .iter()
                 .find(|c| c["id"] == request_id)
                 .filter(|c| c["type"] == "handoff_request" && c["handoffStatus"] == "pending")
@@ -380,7 +412,7 @@ pub(super) async fn move_workspace<H: CommandHost>(
         .ok_or_else(|| anyhow::anyhow!("Missing expectedProjectId."))?;
     let expected_worktree_path = command.get("expectedWorktreePath").and_then(Value::as_str);
 
-    let (patched_row, new_cwd, detach_run_ids) = {
+    let (patched_row, new_cwd) = {
         let store = state.store.read().await;
         let thread = store
             .threads
@@ -428,32 +460,23 @@ pub(super) async fn move_workspace<H: CommandHost>(
         if !std::path::Path::new(&new_cwd).is_dir() {
             anyhow::bail!("The destination directory is unavailable: {new_cwd}");
         }
-        let at = crate::thread_projection::iso(crate::now());
-        row["projectId"] = json!(project_id);
-        row["worktreePath"] = match &worktree_path {
-            Some(path) => json!(path),
-            None => Value::Null,
-        };
-        row["updatedAt"] = json!(at);
-        let run_ids: Vec<uuid::Uuid> = thread
-            .provider
-            .thread
-            .as_ref()
-            .map(|_| thread.runs.iter().map(|r| r.id).collect())
-            .unwrap_or_default();
-        (row, new_cwd, run_ids)
+        let workspace_changed =
+            project_id != thread.project_id || worktree_path.as_deref() != current_worktree;
+        if workspace_changed {
+            let at = crate::thread_projection::iso(crate::now());
+            row["projectId"] = json!(project_id);
+            row["worktreePath"] = match &worktree_path {
+                Some(path) => json!(path),
+                None => Value::Null,
+            };
+            row["branch"] = Value::Null;
+            row["branchPullRequest"] = Value::Null;
+            row["updatedAt"] = json!(at);
+        }
+        (row, new_cwd)
     };
 
-    if !detach_run_ids.is_empty() {
-        state
-            .commit(Event::ProviderSessionDetached {
-                thread_id: thread_id.clone(),
-                reason: "workspace_moved".into(),
-                run_ids: detach_run_ids,
-                fresh: false,
-            })
-            .await?;
-    }
+    super::detach_session(&state, &thread_id, "Workspace changed.", true).await?;
 
     Ok(state
         .commit_receipted(

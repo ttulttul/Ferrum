@@ -968,7 +968,9 @@ impl Thread {
             while position < cards.len() {
                 if cards[position].0 == index && cards[position].1 <= upto {
                     let (_, _, mut card) = cards.remove(position);
-                    card["ordinal"] = json!(next_slot(items, index));
+                    if card.get("ordinal").and_then(Value::as_u64).is_none() {
+                        card["ordinal"] = json!(next_slot(items, index));
+                    }
                     items.push(card);
                 } else {
                     position += 1;
