@@ -310,6 +310,7 @@ impl Settings {
             return Ok(stored.clone());
         }
         if kind == "elevenlabs" {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let ref_path = self.secrets_dir.join("voice-cloud-elevenlabs.ref.json");
             if let Some(bytes) = self.documents.read_optional(&ref_path)? {
                 if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
@@ -335,7 +336,8 @@ impl Settings {
         if kind == "elevenlabs" {
             // While contracts/settings.json is pinned at v0.1.13 (2e830d77),
             // `cloudSpeechCredentials` does not yet include `elevenlabs`, so persist
-            // it directly in `secrets_dir` with private permissions.
+            // it directly in `secrets_dir` with private permissions under `self.lock`.
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let ref_path = self.secrets_dir.join("voice-cloud-elevenlabs.ref.json");
             let bin_path = self.secrets_dir.join("voice-cloud-elevenlabs.bin");
             let remove_if_present = |path: &Path| match self.documents.remove(path) {

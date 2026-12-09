@@ -1136,3 +1136,542 @@ async fn cloud_synthesis_catalog_stream_timings_audio_and_math() {
 
     mock_server.abort();
 }
+
+#[tokio::test]
+async fn round1_regression_fail_closed_fs_and_malformed_queries() {
+    let dir = tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let model_dir = dir.path().join("secret-host-models");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    let model_file = model_dir.join("kokoro-82m-q8_0.gguf");
+    std::fs::write(&model_file, b"gguf").unwrap();
+
+    // Link directly via service so `linkedFrom` is populated.
+    state
+        .voice
+        .link_synthesis_local(&json!({ "path": model_dir.to_str().unwrap() }))
+        .await
+        .unwrap();
+
+    // Mounting `provider_http::routes()` without credentials must FAIL CLOSED and strip `linkedFrom`.
+    let raw_app = crate::provider_http::routes().with_state(state.clone());
+    let (status, _, body) = send_req(
+        &raw_app,
+        Method::GET,
+        "/api/voice/synthesis/local/models",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!String::from_utf8(body)
+        .unwrap()
+        .contains("secret-host-models"));
+
+    // Malformed / non-UTF-8 query strings on public routes return 400 HTML+headers and 404.
+    let app = router(state.clone());
+    let (status, headers, body) = send_req(
+        &app,
+        Method::GET,
+        "/api/voice/cloud/openrouter/callback?state=%ff&code=abc",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
+    assert_eq!(headers.get("referrer-policy").unwrap(), "no-referrer");
+    assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+    assert!(headers
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("frame-ancestors 'none'"));
+    assert!(String::from_utf8(body)
+        .unwrap()
+        .contains("OpenRouter sign-in didn’t finish"));
+
+    let (status, _, _) = send_req(
+        &app,
+        Method::GET,
+        "/api/voice/synthesis/audio?token=%ff",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn round1_regression_kitten2_catalog_and_link_precedence_canonicalization_depth() {
+    let dir = tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let app = router(state.clone());
+    let token = mint_token(
+        &state,
+        &["orchestration:operate", "settings:write", "filesystem:read"],
+    )
+    .await;
+
+    // 1. Verify full 123 Kitten TTS 2 voices and camelCase display names.
+    let (status, _, body) = send_req(
+        &app,
+        Method::GET,
+        "/api/voice/synthesis/local/models",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let catalog: Value = serde_json::from_slice(&body).unwrap();
+    let kitten2 = catalog["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "kitten-tts-2")
+        .unwrap();
+    assert_eq!(kitten2["voices"].as_array().unwrap().len(), 123);
+    assert_eq!(
+        kitten2["voiceNames"]["AirportAnnouncer"],
+        "Airport Announcer"
+    );
+    assert_eq!(
+        kitten2["voiceNames"]["WeatherPresenterCheerful"],
+        "Weather Presenter Cheerful"
+    );
+    assert!(kitten2["voiceNames"].get("Bella").is_none());
+
+    // 2. Verify `qwen3-tts-1.7b-base.gguf` links to `qwen3-tts-1.7b-base` (not `qwen3-tts-1.7b`),
+    //    and path with `..` + edge whitespace is canonicalized in `linkedFrom`.
+    let sub = dir.path().join("a").join("b");
+    std::fs::create_dir_all(&sub).unwrap();
+    let base_file = sub.join("qwen3-tts-1.7b-base.gguf");
+    std::fs::write(&base_file, b"gguf").unwrap();
+    let canonical_base = std::fs::canonicalize(&base_file).unwrap();
+
+    let raw_with_dots = format!("  {}/../b  ", sub.display());
+    let (status, _, body) = send_req(
+        &app,
+        Method::POST,
+        "/api/voice/synthesis/local/models/link",
+        Some(&token),
+        Some(json!({ "path": raw_with_dots })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let linked: Value = serde_json::from_slice(&body).unwrap();
+    let qwen_custom = linked["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "qwen3-tts-1.7b")
+        .unwrap();
+    let qwen_base = linked["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "qwen3-tts-1.7b-base")
+        .unwrap();
+    assert_eq!(qwen_custom["install"]["state"], "downloadable");
+    assert_eq!(qwen_base["install"]["state"], "installed");
+    assert_eq!(
+        qwen_base["install"]["linkedFrom"],
+        canonical_base.to_str().unwrap()
+    );
+
+    // 3. Depth bound: depth 5 is discovered, depth 6 is ignored.
+    let deep_root = dir.path().join("deep");
+    let depth5 = deep_root.join("1").join("2").join("3").join("4");
+    std::fs::create_dir_all(&depth5).unwrap();
+    std::fs::write(depth5.join("supertonic-3-f16.gguf"), b"gguf").unwrap();
+
+    let depth6 = deep_root
+        .join("d1")
+        .join("d2")
+        .join("d3")
+        .join("d4")
+        .join("d5");
+    std::fs::create_dir_all(&depth6).unwrap();
+    std::fs::write(depth6.join("kokoro-82m-q8_0.gguf"), b"gguf").unwrap();
+
+    let (status, _, body) = send_req(
+        &app,
+        Method::POST,
+        "/api/voice/synthesis/local/models/link",
+        Some(&token),
+        Some(json!({ "path": deep_root.to_str().unwrap() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let deep_cat: Value = serde_json::from_slice(&body).unwrap();
+    let supertonic = deep_cat["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "supertonic-3")
+        .unwrap();
+    let kokoro = deep_cat["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "kokoro-82m")
+        .unwrap();
+    assert_eq!(supertonic["install"]["state"], "installed");
+    assert_eq!(kokoro["install"]["state"], "downloadable");
+}
+
+#[tokio::test]
+async fn round1_regression_utf8_split_voice_id_encoding_pcm_from_and_abort() {
+    use axum::response::IntoResponse;
+
+    let dir = tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+
+    let captured_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let paths_ref = captured_paths.clone();
+    let (xai_hold_tx, xai_hold_rx) = tokio::sync::watch::channel(false);
+    let (abort_started_tx, abort_started_rx) = tokio::sync::oneshot::channel::<()>();
+    let abort_started_tx = Arc::new(Mutex::new(Some(abort_started_tx)));
+    let (abort_dropped_tx, abort_dropped_rx) = tokio::sync::oneshot::channel::<()>();
+    let abort_dropped_tx = Arc::new(Mutex::new(Some(abort_dropped_tx)));
+
+    let mock_router = Router::new()
+        .route(
+            "/v1/text-to-speech/:voice/stream/with-timestamps",
+            post({
+                let paths_ref = paths_ref.clone();
+                let abort_started_tx = abort_started_tx.clone();
+                let abort_dropped_tx = abort_dropped_tx.clone();
+                move |req: Request<Body>| {
+                    let paths_ref = paths_ref.clone();
+                    let abort_started_tx = abort_started_tx.clone();
+                    let abort_dropped_tx = abort_dropped_tx.clone();
+                    async move {
+                        let raw_path = req.uri().path().to_owned();
+                        paths_ref.lock().unwrap().push(raw_path.clone());
+                        let body_bytes = to_bytes(req.into_body(), 1024 * 1024).await.unwrap();
+                        let payload: Value = serde_json::from_slice(&body_bytes).unwrap();
+                        let text = payload["text"].as_str().unwrap_or("").to_owned();
+
+                        if text == "HOLD_FOREVER" {
+                            struct NotifyDrop(Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>);
+                            impl Drop for NotifyDrop {
+                                fn drop(&mut self) {
+                                    if let Some(tx) = self.0.lock().unwrap().take() {
+                                        let _ = tx.send(());
+                                    }
+                                }
+                            }
+                            let _drop_notifier = NotifyDrop(abort_dropped_tx);
+                            if let Some(tx) = abort_started_tx.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            futures_util::future::pending::<()>().await;
+                        }
+
+                        // Multi-byte UTF-8 text ("café 日本語 🚀") split mid-codepoint across chunks!
+                        let chars: Vec<String> = text.chars().map(|c| c.to_string()).collect();
+                        let starts: Vec<f64> = (0..chars.len()).map(|i| i as f64 * 0.02).collect();
+                        let ends: Vec<f64> =
+                            (0..chars.len()).map(|i| (i + 1) as f64 * 0.02).collect();
+                        let line1 = format!(
+                            "{}\n",
+                            json!({
+                                "audio_base64": null,
+                                "alignment": {
+                                    "characters": chars,
+                                    "character_start_times_seconds": starts,
+                                    "character_end_times_seconds": ends,
+                                }
+                            })
+                        );
+                        let line2 = format!(
+                            "{}\n",
+                            json!({
+                                "audio_base64": STANDARD.encode(mp3_frame(7)),
+                                "alignment": null,
+                            })
+                        );
+                        let mut full = line1.into_bytes();
+                        full.extend_from_slice(line2.as_bytes());
+                        // Split right in the middle of the first multi-byte UTF-8 sequence (`é` = 0xC3 0xA9).
+                        let split_at = full.iter().position(|&b| b == 0xc3).unwrap() + 1;
+                        let part1 = full[..split_at].to_vec();
+                        let part2 = full[split_at..].to_vec();
+                        let stream = futures_util::stream::iter(vec![
+                            Ok::<_, std::io::Error>(part1),
+                            Ok::<_, std::io::Error>(part2),
+                        ]);
+                        (StatusCode::OK, Body::from_stream(stream)).into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/tts",
+            post({
+                let xai_hold_rx = xai_hold_rx.clone();
+                move |Json(payload): Json<Value>| {
+                    let hold_rx = xai_hold_rx.clone();
+                    async move {
+                        let text = payload["text"].as_str().unwrap_or("");
+                        if text == "BAD_PCM_RATE" {
+                            return (
+                                [(header::CONTENT_TYPE, "audio/pcm;rate=garbage")],
+                                vec![0u8, 1u8],
+                            )
+                                .into_response();
+                        }
+                        if text == "ODD_PCM_CHUNKS" {
+                            // 4 full-scale i16 samples split 3 bytes + 5 bytes across chunks.
+                            let samples: [i16; 4] = [0x7fff, -0x7fff, 0x7fff, -0x7fff];
+                            let mut bytes = Vec::new();
+                            for s in samples {
+                                bytes.extend_from_slice(&s.to_le_bytes());
+                            }
+                            let c1 = bytes[..3].to_vec();
+                            let c2 = bytes[3..].to_vec();
+                            let stream = futures_util::stream::iter(vec![
+                                Ok::<_, std::io::Error>(c1),
+                                Ok::<_, std::io::Error>(c2),
+                            ]);
+                            return (
+                                [(header::CONTENT_TYPE, "audio/pcm;rate=24000;channels=1")],
+                                Body::from_stream(stream),
+                            )
+                                .into_response();
+                        }
+                        // Live streaming test for `from > 0`: emit one MP3 frame immediately,
+                        // then wait until `hold_rx` becomes true before finishing.
+                        let stream = futures_util::stream::unfold(0u8, move |step| {
+                            let mut hold_rx = hold_rx.clone();
+                            async move {
+                                match step {
+                                    0 => Some((Ok::<_, std::io::Error>(mp3_frame(42)), 1)),
+                                    1 => {
+                                        let _ = hold_rx.wait_for(|&done| done).await;
+                                        Some((Ok::<_, std::io::Error>(mp3_frame(43)), 2))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                        });
+                        (
+                            [(header::CONTENT_TYPE, "audio/mpeg")],
+                            Body::from_stream(stream),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    let mock_server =
+        tokio::spawn(async move { axum::serve(listener, mock_router).await.unwrap() });
+    let mock_base = format!("http://{mock_addr}");
+    state
+        .voice
+        .set_cloud_endpoints(&mock_base, &mock_base, &mock_base);
+
+    let app = router(state.clone());
+    let token = mint_token(&state, &["orchestration:operate", "settings:write"]).await;
+
+    // Save ElevenLabs and xAI keys.
+    for (prov, key) in [("elevenlabs", "el-key"), ("xai", "xai-key")] {
+        let (status, _, _) = send_req(
+            &app,
+            Method::POST,
+            &format!("/api/voice/cloud/{prov}/key"),
+            Some(&token),
+            Some(json!({ "key": key })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
+    // 1. ElevenLabs hyphenated voice ID stays verbatim (`voice-123`) AND mid-codepoint UTF-8 split succeeds.
+    let (status, _, body) = send_req(
+        &app,
+        Method::POST,
+        "/api/voice/synthesis/elevenlabs/stream",
+        Some(&token),
+        Some(json!({
+            "text": "café 日本語",
+            "model": "eleven_v3",
+            "voice": "voice-123",
+            "speed": 1.0,
+            "language": "en"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let el_token = serde_json::from_slice::<Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        captured_paths.lock().unwrap()[0],
+        "/v1/text-to-speech/voice-123/stream/with-timestamps"
+    );
+    let (status, _, body) = send_req(
+        &app,
+        Method::POST,
+        "/api/voice/synthesis/timings",
+        Some(&token),
+        Some(json!({ "token": el_token, "after": 0 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let timings: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(timings["done"], true);
+    assert_eq!(timings["words"].as_array().unwrap().len(), 2);
+
+    // 2. Invalid PCM rate (`audio/pcm;rate=garbage`) fails with 422 `unavailable`.
+    let (status, _, body) = send_req(
+        &app,
+        Method::POST,
+        "/api/voice/synthesis/xai/stream",
+        Some(&token),
+        Some(json!({
+            "text": "BAD_PCM_RATE",
+            "model": "",
+            "voice": "",
+            "speed": 1.0,
+            "language": "en"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({ "_tag": "SpeechSynthesisError", "provider": "xai", "reason": "unavailable" })
+    );
+
+    // 3. Odd-byte-split PCM chunks carry the trailing byte cleanly and report loudness levels.
+    let (status, _, body) = send_req(
+        &app,
+        Method::POST,
+        "/api/voice/synthesis/xai/stream",
+        Some(&token),
+        Some(json!({
+            "text": "ODD_PCM_CHUNKS",
+            "model": "",
+            "voice": "",
+            "speed": 1.0,
+            "language": "en"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let pcm_token = serde_json::from_slice::<Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (_, _, body) = send_req(
+        &app,
+        Method::POST,
+        "/api/voice/synthesis/timings",
+        Some(&token),
+        Some(json!({ "token": pcm_token, "after": 0, "levelsAfter": 0 })),
+    )
+    .await;
+    let pcm_timings: Value = serde_json::from_slice(&body).unwrap();
+    let levels = pcm_timings["levels"].as_array().unwrap();
+    assert!(!levels.is_empty());
+    assert!(levels.iter().all(|l| l["level"].as_f64().unwrap() == 1.0));
+
+    // 4. `from > 0` on xAI returns `{ token }` immediately while upstream stream is still open.
+    let (status, _, body) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        send_req(
+            &app,
+            Method::POST,
+            "/api/voice/synthesis/xai/stream",
+            Some(&token),
+            Some(json!({
+                "text": "Read this reply.",
+                "model": "",
+                "voice": "",
+                "speed": 1.0,
+                "language": "en",
+                "from": 5
+            })),
+        ),
+    )
+    .await
+    .expect("xAI stream with from > 0 must not stall until stream completion");
+    assert_eq!(status, StatusCode::OK);
+    assert!(serde_json::from_slice::<Value>(&body).unwrap()["token"].is_string());
+    let _ = xai_hold_tx.send(true);
+
+    // 5. Dropping `start_synthesis` while awaiting first audio aborts the spawned task.
+    let state_clone = state.clone();
+    let handle = tokio::spawn(async move {
+        let _ = state_clone
+            .voice
+            .start_synthesis(
+                "elevenlabs",
+                &json!({
+                    "text": "HOLD_FOREVER",
+                    "model": "",
+                    "voice": "voice-123",
+                    "speed": 1.0,
+                    "language": "en"
+                }),
+            )
+            .await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), abort_started_rx)
+        .await
+        .expect("upstream request started")
+        .unwrap();
+    handle.abort();
+    // Once the caller task is cancelled, the spawned synthesis task aborts and drops the HTTP request.
+    tokio::time::timeout(std::time::Duration::from_secs(2), abort_dropped_rx)
+        .await
+        .expect("spawned synthesis task must abort on caller disconnect")
+        .unwrap();
+
+    mock_server.abort();
+}
+
+#[tokio::test]
+async fn round1_regression_concurrent_elevenlabs_key_writes_leave_no_stale_sibling() {
+    let dir = tempdir().unwrap();
+    let state = test_state(dir.path()).await;
+    let reference = json!({ "provider": "work", "reference": "op://Work/Voice/key" });
+
+    let mut handles = Vec::new();
+    for i in 0..16 {
+        let s = state.clone();
+        let val = if i % 2 == 0 {
+            json!(format!("el-literal-{i}"))
+        } else {
+            reference.clone()
+        };
+        handles.push(tokio::spawn(async move {
+            s.voice.set_key("elevenlabs", &val).await.unwrap();
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    let bin_exists = state
+        .paths
+        .secrets
+        .join("voice-cloud-elevenlabs.bin")
+        .exists();
+    let ref_exists = state
+        .paths
+        .secrets
+        .join("voice-cloud-elevenlabs.ref.json")
+        .exists();
+    assert_ne!(
+        bin_exists, ref_exists,
+        "exactly one elevenlabs secret file should exist after concurrent writes"
+    );
+}

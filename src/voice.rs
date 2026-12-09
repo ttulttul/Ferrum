@@ -445,8 +445,8 @@ impl VoiceService {
         self.synthesis.cancel_local(input, can_read_fs)
     }
 
-    pub(crate) fn link_synthesis_local(&self, input: &Value) -> Result<Value, SpeechError> {
-        self.synthesis.link_local(input)
+    pub(crate) async fn link_synthesis_local(&self, input: &Value) -> Result<Value, SpeechError> {
+        self.synthesis.link_local(input).await
     }
 
     pub(crate) fn remove_synthesis_local(

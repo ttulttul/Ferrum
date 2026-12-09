@@ -1,12 +1,12 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::{Stream, StreamExt};
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -15,12 +15,29 @@ use uuid::Uuid;
 
 use super::{valid_key, SpeechError};
 
+/// Matches JS `encodeURIComponent`: leaves A-Z, a-z, 0-9, and `- _ . ! ~ * ' ( )` unencoded.
+const ENCODE_URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'!')
+    .remove(b'~')
+    .remove(b'*')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')');
+
 pub(crate) const SPEECH_SYNTHESIS_MAX_TEXT: usize = 32_000;
 pub(crate) const WORD_TIMING_MODEL_ID: &str = "word-timing";
 const WORD_TIMING_MODEL_SIZE: u64 = 205_171_744;
 const CLOUD_SYNTHESIS_TEXT_LIMIT: usize = 1_000;
 const MAX_SYNTHESIS_BYTES: usize = 32 * 1024 * 1024;
+// Upper bound on raw NDJSON bytes buffered before a newline (covers base64 audio + alignment JSON).
+const MAX_NDJSON_LINE_BYTES: usize = MAX_SYNTHESIS_BYTES * 2;
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
+const LINK_SEARCH_DEPTH: usize = 5;
+const LINK_SEARCH_ENTRIES: usize = 5_000;
+const MP3_SAMPLE_RATES: &[u32] = &[8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
 const ELEVENLABS_DEFAULT_MODEL: &str = "eleven_multilingual_v2";
 const ELEVENLABS_DEFAULT_VOICE: &str = "JBFqnCBsd6RMkjVDRZzb";
 const OPENROUTER_DEFAULT_SYNTHESIS_MODEL: &str = "qwen/qwen-audio-3.0-tts-flash";
@@ -288,6 +305,150 @@ const KALE_VOICE_NAMES: &[(&str, &str)] = &[
     ("magnus", "Magnus"),
 ];
 
+// Full 123 voices from v0.1.15 `LocalSpeechSynthesis.ts:176-303`.
+const KITTEN_2_VOICES: &[&str] = &[
+    "Bella",
+    "Jasper",
+    "Luna",
+    "Bruno",
+    "Rosie",
+    "Hugo",
+    "Kiki",
+    "Leo",
+    "Matthew",
+    "Elliot",
+    "Willow",
+    "Dolores",
+    "Victor",
+    "Dante",
+    "Alfred",
+    "Saoirse",
+    "Claire",
+    "Raven",
+    "Marcus",
+    "Herbert",
+    "Diana",
+    "Laurence",
+    "Maeve",
+    "Walter",
+    "Edith",
+    "Miles",
+    "Grace",
+    "Reginald",
+    "Iris",
+    "Frank",
+    "Serena",
+    "Julian",
+    "Eleanor",
+    "Otis",
+    "Vincent",
+    "Martha",
+    "Sable",
+    "Victoria",
+    "Arabic",
+    "Chinese",
+    "French",
+    "German",
+    "Hindi",
+    "Italian",
+    "Portuguese",
+    "Russian",
+    "Spanish",
+    "AirportAnnouncer",
+    "ArabicChildSchool",
+    "ArabicFalconer",
+    "ArabicMother",
+    "ArabicNews",
+    "AudiobookNarratorFemale",
+    "BoredTeenager",
+    "CalmHostageNegotiator",
+    "ChineseKidSpringFestival",
+    "ChineseLivestreamSeller",
+    "ChineseNewsCctv",
+    "ChineseXianxiaMaster",
+    "DutchBaker",
+    "DutchGrandpaStory",
+    "DutchWeatherPresenter",
+    "FairytaleNarratorWhimsical",
+    "FrenchDocumentary",
+    "FrenchGrandmereRecette",
+    "FrenchTeacher",
+    "FrenchWaiter",
+    "GermanKidBirthday",
+    "GermanKneipe",
+    "GermanProfessor",
+    "GermanTrainAnnouncement",
+    "GrandmaBedtimeStory",
+    "GriefEulogy",
+    "HindiBollywoodDrama",
+    "HindiCollegeFriends",
+    "HindiDadiKahani",
+    "HindiYogaTeacher",
+    "IndonesianNewsAnchor",
+    "IndonesianTourGuide",
+    "ItalianChildSchool",
+    "ItalianFashionDesigner",
+    "ItalianFootballFan",
+    "ItalianGondolier",
+    "ItalianNonnaKitchen",
+    "ItalianOperaTenor",
+    "JapaneseAnimeHeroine",
+    "JapaneseGrandma",
+    "JapaneseSalarymanApology",
+    "JapaneseTrainConductor",
+    "KoreanGrandpaAdvice",
+    "KoreanKdramaConfession",
+    "KoreanNewsAnchor",
+    "LittleGirlExplaining",
+    "NervousFirstDate",
+    "NewsAnchorFemale",
+    "PilotCabinAnnouncement",
+    "PolishBabciaPierogi",
+    "PolishMountainGuide",
+    "PolishNewsAnchor",
+    "PolishPoetryStudent",
+    "PortugueseBeach",
+    "PortugueseBusiness",
+    "PortugueseFado",
+    "PortugueseGrandpaFarm",
+    "PortugueseKidFutebol",
+    "PortugueseNewsAnchor",
+    "RussianBabushka",
+    "RussianFairyTale",
+    "RussianHockeyCheer",
+    "RussianLiteratureTeacher",
+    "RussianSpaceControl",
+    "RussianTaxiDriver",
+    "SarcasticCoworker",
+    "SchoolboyPresentation",
+    "SpanishAbuela",
+    "SpanishBreakupSad",
+    "SpanishChildCuento",
+    "SpanishNews",
+    "SpanishTango",
+    "TurkishFisherman",
+    "TurkishGrandmaCooking",
+    "TurkishNewsAnchor",
+    "WeatherPresenterCheerful",
+];
+
+/// Splits camelCase identifiers (e.g. `AirportAnnouncer` -> `Airport Announcer`),
+/// matching `id.replaceAll(/(?<=[a-z])(?=[A-Z])/g, " ")`.
+fn split_camel_case_name(id: &str) -> Option<String> {
+    let mut out = String::with_capacity(id.len() + 4);
+    let mut prev_lower = false;
+    let mut changed = false;
+    for ch in id.chars() {
+        if prev_lower && ch.is_ascii_uppercase() {
+            out.push(' ');
+            changed = true;
+        }
+        out.push(ch);
+        prev_lower = ch.is_ascii_lowercase();
+    }
+    changed.then_some(out)
+}
+
 const LOCAL_SYNTHESIS_MODELS: &[LocalSynthesisModelDef] = &[
     LocalSynthesisModelDef {
         id: "kokoro-82m",
@@ -521,9 +682,7 @@ const LOCAL_SYNTHESIS_MODELS: &[LocalSynthesisModelDef] = &[
         filename_hint: "kitten-tts2",
         recommended: false,
         applies_speed: false,
-        voices: &[
-            "Bella", "Jasper", "Luna", "Bruno", "Rosie", "Hugo", "Kiki", "Leo",
-        ],
+        voices: KITTEN_2_VOICES,
         voice_names: &[],
         languages: &[
             "en", "ar", "zh", "fr", "de", "hi", "it", "pt", "ru", "es", "nl", "id", "ja", "ko",
@@ -1005,11 +1164,18 @@ impl SynthesisService {
                     "languages": def.languages,
                     "install": install,
                 });
-                if !def.voice_names.is_empty() {
-                    let mut names = Map::new();
-                    for &(id, name) in def.voice_names {
-                        names.insert(id.to_owned(), json!(name));
+                let mut names = Map::new();
+                for &(id, name) in def.voice_names {
+                    names.insert(id.to_owned(), json!(name));
+                }
+                if def.id == "kitten-tts-2" {
+                    for &voice in def.voices {
+                        if let Some(display) = split_camel_case_name(voice) {
+                            names.insert(voice.to_owned(), json!(display));
+                        }
                     }
+                }
+                if !names.is_empty() {
                     entry["voiceNames"] = Value::Object(names);
                 }
                 if def.recommended {
@@ -1086,36 +1252,16 @@ impl SynthesisService {
         Ok(self.local_catalog(can_read_fs))
     }
 
-    pub(crate) fn link_local(&self, input: &Value) -> Result<Value, SpeechError> {
+    pub(crate) async fn link_local(&self, input: &Value) -> Result<Value, SpeechError> {
         let raw_path = input
             .get("path")
             .and_then(Value::as_str)
             .filter(|p| !p.trim().is_empty() && p.encode_utf16().count() <= 4096)
-            .ok_or(SpeechError::Invalid("invalid_command"))?;
-        let path = Path::new(raw_path);
-        let mut matched: Vec<(&'static str, String)> = Vec::new();
-        let match_file = |file_path: &Path, matched: &mut Vec<(&'static str, String)>| {
-            let Some(name) = file_path.file_name().and_then(|n| n.to_str()) else {
-                return;
-            };
-            let lower = name.to_lowercase();
-            for def in LOCAL_SYNTHESIS_MODELS {
-                if lower.contains(def.filename_hint) || lower.contains(def.id) {
-                    matched.push((def.id, file_path.to_string_lossy().into_owned()));
-                    break;
-                }
-            }
-        };
-        if path.is_file() {
-            match_file(path, &mut matched);
-        } else if let Ok(entries) = std::fs::read_dir(path) {
-            for entry in entries.flatten() {
-                let entry_path = entry.path();
-                if entry_path.is_file() {
-                    match_file(&entry_path, &mut matched);
-                }
-            }
-        }
+            .ok_or(SpeechError::Invalid("invalid_command"))?
+            .to_owned();
+        let matched = tokio::task::spawn_blocking(move || scan_local_link_candidates(&raw_path))
+            .await
+            .map_err(|_| SpeechError::Internal)?;
         if matched.is_empty() {
             return Err(SpeechError::Invalid("invalid_command"));
         }
@@ -1463,10 +1609,21 @@ impl SynthesisService {
             .unwrap_or_else(|e| e.into_inner())
             .abort_handle = Some(handle.abort_handle());
 
+        // Matches v0.1.15 `Deferred.await(first).pipe(Effect.onInterrupt(() => Fiber.interrupt(synthesis)))`:
+        // if the caller disconnects/cancels before the stream is registered, abort the spawned task.
+        struct AbortOnDrop(Option<tokio::task::AbortHandle>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                if let Some(handle) = self.0.take() {
+                    handle.abort();
+                }
+            }
+        }
+        let mut abort_guard = AbortOnDrop(Some(handle.abort_handle()));
+
         match first_rx.await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                handle.abort();
                 return Err(err);
             }
             Err(_) => {
@@ -1479,6 +1636,7 @@ impl SynthesisService {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(token.clone(), Arc::clone(&job));
+        abort_guard.0 = None;
         schedule_idle_expiry(Arc::clone(&self.jobs), token.clone(), job);
         Ok(token)
     }
@@ -1563,7 +1721,6 @@ impl SynthesisService {
 
         let jobs = Arc::clone(&self.jobs);
         let token_owned = token.to_owned();
-        let mut rx = job.progress_tx.subscribe();
 
         struct ReaderGuard {
             jobs: Arc<Mutex<HashMap<String, Arc<StreamJob>>>>,
@@ -1593,26 +1750,20 @@ impl SynthesisService {
             job: Arc::clone(&job),
         };
 
-        let stream = async_stream(reader_guard, job, head, served, move || async move {
-            rx.changed().await.is_ok().then_some(rx)
-        });
+        let stream = async_stream(reader_guard, job, head, served);
         Some(stream)
     }
 }
 
-fn async_stream<G, F, Fut>(
+fn async_stream<G>(
     guard: G,
     job: Arc<StreamJob>,
     head: Option<Vec<u8>>,
     served: usize,
-    wait_next: F,
 ) -> impl Stream<Item = Result<Vec<u8>, std::io::Error>> + Send + 'static
 where
     G: Send + 'static,
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Option<watch::Receiver<JobProgress>>> + Send + 'static,
 {
-    let _ = wait_next;
     let rx = job.progress_tx.subscribe();
     let initial = (Some(guard), job, head, served, rx, false);
     futures_util::stream::unfold(
@@ -1782,7 +1933,9 @@ async fn run_cloud_synthesis(
         .from
         .filter(|&f| f < request.text.encode_utf16().count())
         .unwrap_or(0);
-    let mut lead = (from > 0).then(|| LeadBuffer {
+    // Only ElevenLabs emits word timings (and Ferrum has no local aligner), so
+    // xAI/OpenRouter release audio immediately even when `from > 0`.
+    let mut lead = (from > 0 && provider == "elevenlabs").then(|| LeadBuffer {
         from,
         held: Vec::new(),
         words: Vec::new(),
@@ -1863,7 +2016,7 @@ async fn run_cloud_synthesis(
                 } else {
                     piece_req.model.as_str()
                 };
-                let encoded_voice = utf8_percent_encode(voice, NON_ALPHANUMERIC);
+                let encoded_voice = utf8_percent_encode(voice, ENCODE_URI_COMPONENT);
                 http.post(format!(
                     "{}/v1/text-to-speech/{encoded_voice}/stream/with-timestamps?output_format=mp3_44100_64",
                     endpoints.elevenlabs.trim_end_matches('/')
@@ -1919,24 +2072,27 @@ async fn run_cloud_synthesis(
         let mut total_size = 0usize;
         if provider == "elevenlabs" {
             let mut aligner = AlignedWords::new(&piece_req.text);
-            let mut line_buf = String::new();
+            let mut line_buf: Vec<u8> = Vec::new();
             let mut stream = response.bytes_stream();
             while let Some(next) = tokio::time::timeout(SYNTHESIS_STALL_TIMEOUT, stream.next())
                 .await
                 .map_err(|_| SpeechError::Synthesis(provider, "unavailable"))?
             {
                 let chunk = next.map_err(|_| SpeechError::Synthesis(provider, "unavailable"))?;
-                let text_chunk = std::str::from_utf8(&chunk)
-                    .map_err(|_| SpeechError::Synthesis(provider, "unavailable"))?;
-                line_buf.push_str(text_chunk);
-                while let Some(nl) = line_buf.find('\n') {
-                    let line = line_buf[..nl].trim().to_owned();
-                    line_buf.drain(..=nl);
+                if line_buf.len() + chunk.len() > MAX_NDJSON_LINE_BYTES {
+                    return Err(SpeechError::Synthesis(provider, "unavailable"));
+                }
+                line_buf.extend_from_slice(&chunk);
+                while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
+                    let raw_line: Vec<u8> = line_buf.drain(..=nl).collect();
+                    let line = std::str::from_utf8(&raw_line[..nl])
+                        .map_err(|_| SpeechError::Synthesis(provider, "unavailable"))?
+                        .trim();
                     if line.is_empty() {
                         continue;
                     }
                     process_elevenlabs_line(
-                        &line,
+                        line,
                         &mut aligner,
                         span_start,
                         piece_offset,
@@ -1948,19 +2104,23 @@ async fn run_cloud_synthesis(
                     )?;
                 }
             }
-            let remaining = line_buf.trim().to_owned();
-            if !remaining.is_empty() {
-                process_elevenlabs_line(
-                    &remaining,
-                    &mut aligner,
-                    span_start,
-                    piece_offset,
-                    &mut piece_duration,
-                    &mut total_size,
-                    &mut lead,
-                    job,
-                    first_tx,
-                )?;
+            if !line_buf.is_empty() {
+                let remaining = std::str::from_utf8(&line_buf)
+                    .map_err(|_| SpeechError::Synthesis(provider, "unavailable"))?
+                    .trim();
+                if !remaining.is_empty() {
+                    process_elevenlabs_line(
+                        remaining,
+                        &mut aligner,
+                        span_start,
+                        piece_offset,
+                        &mut piece_duration,
+                        &mut total_size,
+                        &mut lead,
+                        job,
+                        first_tx,
+                    )?;
+                }
             }
             let tail_words = aligner
                 .end()
@@ -1980,9 +2140,11 @@ async fn run_cloud_synthesis(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_owned();
-            let pcm_rate = parse_pcm_rate(&content_type);
+            let pcm_format = parse_pcm_format(&content_type)
+                .map_err(|()| SpeechError::Synthesis(provider, "unavailable"))?;
             let mut stream = response.bytes_stream();
             let mut pcm_seconds = piece_offset;
+            let mut pcm_pending: Vec<u8> = Vec::new();
             while let Some(next) = tokio::time::timeout(SYNTHESIS_STALL_TIMEOUT, stream.next())
                 .await
                 .map_err(|_| SpeechError::Synthesis(provider, "unavailable"))?
@@ -1995,18 +2157,21 @@ async fn run_cloud_synthesis(
                 if total_size > MAX_SYNTHESIS_BYTES {
                     return Err(SpeechError::Synthesis(provider, "unavailable"));
                 }
-                if let Some(rate) = pcm_rate {
-                    let samples: Vec<i16> = chunk
-                        .chunks_exact(2)
-                        .map(|c| i16::from_le_bytes([c[0], c[1]]))
-                        .collect();
-                    let levels = speech_levels(
-                        &samples,
-                        rate,
-                        pcm_seconds + MP3_ENCODER_DELAY_SAMPLES / rate as f64,
-                    );
-                    pcm_seconds += samples.len() as f64 / rate as f64;
-                    emit_levels(levels, &mut lead, job);
+                if let Some((rate, channels)) = pcm_format {
+                    pcm_pending.extend_from_slice(&chunk);
+                    let frame_bytes = (channels as usize) * 2;
+                    let whole = pcm_pending.len() - (pcm_pending.len() % frame_bytes);
+                    if whole > 0 {
+                        let samples = decode_mono_pcm16(&pcm_pending[..whole], channels);
+                        pcm_pending.drain(..whole);
+                        let levels = speech_levels(
+                            &samples,
+                            rate,
+                            pcm_seconds + MP3_ENCODER_DELAY_SAMPLES / rate as f64,
+                        );
+                        pcm_seconds += samples.len() as f64 / rate as f64;
+                        emit_levels(levels, &mut lead, job);
+                    }
                 }
                 piece_duration.push(&chunk);
                 emit_chunk(chunk.to_vec(), &mut lead, job, first_tx);
@@ -2021,19 +2186,139 @@ async fn run_cloud_synthesis(
     Ok(())
 }
 
-fn parse_pcm_rate(content_type: &str) -> Option<u32> {
-    let lower = content_type.to_ascii_lowercase();
-    if !(lower.starts_with("audio/pcm") || lower.starts_with("audio/l16")) {
-        return None;
+/// Parses an `audio/pcm` or `audio/l16` content-type header's `rate` and `channels`.
+/// Returns `Ok(None)` for non-PCM responses (e.g. `audio/mpeg`), `Ok(Some((rate, channels)))`
+/// for valid encodable PCM, and `Err(())` for invalid `rate=` / `channels=` parameters.
+fn parse_pcm_format(content_type: &str) -> Result<Option<(u32, u32)>, ()> {
+    let lower = content_type.trim().to_ascii_lowercase();
+    let media = lower.split(';').next().unwrap_or("").trim();
+    if media != "audio/pcm" && media != "audio/l16" {
+        return Ok(None);
     }
+    let mut rate = 24_000u32;
+    let mut channels = 1u32;
     for part in lower.split(';').skip(1) {
         if let Some((k, v)) = part.trim().split_once('=') {
-            if k.trim() == "rate" {
-                return v.trim().parse::<u32>().ok().filter(|&r| r > 0);
+            match k.trim() {
+                "rate" => {
+                    rate = v.trim().parse::<u32>().map_err(|_| ())?;
+                }
+                "channels" => {
+                    channels = v.trim().parse::<u32>().map_err(|_| ())?;
+                }
+                _ => {}
             }
         }
     }
-    Some(24_000)
+    if !MP3_SAMPLE_RATES.contains(&rate) || (channels != 1 && channels != 2) {
+        return Err(());
+    }
+    Ok(Some((rate, channels)))
+}
+
+fn decode_mono_pcm16(bytes: &[u8], channels: u32) -> Vec<i16> {
+    if channels <= 1 {
+        bytes
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect()
+    } else {
+        bytes
+            .chunks_exact(4)
+            .map(|c| {
+                let left = i16::from_le_bytes([c[0], c[1]]) as i32;
+                let right = i16::from_le_bytes([c[2], c[3]]) as i32;
+                ((left + right) / 2) as i16
+            })
+            .collect()
+    }
+}
+
+fn expand_home_path(raw: &str) -> PathBuf {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    if raw == "~" {
+        if let Some(h) = home {
+            return PathBuf::from(h);
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        if let Some(h) = home {
+            return PathBuf::from(h).join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn resolve_link_root(raw_path: &str) -> Option<PathBuf> {
+    let resolve = |candidate: &str| {
+        let expanded = expand_home_path(candidate);
+        let abs = if expanded.is_absolute() {
+            expanded
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&expanded))
+                .unwrap_or(expanded)
+        };
+        std::fs::canonicalize(&abs).ok()
+    };
+    if let Some(canon) = resolve(raw_path) {
+        return Some(canon);
+    }
+    let trimmed = raw_path.trim();
+    if trimmed != raw_path {
+        return resolve(trimmed);
+    }
+    None
+}
+
+fn match_local_model_filename(name: &str) -> Option<&'static str> {
+    let lower = name.to_lowercase();
+    // Pick the longest (most specific) hint/ID match so `qwen3-tts-1.7b-base`
+    // is never shadowed by `qwen3-tts-1.7b`.
+    let mut best: Option<(usize, &'static str)> = None;
+    for def in LOCAL_SYNTHESIS_MODELS {
+        for key in [def.filename_hint, def.id] {
+            if lower.contains(key) && best.is_none_or(|(len, _)| key.len() > len) {
+                best = Some((key.len(), def.id));
+            }
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+fn scan_local_link_candidates(raw_path: &str) -> Vec<(&'static str, String)> {
+    let Some(root) = resolve_link_root(raw_path) else {
+        return Vec::new();
+    };
+    let mut matched: Vec<(&'static str, String)> = Vec::new();
+    let mut seen_models: HashSet<&'static str> = HashSet::new();
+    let mut pending: Vec<(PathBuf, usize)> = vec![(root, LINK_SEARCH_DEPTH)];
+    let mut visited = 0usize;
+    while let Some((entry, depth)) = pending.pop() {
+        if visited >= LINK_SEARCH_ENTRIES {
+            break;
+        }
+        visited += 1;
+        let Ok(meta) = std::fs::metadata(&entry) else {
+            continue;
+        };
+        if meta.is_file() {
+            let canon = std::fs::canonicalize(&entry).unwrap_or(entry);
+            if let Some(name) = canon.file_name().and_then(|n| n.to_str()) {
+                if let Some(model_id) = match_local_model_filename(name) {
+                    if seen_models.insert(model_id) {
+                        matched.push((model_id, canon.to_string_lossy().into_owned()));
+                    }
+                }
+            }
+        } else if meta.is_dir() && depth > 0 {
+            if let Ok(entries) = std::fs::read_dir(&entry) {
+                for child in entries.flatten() {
+                    pending.push((child.path(), depth - 1));
+                }
+            }
+        }
+    }
+    matched
 }
 
 #[derive(Deserialize)]

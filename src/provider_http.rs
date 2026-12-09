@@ -9,7 +9,7 @@ use crate::{
 };
 use axum::{
     body::{Body, Bytes},
-    extract::{rejection::JsonRejection, DefaultBodyLimit, Path, Query, State},
+    extract::{rejection::JsonRejection, DefaultBodyLimit, Path, Query, RawQuery, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -17,7 +17,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub fn routes() -> Router<Arc<AppState>> {
@@ -101,10 +101,14 @@ pub fn public_routes() -> Router<Arc<AppState>> {
 }
 
 fn can_read_filesystem(state: &AppState, headers: &HeaderMap) -> bool {
-    // When mounted behind `require_session`, every request has a principal;
-    // direct unit-test routers without credentials default to full visibility.
     crate::access_http::principal(state, headers)
-        .map_or(true, |session| session.has("filesystem:read"))
+        .is_ok_and(|session| session.has("filesystem:read"))
+}
+
+fn first_query_param(raw_query: Option<&str>, key: &str) -> Option<String> {
+    url::form_urlencoded::parse(raw_query.unwrap_or("").as_bytes())
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
 }
 
 fn strip_dictation_host_paths(mut value: Value, can_read_fs: bool) -> Value {
@@ -359,7 +363,11 @@ async fn link_synthesis_models(
     h: HeaderMap,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    let result = parse_json(body).and_then(|input| s.voice.link_synthesis_local(&input));
+    let result = async {
+        let input = parse_json(body)?;
+        s.voice.link_synthesis_local(&input).await
+    }
+    .await;
     response(&h, result)
 }
 
@@ -376,16 +384,15 @@ async fn remove_synthesis_model(
 
 async fn synthesis_audio(
     State(s): State<Arc<AppState>>,
-    Query(query): Query<HashMap<String, String>>,
+    RawQuery(raw_query): RawQuery,
 ) -> Response {
-    let Some(token) = query.get("token").map(String::as_str) else {
+    let Some(token) = first_query_param(raw_query.as_deref(), "token") else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let at = query
-        .get("at")
+    let at = first_query_param(raw_query.as_deref(), "at")
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v >= 0.0);
-    let Some(stream) = s.voice.read_synthesis_audio(token, at) else {
+    let Some(stream) = s.voice.read_synthesis_audio(&token, at) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     Response::builder()
@@ -438,17 +445,11 @@ async fn openrouter_sign_in_status(
 
 async fn openrouter_callback(
     State(s): State<Arc<AppState>>,
-    Query(query): Query<HashMap<String, String>>,
+    RawQuery(raw_query): RawQuery,
 ) -> Response {
-    let state = query
-        .get("state")
-        .map(String::as_str)
-        .filter(|v| !v.is_empty());
-    let code = query
-        .get("code")
-        .map(String::as_str)
-        .filter(|v| !v.is_empty());
-    let outcome = match (state, code) {
+    let state = first_query_param(raw_query.as_deref(), "state").filter(|v| !v.is_empty());
+    let code = first_query_param(raw_query.as_deref(), "code").filter(|v| !v.is_empty());
+    let outcome = match (state.as_deref(), code.as_deref()) {
         (Some(state), Some(code)) => Some(s.voice.finish_openrouter_callback(state, code).await),
         _ => None,
     };
