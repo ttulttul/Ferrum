@@ -385,6 +385,9 @@ impl Settings {
                 safe["enablePreviewTunnel"] = json!(false);
                 safe["enableAgentBrowserAccess"] = json!(false);
                 safe["defaultRuntimeMode"] = json!("approval-required");
+                safe["providerDisplayNamesMigrated"] = json!(true);
+                safe["sidebarAutoSettleAfterDays"] = Value::Null;
+                safe["sidebarAutoSettleOnMerge"] = json!(false);
                 mutations::normalize(&mut safe);
                 return Ok(Loaded {
                     raw: Value::Null,

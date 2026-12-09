@@ -46,7 +46,9 @@ fn terminal_status(status: &str) -> &'static str {
 fn refusal_code(refusal: &Refusal) -> Option<(&'static str, String)> {
     match refusal {
         Refusal::Failure(code, message) => Some((code, message.clone())),
-        Refusal::Text(message) => Some(("orchestration_error", message.clone())),
+        Refusal::Text(message) | Refusal::Tagged(_, message) => {
+            Some(("orchestration_error", message.clone()))
+        }
         Refusal::Rpc(_, message) => Some(("orchestration_error", message.clone())),
     }
 }

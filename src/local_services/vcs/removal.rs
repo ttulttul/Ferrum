@@ -1,6 +1,4 @@
-#[cfg(any(windows, test))]
-use super::read;
-use super::{checked, checked_output, failure_context, lexical_path, run, Reply};
+use super::{checked, checked_output, failure_context, lexical_path, read, run, Reply};
 use serde_json::{json, Value};
 use std::{
     fs, io,
@@ -94,11 +92,9 @@ impl Drop for AnnexLink {
     }
 }
 
-// Older Git for Windows recurses through directory junctions. Verify Git's
-// ownership, lock, submodule and dirty-state checks before using remove_dir_all,
-// which unlinks reparse points. Tests also exercise the checks on Unix.
-#[cfg(any(windows, test))]
-async fn delete_windows_worktree(cwd: &str, target: &Path, force: bool) -> Result<(), Value> {
+// Verify Git's ownership, lock, submodule and dirty-state checks before removing
+// a linked worktree, matching `worktreeRemoval.ts`.
+async fn delete_linked_worktree(cwd: &str, target: &Path, force: bool) -> Result<(), Value> {
     let path = target.to_string_lossy();
     let file = target.join(".git");
     let not_linked = || refusal(cwd, format!("'{path}' is not a working tree"));
@@ -228,9 +224,8 @@ pub(super) async fn remove(cwd: &str, path: &str, force: bool) -> Reply {
     if force {
         args.push("--force");
     }
-    #[cfg(windows)]
     if target.join(".git").is_file() {
-        delete_windows_worktree(cwd, &target, force).await?;
+        delete_linked_worktree(cwd, &target, force).await?;
         args = vec!["worktree", "remove", "--force", "--force"];
     }
     args.extend(["--", &path]);
@@ -298,14 +293,14 @@ mod tests {
             .await
             .is_some());
         assert!(
-            delete_windows_worktree(foreign.to_str().unwrap(), &target, true)
+            delete_linked_worktree(foreign.to_str().unwrap(), &target, true)
                 .await
                 .is_err()
         );
         read(cwd, &["worktree", "lock", "--reason", "fixture", path])
             .await
             .unwrap();
-        assert!(delete_windows_worktree(cwd, &target, true)
+        assert!(delete_linked_worktree(cwd, &target, true)
             .await
             .unwrap_err()["detail"]
             .as_str()
@@ -319,7 +314,7 @@ mod tests {
         )
         .join("modules");
         fs::create_dir(&modules).unwrap();
-        assert!(delete_windows_worktree(cwd, &target, false)
+        assert!(delete_linked_worktree(cwd, &target, false)
             .await
             .unwrap_err()["detail"]
             .as_str()
@@ -330,7 +325,7 @@ mod tests {
         read(path, &["config", "status.showUntrackedFiles", "no"])
             .await
             .unwrap();
-        assert!(delete_windows_worktree(cwd, &target, false).await.is_err());
+        assert!(delete_linked_worktree(cwd, &target, false).await.is_err());
         assert_eq!(fs::read(target.join("new")).unwrap(), b"retain");
         let outside = temp.path().join("outside");
         fs::create_dir(&outside).unwrap();
@@ -344,7 +339,7 @@ mod tests {
             .success());
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, target.join("junction")).unwrap();
-        delete_windows_worktree(cwd, &target, true).await.unwrap();
+        delete_linked_worktree(cwd, &target, true).await.unwrap();
         assert!(!target.exists());
         assert_eq!(fs::read(outside.join("keep")).unwrap(), b"external");
         assert!(foreign.join(".git").is_dir());

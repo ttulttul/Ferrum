@@ -81,6 +81,26 @@ pub(super) async fn handle<S: McpHost>(
     let sid = h.get("mcp-session-id").and_then(|v| v.to_str().ok());
     if let Some(sid) = sid {
         if !s.oauth().session_held(sid, token) {
+            if method == Method::POST {
+                let id = serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|v| v.get("id").cloned())
+                    .unwrap_or(Value::Null);
+                return (
+                    StatusCode::NOT_FOUND,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32600,
+                            "message": "Unknown or expired MCP-Session-Id; send initialize without an MCP-Session-Id header to start a new session"
+                        }
+                    })
+                    .to_string(),
+                )
+                    .into_response();
+            }
             return StatusCode::NOT_FOUND.into_response();
         }
         if method == Method::DELETE {
@@ -153,7 +173,7 @@ pub(super) async fn handle<S: McpHost>(
                         unreachable!()
                     };
                     return body(
-                        json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":json!({"_tag":"OrchestratorMcpFailure","code":code,"message":msg}).to_string()}],"isError":true}}),
+                        json!({"jsonrpc":"2.0","id":id,"result":{"_meta":{"website.effect/toolError":{"kind":"failure","tag":"OrchestratorMcpFailure"}},"content":[{"type":"text","text":json!({"_tag":"OrchestratorMcpFailure","code":code,"message":msg}).to_string()}],"isError":true}}),
                     );
                 }
             }
@@ -192,8 +212,11 @@ pub(super) async fn handle<S: McpHost>(
                 Err(super::tools::Refusal::Text(message)) => {
                     json!({"content":[{"type":"text","text":message}],"isError":true})
                 }
+                Err(super::tools::Refusal::Tagged(tag, message)) => {
+                    json!({"_meta":{"website.effect/toolError":{"kind":"failure","tag":tag}},"content":[{"type":"text","text":message}],"isError":true})
+                }
                 Err(super::tools::Refusal::Failure(_, msg)) if super::tools::text_errors(name) => {
-                    json!({"content":[{"type":"text","text":msg}],"isError":true})
+                    json!({"_meta":{"website.effect/toolError":{"kind":"failure","tag":"OrchestratorMcpFailure"}},"content":[{"type":"text","text":msg}],"isError":true})
                 }
                 Err(super::tools::Refusal::Failure(code, msg)) => {
                     let tag = if matches!(name, "t3_worktree_handoff" | "t3_worktree_status") {
@@ -201,7 +224,7 @@ pub(super) async fn handle<S: McpHost>(
                     } else {
                         "OrchestratorMcpFailure"
                     };
-                    json!({"content":[{"type":"text","text":json!({"_tag":tag,"code":code,"message":msg}).to_string()}],"isError":true})
+                    json!({"_meta":{"website.effect/toolError":{"kind":"failure","tag":tag}},"content":[{"type":"text","text":json!({"_tag":tag,"code":code,"message":msg}).to_string()}],"isError":true})
                 }
             }
         }
