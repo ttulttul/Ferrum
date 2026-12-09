@@ -1589,6 +1589,76 @@ fn environment_read<S: McpHost>(host: &S) -> Value {
         "serverVersion": descriptor["serverVersion"],
         "platform": descriptor["platform"],
         "preferences": projects::preferences(&host.settings()),
+        "machine": environment_machine(),
+    })
+}
+
+fn environment_machine() -> Value {
+    fn gigabytes(bytes: u64) -> Value {
+        let tenths = ((bytes as f64 / 1e9) * 10.0).round();
+        if tenths.is_finite() && tenths >= 0.0 && tenths % 10.0 == 0.0 {
+            json!((tenths / 10.0) as u64)
+        } else {
+            json!(tenths / 10.0)
+        }
+    }
+
+    #[cfg(feature = "native")]
+    let cpu_count = std::thread::available_parallelism().map_or(1, usize::from);
+    #[cfg(not(feature = "native"))]
+    let cpu_count = 1usize;
+
+    #[cfg(all(feature = "native", target_os = "linux"))]
+    let (memory_total_bytes, memory_available_bytes, disk_free_bytes) = {
+        let mut total = 0u64;
+        let mut available = 0u64;
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                let mut parts = line.split_whitespace();
+                match (
+                    parts.next(),
+                    parts.next().and_then(|v| v.parse::<u64>().ok()),
+                ) {
+                    (Some("MemTotal:"), Some(kib)) => total = kib.saturating_mul(1024),
+                    (Some("MemAvailable:"), Some(kib)) => available = kib.saturating_mul(1024),
+                    _ => {}
+                }
+            }
+        }
+        let disk_path = std::env::var_os("HOME")
+            .and_then(|v| std::ffi::CString::new(v.into_encoded_bytes()).ok())
+            .unwrap_or_else(|| std::ffi::CString::new("/").expect("slash has no nul"));
+        let disk_free = unsafe {
+            let mut stat: libc::statvfs = std::mem::zeroed();
+            if libc::statvfs(disk_path.as_ptr(), &mut stat) == 0 {
+                let block_size = if stat.f_frsize > 0 {
+                    stat.f_frsize as u64
+                } else {
+                    stat.f_bsize as u64
+                };
+                Some((stat.f_bavail as u64).saturating_mul(block_size))
+            } else {
+                None
+            }
+        };
+        (total, available, disk_free)
+    };
+    #[cfg(not(all(feature = "native", target_os = "linux")))]
+    let (memory_total_bytes, memory_available_bytes, disk_free_bytes): (u64, u64, Option<u64>) =
+        (0, 0, None);
+
+    json!({
+        "pressure": {
+            "memory": "none",
+            "cpu": "none",
+            "io": "none",
+            "disk": "none",
+        },
+        "cpuCount": cpu_count,
+        "cpuUsedPercent": Value::Null,
+        "memoryAvailableGb": gigabytes(memory_available_bytes),
+        "memoryTotalGb": gigabytes(memory_total_bytes),
+        "diskFreeGb": disk_free_bytes.map(gigabytes).unwrap_or(Value::Null),
     })
 }
 

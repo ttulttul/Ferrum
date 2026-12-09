@@ -400,6 +400,16 @@ impl<'a> Attempt<'a> {
             ),
         ];
         if !provider.app_thread_id.is_empty() {
+            if !spec
+                .env
+                .iter()
+                .any(|(k, v)| k == "CLAUDE_CODE_TASK_LIST_ID" && !v.trim().is_empty())
+            {
+                extra_env.push((
+                    "CLAUDE_CODE_TASK_LIST_ID".into(),
+                    provider.app_thread_id.clone(),
+                ));
+            }
             extra_env.push(("T3CODE_THREAD_ID".into(), provider.app_thread_id.clone()));
         }
         // What the CLI is launched with, but for its session: a turn launched

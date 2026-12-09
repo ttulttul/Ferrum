@@ -215,16 +215,21 @@ pub(super) async fn handle<S: McpHost>(
                 Err(super::tools::Refusal::Tagged(tag, message)) => {
                     json!({"_meta":{"website.effect/toolError":{"kind":"failure","tag":tag}},"content":[{"type":"text","text":message}],"isError":true})
                 }
-                Err(super::tools::Refusal::Failure(_, msg)) if super::tools::text_errors(name) => {
-                    json!({"_meta":{"website.effect/toolError":{"kind":"failure","tag":"OrchestratorMcpFailure"}},"content":[{"type":"text","text":msg}],"isError":true})
-                }
                 Err(super::tools::Refusal::Failure(code, msg)) => {
-                    let tag = if matches!(name, "t3_worktree_handoff" | "t3_worktree_status") {
-                        "WorktreeMcpFailure"
+                    #[cfg(feature = "native")]
+                    if let Some(scope) = &caller.granted.thread {
+                        crate::feedback::note_tool_failure(&scope.thread_id, name, code);
+                    }
+                    if super::tools::text_errors(name) {
+                        json!({"_meta":{"website.effect/toolError":{"kind":"failure","tag":"OrchestratorMcpFailure"}},"content":[{"type":"text","text":msg}],"isError":true})
                     } else {
-                        "OrchestratorMcpFailure"
-                    };
-                    json!({"_meta":{"website.effect/toolError":{"kind":"failure","tag":tag}},"content":[{"type":"text","text":json!({"_tag":tag,"code":code,"message":msg}).to_string()}],"isError":true})
+                        let tag = if matches!(name, "t3_worktree_handoff" | "t3_worktree_status") {
+                            "WorktreeMcpFailure"
+                        } else {
+                            "OrchestratorMcpFailure"
+                        };
+                        json!({"_meta":{"website.effect/toolError":{"kind":"failure","tag":tag}},"content":[{"type":"text","text":json!({"_tag":tag,"code":code,"message":msg}).to_string()}],"isError":true})
+                    }
                 }
             }
         }

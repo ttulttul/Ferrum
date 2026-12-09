@@ -25,19 +25,27 @@ pub(crate) const PAGE_POLICY: Policy = Policy {
     max_user_turns: Some(10),
     max_items: 75,
     max_turn_items: 500,
-    max_raw_turns: MAX_RAW_TURNS,
+    max_raw_turns: 150,
     max_encoded_bytes: 1_048_576,
     trim_unmatched_turn: true,
 };
-/// `OLDER_THREAD_USER_TURN_LIMIT` and `OLDER_THREAD_HISTORY_PAGE_POLICY`.
+/// `OLDER_THREAD_USER_TURN_LIMIT`: older pages allow forty user turns.
 const OLDER_USER_TURN_LIMIT: usize = 40;
-const MAX_RAW_TURNS: usize = 150;
 const OLDER_PAGE_POLICY: Policy = Policy {
     max_user_turns: Some(OLDER_USER_TURN_LIMIT),
     max_items: 150,
     max_turn_items: 1_000,
     max_raw_turns: 300,
     max_encoded_bytes: 2 * 1_048_576,
+    trim_unmatched_turn: false,
+};
+/// `THREAD_HISTORY_JUMP_PAGE_POLICY`: a page jumping back to `throughEntryId`.
+const JUMP_PAGE_POLICY: Policy = Policy {
+    max_user_turns: None,
+    max_items: 4_000,
+    max_turn_items: 4_000,
+    max_raw_turns: usize::MAX,
+    max_encoded_bytes: 8 * 1_048_576,
     trim_unmatched_turn: false,
 };
 const CURSOR_MAX_LENGTH: usize = 4_096;
@@ -207,8 +215,8 @@ fn select_older(
             raw_turns += 1;
         }
     }
-    // Inside a turn longer than a cold-open window, no selected row starts a user turn; the
-    // snapshot query uses `max_items` there, so cold-open selection trims to match.
+    // Inside a turn longer than a cold-open window, no selected row starts a user turn.
+    // The snapshot query uses `max_items` there, so cold-open selection trims to match.
     if user_turns == 0 && policy.trim_unmatched_turn {
         selected.truncate(policy.max_items);
     }
@@ -341,7 +349,7 @@ pub(crate) enum WorkMode {
 }
 
 /// `olderHistoryPagePolicy`: older pages use `OLDER_PAGE_POLICY`, and a targeted page
-/// takes the jump policy (`THREAD_HISTORY_JUMP_PAGE_POLICY`) to reach its entry.
+/// uses `JUMP_PAGE_POLICY` so it reaches its entry.
 fn older_policy(rows: &[Value], cursor: &Cursor, through_entry_id: Option<&str>) -> Policy {
     let policy = OLDER_PAGE_POLICY;
     let Some(target) = through_entry_id else {
@@ -366,11 +374,7 @@ fn older_policy(rows: &[Value], cursor: &Cursor, through_entry_id: Option<&str>)
     let extra = usize::from(!is_user_turn(item(&rows[index])));
     Policy {
         max_user_turns: Some(turns + extra),
-        max_items: 4_000,
-        max_turn_items: 4_000,
-        max_raw_turns: usize::MAX,
-        max_encoded_bytes: 8 * 1_048_576,
-        trim_unmatched_turn: false,
+        ..JUMP_PAGE_POLICY
     }
 }
 
@@ -788,8 +792,8 @@ fn snapshot_read_with(
         None
     } else if user_turns.len() >= limit {
         Some(user_turns[user_turns.len() - limit])
-    } else if anchors.len() >= MAX_RAW_TURNS + 2 {
-        Some(anchors[anchors.len() - (MAX_RAW_TURNS + 2)])
+    } else if anchors.len() >= PAGE_POLICY.max_raw_turns + 2 {
+        Some(anchors[anchors.len() - (PAGE_POLICY.max_raw_turns + 2)])
     } else {
         None
     };
@@ -1339,8 +1343,8 @@ pub(crate) fn window_anchors(inputs: &[Value], window: Window) -> (Option<&Value
     let anchors: Vec<usize> = (0..items.len()).filter(|&i| starts[i]).collect();
     let boundary = if user_turns.len() >= limit {
         Some(user_turns[user_turns.len() - limit])
-    } else if anchors.len() >= MAX_RAW_TURNS + 2 {
-        Some(anchors[anchors.len() - (MAX_RAW_TURNS + 2)])
+    } else if anchors.len() >= PAGE_POLICY.max_raw_turns + 2 {
+        Some(anchors[anchors.len() - (PAGE_POLICY.max_raw_turns + 2)])
     } else {
         None
     };

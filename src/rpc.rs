@@ -1,6 +1,9 @@
-pub(crate) use crate::rpc_protocol::SOCKET_FRAME_PARTS_QUERY_PARAM;
 use crate::rpc_protocol::{
     js_template_string, request_key, split_socket_frame, Reply, SOCKET_FRAME_PART_BYTES,
+};
+pub(crate) use crate::rpc_protocol::{
+    parse_socket_ack_window, MAX_SOCKET_ACK_WINDOW, SOCKET_ACK_WINDOW_QUERY_PARAM,
+    SOCKET_FRAME_PARTS_QUERY_PARAM,
 };
 use crate::runtime::Runtime;
 use crate::subscription::{scheduled_public_task, thread_projection_error};
@@ -98,27 +101,11 @@ fn triage_seed_prompt(context_file: &str) -> String {
     )
 }
 
-pub(crate) const SOCKET_ACK_WINDOW_QUERY_PARAM: &str = "ackWindow";
-pub(crate) const MAX_SOCKET_ACK_WINDOW: usize = 4;
-
-pub(crate) fn parse_socket_ack_window(value: Option<&str>) -> usize {
-    let Some(value) = value else {
-        return 1;
-    };
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return 1;
-    }
-    value
-        .parse::<usize>()
-        .unwrap_or(1)
-        .clamp(1, MAX_SOCKET_ACK_WINDOW)
-}
-
 struct PendingCall {
     interrupt: oneshot::Sender<()>,
     window: Arc<Semaphore>,
     capacity: usize,
-    ack_release: usize,
+    ack_credit: usize,
 }
 
 pub async fn session(
@@ -159,10 +146,13 @@ pub async fn session(
                 match request["_tag"].as_str() {
                     Some("Ping") => json!({"_tag":"Pong"}),
                     Some("Ack") => {
-                        if let Some(call) = request_key(&request["requestId"]).and_then(|key|pending.get(&key)) {
-                            let available = call.window.available_permits();
-                            let release = call.ack_release.min(call.capacity.saturating_sub(available));
-                            if release > 0 { call.window.add_permits(release); }
+                        if let Some(call) = request_key(&request["requestId"]).and_then(|key| pending.get(&key)) {
+                            let credit = call
+                                .ack_credit
+                                .min(call.capacity.saturating_sub(call.window.available_permits()));
+                            if credit > 0 {
+                                call.window.add_permits(credit);
+                            }
                         }
                         continue
                     }
@@ -182,19 +172,28 @@ pub async fn session(
                         };
                         if pending.contains_key(&key) { continue; }
                         let method = request["tag"].as_str().unwrap_or("undefined").to_owned();
-                        let byte_windowed = matches!(method.as_str(), "terminal.observe" | "terminal.attach");
-                        let count_windowed = matches!(
-                            method.as_str(),
+                        let (capacity, ack_credit) = match method.as_str() {
+                            // Byte-windowed terminal streams stay 1-for-1 on Ack.
+                            "terminal.observe" | "terminal.attach" => (8, 1),
                             "orchestration.subscribeThread"
-                                | "peerLinks.subscribeThread"
-                                | "orchestration.subscribeShell"
-                                | "subscribeServerConfig"
-                        ) || (!byte_windowed && ack_window > 1);
-                        let capacity = if byte_windowed || count_windowed { 8 } else { 1 };
-                        let ack_release = if count_windowed { ack_window } else { 1 };
-                        let window=Arc::new(Semaphore::new(capacity));
+                            | "peerLinks.subscribeThread"
+                            | "orchestration.subscribeShell"
+                            | "subscribeServerConfig" => (8, ack_window),
+                            // With windowed Acks negotiated, count-window every stream so batched Acks never stall.
+                            _ if ack_window > 1 => (8, ack_window),
+                            _ => (1, 1),
+                        };
+                        let window = Arc::new(Semaphore::new(capacity));
                         let (interrupt, rx) = oneshot::channel();
-                        pending.insert(key.clone(), PendingCall{interrupt,window:window.clone(),capacity,ack_release});
+                        pending.insert(
+                            key.clone(),
+                            PendingCall {
+                                interrupt,
+                                window: window.clone(),
+                                capacity,
+                                ack_credit,
+                            },
+                        );
                         let state = state.clone();
                         let principal=principal.clone();
                         let chunks=chunks.clone();

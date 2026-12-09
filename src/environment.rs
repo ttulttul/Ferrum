@@ -72,6 +72,7 @@ pub fn descriptor_with_link_routes(
     capability!("projectProviderInstanceOverrides", true);
     capability!("threadSnooze", true);
     capability!("threadForceStop", true);
+    capability!("hostPressure", true);
     capability!("environmentThemes", true);
     capability!("usageLimitSources", true);
     capability!("providerWorkspaceSnapshotsOnDemand", true);
@@ -88,6 +89,7 @@ pub fn descriptor_with_link_routes(
     capability!("threadPullRequestLinking", true);
     capability!("serverResolvedCommandContext", true);
     capability!("threadStop", true);
+    capability!("threadWorkspaceMoves", true);
     capability!("localServerStop", true);
     // The native server's `/api/preview/tunnel` honours `enablePreviewTunnel`
     // (#39415); the control plane has no tunnel.
@@ -109,10 +111,7 @@ pub fn descriptor_with_link_routes(
     capability!("environmentIcon", true);
     capability!("environmentName", true);
     capability!("hostPressure", true);
-    capability!("htmlPreviewTheme", true);
-    capability!("threadImport", true);
     capability!("threadWorkspaceMoves", true);
-    capability!("wsAckWindow", 4);
     capability!("commandOutputStreaming", true);
     capability!("serverBrowser", true);
     capability!("peerLinks", true);
@@ -123,6 +122,7 @@ pub fn descriptor_with_link_routes(
         capability!("linkThreadStream", true);
         capability!("linkClientPairing", true);
         capability!("linkPairingForLink", true);
+        capability!("threadImport", true);
     }
     capability!("mcpApprovalCodes", true);
     capability!("peerLinkPairingCodes", true);
@@ -135,6 +135,7 @@ pub fn descriptor_with_link_routes(
     capability!("cloudVoiceTranscription", true);
     capability!("shellThreadFamilies", true);
     capability!("shellOlderSettled", true);
+    capability!("htmlPreviewTheme", true);
     // Served by the native server's `src/feedback.rs`, which honours the
     // `agentFeedback` setting (#35871); the control plane has no feedback.
     if link_routes {
@@ -147,6 +148,7 @@ pub fn descriptor_with_link_routes(
     if link_routes {
         capability!("issueTrackerAccounts", true);
     }
+    capability!("wsAckWindow", 4);
     json!({"environmentId":environment_id,"label":label,"platform":platform,"serverVersion":"0.1.15","orchestrationProtocolVersion":2,"databaseMigration":DATABASE_MIGRATION,"capabilities":capabilities})
 }
 

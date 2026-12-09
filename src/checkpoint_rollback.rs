@@ -81,6 +81,66 @@ fn turns_to_drop(thread: &crate::Thread, target: u64, native_thread: &str) -> u3
         .count() as u32
 }
 
+/// The native turn id of the target run on the thread's current Codex thread (`keptNativeTurnId`).
+fn codex_target_turn_id(
+    thread: &crate::Thread,
+    target: u64,
+    native_thread: &str,
+) -> Option<String> {
+    let run = thread
+        .runs
+        .get(usize::try_from(target).ok()?.checked_sub(1)?)?;
+    let record = thread.provider.runs.get(&run.id)?;
+    if record
+        .native_thread_id
+        .as_deref()
+        .is_some_and(|id| id != native_thread)
+    {
+        return None;
+    }
+    record
+        .native_turn_ref
+        .as_ref()
+        .and_then(|reference| reference["nativeId"].as_str())
+        .or(record.native_turn_id.as_deref())
+        .map(str::to_owned)
+}
+
+/// The native turn ids of the rolled-back Codex turns (`nativeTurnIds`).
+fn codex_later_turn_ids(
+    thread: &crate::Thread,
+    target: u64,
+    native_thread: &str,
+) -> Vec<Option<String>> {
+    thread
+        .runs
+        .iter()
+        .enumerate()
+        .filter(|(index, run)| {
+            *index as u64 + 1 > target
+                && matches!(
+                    run.status.as_str(),
+                    "completed" | "interrupted" | "failed" | "cancelled"
+                )
+        })
+        .filter_map(|(_, run)| thread.provider.runs.get(&run.id))
+        .filter(|record| {
+            record
+                .native_thread_id
+                .as_deref()
+                .is_none_or(|id| id == native_thread)
+        })
+        .filter_map(|record| {
+            record
+                .native_turn_ref
+                .as_ref()
+                .and_then(|reference| reference["nativeId"].as_str())
+                .or(record.native_turn_id.as_deref())
+                .map(|id| Some(id.to_owned()))
+        })
+        .collect()
+}
+
 /// The native turn an OpenCode conversation is cut before (`openCodeBoundaryAfterProviderTurn`):
 /// the first run after the target, on the thread's current native session, whose turn has a
 /// native ref.
@@ -242,6 +302,8 @@ async fn rewind_provider(
         let rewind = match provider.driver.as_str() {
             crate::workspace::provider::CODEX => crate::workspace::ProviderRewind {
                 turns: turns_to_drop(thread, effect.target, &native),
+                target_ref: codex_target_turn_id(thread, effect.target, &native),
+                later: codex_later_turn_ids(thread, effect.target, &native),
                 ..Default::default()
             },
             crate::workspace::provider::OPENCODE if runs_to_roll_back(thread, effect.target) => {

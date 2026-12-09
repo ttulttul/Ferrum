@@ -248,6 +248,17 @@ pub struct CheckpointRecord {
     /// A later rollback undid the turn it was taken after (`status: "stale"`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+    /// A baseline materialized before a run (`runId: null`, `appRunOrdinal: null`),
+    /// including an intermediate baseline (`ordinalWithinScope > 0`) when earlier runs
+    /// captured no checkpoint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub baseline: bool,
+}
+
+impl CheckpointRecord {
+    pub(crate) fn is_baseline(&self) -> bool {
+        self.baseline || self.turn_count == 0
+    }
 }
 /// A provider thread's conversation head after a rollback (see
 /// [`Event::ConversationRolledBack`]).
