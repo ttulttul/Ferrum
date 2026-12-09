@@ -746,6 +746,37 @@ impl Thread {
                 }
                 let after = steer[LINK_CARD_POSITION].as_u64().unwrap_or(0);
                 steers.push((index, after, item));
+                if let Some(notice_at) = steer["unreadNoticeAt"].as_u64() {
+                    let run_id_str = steer["runId"].as_str().unwrap_or_default();
+                    let notice_iso = iso(notice_at);
+                    let notice = json!({
+                        "id": format!(
+                            "turn-item:run:{}:signal:{}",
+                            uri_component(run_id_str),
+                            uri_component(&format!("unread-steer:{}", message.id))
+                        ),
+                        "threadId": self.id,
+                        "runId": steer["runId"],
+                        "nodeId": steer["nodeId"],
+                        "providerThreadId": steer["providerThreadId"],
+                        "providerTurnId": steer["providerTurnId"],
+                        "nativeItemRef": null,
+                        "parentItemId": null,
+                        "ordinal": 0,
+                        "status": "completed",
+                        "title": "Steer delivery not confirmed",
+                        "startedAt": notice_iso,
+                        "completedAt": notice_iso,
+                        "updatedAt": notice_iso,
+                        "type": "system_notice",
+                        "message": format!(
+                            "The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: \"{}\"",
+                            message.content
+                        ),
+                    });
+                    let notice_after = steer["unreadNoticeAfter"].as_u64().unwrap_or(u64::MAX);
+                    steers.push((index, notice_after, notice));
+                }
                 continue;
             }
             let run = self.run_of(&message.id);
@@ -1317,9 +1348,13 @@ impl Thread {
                     "threadId":self.id,
                     "scopeId":scope_id,
                     "runId":if is_baseline { None } else { run_ids(checkpoint.turn_count).map(|(id, _)| id) },
-                    "nodeId":node_of(if is_baseline { checkpoint.turn_count + 1 } else { checkpoint.turn_count }),
-                    "parentCheckpointId":position.checked_sub(1)
-                        .map(|previous| checkpoint_id(&self.id, self.checkpoints[previous].turn_count)),
+                    "nodeId":if is_baseline && checkpoint.turn_count > 0 { node_of(checkpoint.turn_count + 1) } else { node_of(checkpoint.turn_count) },
+                    "parentCheckpointId":if is_baseline {
+                        None
+                    } else {
+                        position.checked_sub(1)
+                            .map(|previous| checkpoint_id(&self.id, self.checkpoints[previous].turn_count))
+                    },
                     "ordinalWithinScope":checkpoint.turn_count,
                     "appRunOrdinal":if is_baseline {Value::Null} else {json!(checkpoint.turn_count)},
                     "ref":checkpoint_ref(&checkpoint.tree, &scope_id, checkpoint.turn_count),

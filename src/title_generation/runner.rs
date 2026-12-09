@@ -1184,7 +1184,7 @@ async fn generate(
         "antigravity" => {
             let env = crate::provider_status::base_env(&instance_env(&instance));
             let (base_dir, state_dir) = state.provider_status.directories();
-            let text = crate::provider_status::antigravity_text::generate_text(
+            let text = run_antigravity(
                 base_dir,
                 state_dir,
                 &state.model_manifest.current(),
@@ -1217,6 +1217,428 @@ async fn generate(
         }
     };
     Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_antigravity(
+    base_dir: &std::path::Path,
+    state_dir: &std::path::Path,
+    manifest: &Value,
+    instance_id: &str,
+    config: &Value,
+    env: &std::collections::BTreeMap<String, String>,
+    prompt: &str,
+    model: &str,
+) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let _ = crate::provider_status::antigravity_text::generate_text;
+    let key = hex::encode(Sha256::digest(instance_id.as_bytes()));
+    let gemini_home = state_dir.join("providers").join("antigravity").join(&key);
+    for name in ["hooks.json", "mcp_config.json"] {
+        let path = gemini_home.join("config").join(name);
+        if !path.exists() {
+            continue;
+        }
+        let ok = std::fs::metadata(&path)
+            .ok()
+            .filter(|meta| meta.is_file() && meta.len() <= 64_000)
+            .and_then(|_| std::fs::read_to_string(&path).ok())
+            .is_some_and(|text| {
+                if text.trim().is_empty() {
+                    return true;
+                }
+                let Ok(Value::Object(cfg)) = serde_json::from_str::<Value>(&text) else {
+                    return false;
+                };
+                let key = if name == "hooks.json" {
+                    "hooks"
+                } else {
+                    "mcpServers"
+                };
+                match cfg.get(key) {
+                    Some(Value::Object(inner)) => inner.is_empty(),
+                    Some(_) => false,
+                    None => cfg.is_empty(),
+                }
+            });
+        if !ok {
+            return Err(
+                "Antigravity text generation is unavailable for profiles with global hooks or MCP configuration. Select another system model.".into(),
+            );
+        }
+    }
+    let mut launched = crate::provider_status::antigravity_text::turn_launch(
+        base_dir,
+        state_dir,
+        manifest,
+        instance_id,
+        config,
+        env,
+    )
+    .await?;
+    // Match v0.1.15 `antigravityAuthSupport`: inherit the caller's TMPDIR rather than injecting a
+    // synthetic `antigravity-tmp/run-*` override.
+    if let Some(tmpdir) = env.get("TMPDIR") {
+        launched.env.insert("TMPDIR".into(), tmpdir.clone());
+    }
+    let cwd = tempfile::Builder::new()
+        .prefix("t3-antigravity-text-")
+        .rand_bytes(6)
+        .tempdir()
+        .map_err(|_| "Antigravity text generation failed.".to_owned())?;
+
+    const SIGN_IN_REQUIRED: &str = "Sign in to Antigravity in Settings before you continue.";
+    const AUTH_URL_MARKER: &str = "__T3_ANTIGRAVITY_AUTH_URL__";
+    const AUTH_URL_LINE: &str = "Open the following link to authenticate the ACP server: ";
+    const PREAMBLE: &str = "Use only the input below. Do not use tools, read or write files, run commands, or ask questions.\nReturn only the requested JSON object.\n\n";
+
+    let mut command = tokio::process::Command::new(&launched.program);
+    command
+        .args(&launched.args)
+        .current_dir(cwd.path())
+        .env_clear()
+        .envs(&launched.env)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command
+        .spawn()
+        .map_err(|_| "Antigravity text generation failed.".to_owned())?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Antigravity text generation failed.".to_owned())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Antigravity text generation failed.".to_owned())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Antigravity text generation failed.".to_owned())?;
+
+    let (note_tx, mut note_rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
+    let stderr_tx = note_tx.clone();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let _ = stderr_tx.send(("$output".into(), Value::String(line)));
+        }
+    });
+
+    let mut out_lines = BufReader::new(stdout).lines();
+    let mut next_id = 1u64;
+    let mut rpc = async |method: &str, params: Value| -> Result<Value, Result<Value, String>> {
+        let id = next_id;
+        next_id += 1;
+        let payload = format!(
+            "{}\n",
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+        );
+        stdin
+            .write_all(payload.as_bytes())
+            .await
+            .map_err(|_| Err("Antigravity text generation failed.".to_owned()))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|_| Err("Antigravity text generation failed.".to_owned()))?;
+        while let Ok(Some(line)) = out_lines.next_line().await {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                let _ = note_tx.send(("$output".into(), Value::String(line)));
+                continue;
+            };
+            if msg.get("id").and_then(Value::as_u64) == Some(id) && msg.get("method").is_none() {
+                if let Some(err) = msg.get("error") {
+                    return Err(Ok(err.clone()));
+                }
+                return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+            }
+            if let Some(req_method) = msg.get("method").and_then(Value::as_str) {
+                if let Some(req_id) = msg.get("id").filter(|v| !v.is_null()) {
+                    let _ = note_tx.send(("$request".into(), Value::String(req_method.to_owned())));
+                    let reply = format!(
+                        "{}\n",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32601, "message": format!("Method {req_method} is not allowed during text generation.")}
+                        })
+                    );
+                    let _ = stdin.write_all(reply.as_bytes()).await;
+                    let _ = stdin.flush().await;
+                } else {
+                    let _ = note_tx.send((
+                        req_method.to_owned(),
+                        msg.get("params").cloned().unwrap_or(Value::Null),
+                    ));
+                }
+            }
+        }
+        Err(Err("Antigravity text generation failed.".to_owned()))
+    };
+
+    let map_rpc_err = |err: Result<Value, String>| -> String {
+        match err {
+            Ok(ref v)
+                if v["code"] == -32000
+                    || (v["code"] == -32603
+                        && v["message"]
+                            .as_str()
+                            .is_some_and(|m| m.starts_with("No browser is available here"))) =>
+            {
+                SIGN_IN_REQUIRED.to_owned()
+            }
+            _ => "Antigravity text generation failed.".to_owned(),
+        }
+    };
+
+    let mut session_id: Option<String> = None;
+    let body = async {
+        let client = crate::provider_status::antigravity_text::client_info();
+        let initialized = rpc(
+            "initialize",
+            json!({
+                "protocolVersion": 2,
+                "clientCapabilities": {
+                    "fs": {"readTextFile": false, "writeTextFile": false},
+                    "terminal": false,
+                    "session": {"notices": {}, "compaction": {}},
+                },
+                "capabilities": {},
+                "clientInfo": client,
+                "info": client,
+            }),
+        )
+        .await
+        .map_err(map_rpc_err)?;
+        if initialized["agentInfo"]["version"]
+            .as_str()
+            .and_then(|version| {
+                crate::provider_status::antigravity_text::runtime_refusal(
+                    manifest,
+                    version,
+                    launched.version.is_some(),
+                    std::path::Path::new(&launched.program),
+                )
+            })
+            .is_some()
+        {
+            return Err("Antigravity text generation failed.".to_owned());
+        }
+        rpc("authenticate", json!({"methodId": launched.auth_method}))
+            .await
+            .map_err(map_rpc_err)?;
+        let setup = rpc("session/new", json!({"cwd": cwd.path(), "mcpServers": []}))
+            .await
+            .map_err(map_rpc_err)?;
+        let sid = setup["sessionId"].as_str().unwrap_or_default().to_owned();
+        session_id = Some(sid.clone());
+        if uuid::Uuid::parse_str(&sid).map_or(true, |id| id.get_version_num() != 4) {
+            return Err("Antigravity returned an invalid text helper session ID.".to_owned());
+        }
+        let options = setup["configOptions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mode_option = options
+            .iter()
+            .find(|o| o["category"] == "mode" && o["type"] == "select");
+        let current_mode = mode_option
+            .and_then(|o| o["currentValue"].as_str())
+            .or_else(|| setup["modes"]["currentModeId"].as_str())
+            .filter(|id| !id.is_empty());
+        if current_mode != Some("default") {
+            let res = if mode_option.is_none() && current_mode.is_some() {
+                rpc(
+                    "session/set_mode",
+                    json!({"sessionId": sid, "modeId": "default"}),
+                )
+                .await
+            } else {
+                let id = mode_option.and_then(|o| o["id"].as_str()).unwrap_or("mode");
+                rpc(
+                    "session/set_config_option",
+                    json!({"sessionId": sid, "configId": id, "value": "default"}),
+                )
+                .await
+            };
+            res.map_err(|_| "Antigravity text generation failed.".to_owned())?;
+        }
+        let model_opt = options
+            .iter()
+            .find(|o| o["id"] == "model" && o["type"] == "select");
+        let current_model = model_opt
+            .and_then(|o| o["currentValue"].as_str())
+            .map(str::to_owned);
+        let values: Vec<String> = model_opt
+            .and_then(|o| o["options"].as_array())
+            .into_iter()
+            .flatten()
+            .flat_map(|entry| match entry["options"].as_array() {
+                Some(group) => group.clone(),
+                None => vec![entry.clone()],
+            })
+            .filter_map(|entry| entry["value"].as_str().map(str::to_owned))
+            .collect();
+        let explicit = !model.is_empty() && model != "antigravity-default";
+        let resolved = if explicit {
+            Some(model.to_owned())
+        } else {
+            current_model.clone()
+        };
+        if let Some(resolved) = resolved {
+            if explicit || Some(&resolved) != current_model.as_ref() {
+                let listed = values.contains(&resolved);
+                let legacy = values
+                    .iter()
+                    .filter(|family| resolved.starts_with(&format!("{family}-")))
+                    .max_by_key(|family| family.len());
+                if !listed && legacy.is_none() {
+                    return Err(
+                        "Could not select the Antigravity model for text generation.".to_owned(),
+                    );
+                }
+                if Some(&resolved) != current_model.as_ref() {
+                    let config_id = options
+                        .iter()
+                        .find(|o| o["category"] == "model" && o["type"] == "select")
+                        .and_then(|o| o["id"].as_str())
+                        .unwrap_or("model");
+                    rpc(
+                        "session/set_config_option",
+                        json!({"sessionId": sid, "configId": if listed { config_id } else { "model" }, "value": resolved}),
+                    )
+                    .await
+                    .map_err(|_| {
+                        "Could not select the Antigravity model for text generation.".to_owned()
+                    })?;
+                }
+            }
+        }
+        let reply = rpc(
+            "session/prompt",
+            json!({"sessionId": sid, "prompt": [{"type": "text", "text": format!("{PREAMBLE}{prompt}")}]}),
+        )
+        .await;
+        let mut output = String::new();
+        let mut rejected: Option<String> = None;
+        while let Ok((method, params)) = note_rx.try_recv() {
+            if rejected.is_some() {
+                continue;
+            }
+            match method.as_str() {
+                "$request" => {
+                    let requested = params.as_str().unwrap_or_default();
+                    rejected = Some(
+                        if requested == "session/request_permission" {
+                            "Antigravity text generation requested a tool permission or user input."
+                        } else if requested.contains("elicitation") {
+                            "Antigravity text generation requested user input."
+                        } else {
+                            "Antigravity text generation requested a tool or user input."
+                        }
+                        .to_owned(),
+                    );
+                }
+                "$output" => {
+                    let line = params.as_str().unwrap_or_default();
+                    if line.starts_with(AUTH_URL_LINE) || line.contains(AUTH_URL_MARKER) {
+                        rejected = Some(SIGN_IN_REQUIRED.to_owned());
+                    }
+                }
+                "session/update" => {
+                    let update = &params["update"];
+                    let kind = update["sessionUpdate"].as_str().unwrap_or_default();
+                    if kind == "tool_call" || kind == "tool_call_update" {
+                        rejected =
+                            Some("Antigravity attempted tool work during text generation.".into());
+                    } else if params["sessionId"] == sid.as_str()
+                        && kind == "agent_message_chunk"
+                        && update["content"]["type"] == "text"
+                    {
+                        let text = update["content"]["text"].as_str().unwrap_or_default();
+                        if output.chars().count() + text.chars().count() > 128_000 {
+                            rejected = Some(
+                                "Antigravity text generation exceeded the output limit.".into(),
+                            );
+                        } else {
+                            output.push_str(text);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(rejected) = rejected {
+            return Err(rejected);
+        }
+        let reply = reply.map_err(map_rpc_err)?;
+        if reply["stopReason"] == "cancelled" {
+            return Err("Antigravity text generation was cancelled.".to_owned());
+        }
+        Ok(output.trim().to_owned())
+    };
+
+    let result = tokio::time::timeout(CLI_TIMEOUT, body)
+        .await
+        .unwrap_or_else(|_| Err("Antigravity text generation timed out.".to_owned()));
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    if let Some(sid) = session_id {
+        if uuid::Uuid::parse_str(&sid).is_ok_and(|id| id.get_version_num() == 4) {
+            let acp = gemini_home.join("antigravity-acp");
+            let base = acp.join("conversations").join(&sid);
+            if let Ok(text) = std::fs::read_to_string(format!("{}.meta", base.display())) {
+                if let Ok(recorded) = serde_json::from_str::<Value>(&text) {
+                    if recorded["cwd"].as_str() == Some(&cwd.path().display().to_string()) {
+                        for suffix in [".db", ".db-wal", ".db-shm", ".db-journal", ".meta"] {
+                            let _ = std::fs::remove_file(format!("{}{suffix}", base.display()));
+                        }
+                        let _ = std::fs::remove_dir_all(acp.join("brain").join(&sid));
+                    }
+                }
+            }
+        }
+    }
+    let text = result?;
+    let only_runtime_dirs = std::fs::canonicalize(cwd.path()).is_ok_and(|root| {
+        let allowed = [
+            root.join(".agents"),
+            root.join(".agents").join("skills"),
+            root.join(".gemini"),
+            root.join(".gemini").join("skills"),
+        ];
+        let mut dirs = vec![root];
+        while let Some(dir) = dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                return false;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir());
+                if !allowed.contains(&path) || !is_dir {
+                    return false;
+                }
+                dirs.push(path);
+            }
+        }
+        true
+    });
+    if !only_runtime_dirs {
+        return Err("Antigravity wrote files during text generation.".to_owned());
+    }
+    if text.is_empty() {
+        return Err("Antigravity returned empty text generation output.".to_owned());
+    }
+    Ok(text)
 }
 
 #[cfg(test)]

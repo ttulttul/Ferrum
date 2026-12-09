@@ -144,8 +144,12 @@ pub(super) async fn handle<S: McpHost>(
             let deferred = h
                 .get("t3-tool-exposure")
                 .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v == "deferred");
-            json!({"tools":super::tools::listed(&*s, &granted, deferred, forge)})
+                .is_some_and(|v| matches!(v.trim(), "deferred" | "deferred-proxy"));
+            let direct_only = h
+                .get("t3-direct-tools")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim() == "1");
+            json!({"tools":super::tools::listed(&*s, &granted, deferred, direct_only, forge)})
         }
         "tools/call" => {
             let name = req["params"]["name"].as_str().unwrap_or("");

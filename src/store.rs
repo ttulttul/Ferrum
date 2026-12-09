@@ -954,18 +954,28 @@ impl Store {
                         message_id,
                         status,
                         untaken,
+                        unread_notice_after,
                     } = event
                     {
-                        if let Some(steer) = thread
+                        if let Some(message) = thread
                             .messages
                             .iter_mut()
                             .find(|message| &message.id == message_id)
-                            .and_then(|message| message.steer.as_mut())
                         {
-                            steer["status"] = serde_json::json!(status);
-                            steer["statusAt"] = serde_json::json!(at);
-                            if *untaken {
-                                steer["untaken"] = serde_json::json!(true);
+                            let is_notification =
+                                message.role == crate::thread_projection::NOTIFICATION_ROLE;
+                            if let Some(steer) = message.steer.as_mut() {
+                                if !is_notification {
+                                    steer["status"] = serde_json::json!(status);
+                                    steer["statusAt"] = serde_json::json!(at);
+                                }
+                                if *untaken {
+                                    steer["untaken"] = serde_json::json!(true);
+                                }
+                                if let Some(after) = unread_notice_after {
+                                    steer["unreadNoticeAt"] = serde_json::json!(at);
+                                    steer["unreadNoticeAfter"] = serde_json::json!(after);
+                                }
                             }
                         }
                     }

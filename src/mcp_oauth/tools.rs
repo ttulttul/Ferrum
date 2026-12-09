@@ -372,34 +372,43 @@ fn visible_to<S: McpHost>(host: &S, granted: &McpAccess, listed: &str) -> bool {
             .is_some_and(|mode| mode != "off"),
         "hiddenFromThreads" => granted.thread.is_none(),
         // `hiddenWithoutBackgroundWait`: a thread whose provider can hold for
-        // background work (the reference's `supportsBackgroundWait`). Of the
-        // providers this server runs turns for, that is Claude.
+        // background work (the reference's `supportsBackgroundWait`).
         "hiddenWithoutBackgroundWait" => granted.thread.as_ref().is_some_and(|scope| {
             let settings = host.settings();
             let driver = settings["providerInstances"][&scope.provider_instance_id]["driver"]
                 .as_str()
                 .unwrap_or(&scope.provider_instance_id)
                 .to_owned();
-            driver == crate::workspace::provider::CLAUDE_AGENT
+            matches!(
+                driver.as_str(),
+                crate::workspace::provider::CLAUDE_AGENT
+                    | crate::workspace::provider::ANTIGRAVITY
+                    | crate::workspace::provider::OPENCODE
+            )
         }),
         _ => true,
     }
 }
 
+/// T3 tools Codex registers on its direct-only MCP server (`t3-direct-tools: 1`).
+const CODEX_DIRECT_ONLY_TOOLS: [&str; 2] = ["t3_thread_wait", "delegate_task"];
+
 /// The tools `tools/list` offers `granted`, as the reference lists them: by
 /// each tool's `EnabledWhen`, and for a provider session that sends
-/// `t3-tool-exposure: deferred`, only the direct tools and those its
-/// `tool_search` calls loaded.
+/// `t3-direct-tools: 1` only Codex's direct tools, or for `t3-tool-exposure: deferred`
+/// only the direct tools and those its `tool_search` calls loaded.
 pub(super) fn listed<S: McpHost>(
     host: &S,
     granted: &McpAccess,
     deferred: bool,
+    direct_only: bool,
     forge: bool,
 ) -> Value {
+    let direct_only = direct_only && granted.thread.is_some();
     let session = granted
         .thread
         .as_ref()
-        .filter(|_| deferred)
+        .filter(|_| deferred && !direct_only)
         .map(|scope| scope.provider_session_id.as_str());
     let mut tools: Vec<Value> = SERVED_TOOLS
         .iter()
@@ -407,9 +416,11 @@ pub(super) fn listed<S: McpHost>(
             (forge || listed != "hiddenWithoutForge") && visible_to(host, granted, listed)
         })
         .filter(|(tool, _)| {
-            session.is_none_or(|session| {
-                session::is_listed(session, tool["name"].as_str().unwrap_or_default())
-            })
+            let name = tool["name"].as_str().unwrap_or_default();
+            if direct_only && !CODEX_DIRECT_ONLY_TOOLS.contains(&name) {
+                return false;
+            }
+            session.is_none_or(|session| session::is_listed(session, name))
         })
         .map(|(tool, _)| sendable(tool))
         .collect();

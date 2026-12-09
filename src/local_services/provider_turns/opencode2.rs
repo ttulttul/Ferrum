@@ -840,23 +840,9 @@ async fn pump(
     }
 }
 
-/// `t3McpServerName`: the thread's MCP server name, hashed when long
-/// (OpenCode hides tools of names over 64 characters).
+/// `t3McpServerName`: the thread's MCP server name, always hashed to a short
+/// prefix so `<server>_<tool>` stays under OpenCode's 64-character tool limit.
 fn mcp_server_name(thread: &str) -> String {
-    let name = format!(
-        "t3-code-{}",
-        thread
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            })
-            .collect::<String>()
-    );
-    if name.len() <= 64 {
-        return name;
-    }
     use sha2::{Digest, Sha256};
     let digest = hex::encode(Sha256::digest(thread.as_bytes()));
     format!("t3-code-{}", &digest[..16])
@@ -868,7 +854,7 @@ fn rule(action: &str, effect: &str) -> Value {
 
 /// `sessionRules`, last match wins: the runtime mode's rules, the session's
 /// grants, plan mode's edit deny, the agents' own path allows, then T3's MCP
-/// servers denied but this thread's.
+/// servers denied but this thread's, and other threads' user MCP servers denied.
 fn session_rules(
     runtime_mode: &str,
     plan: bool,
@@ -899,6 +885,7 @@ fn session_rules(
     rules.extend(paths.iter().cloned());
     rules.push(json!({"action": "t3-code-*", "resource": "*", "effect": "deny"}));
     rules.push(json!({"action": format!("{mcp_name}_*"), "resource": "*", "effect": "allow"}));
+    rules.push(rule("t3u-*", "deny"));
     Value::Array(rules)
 }
 
@@ -1379,10 +1366,11 @@ impl Turn<'_> {
         let title = provider.thread_title.trim();
         // A session created with a title is never titled by OpenCode. The
         // reference's client sends the optional fields it leaves out as null.
+        // A session created with a title is never titled by OpenCode's own model, so leave it unset.
         let body = json!({
             "id": null,
             "parentID": null,
-            "title": if title.is_empty() { Value::Null } else { json!(title) },
+            "title": null,
             "agent": null,
             "model": model,
             "location": {"directory": spec.cwd},
@@ -2500,17 +2488,23 @@ mod tests {
         assert_eq!(rules[0], rule("shell", "ask"));
         assert_eq!(rules[1], rule("edit", "ask"));
         assert_eq!(
-            rules.last().unwrap(),
-            &json!({"action": "t3-code-thread_1_*", "resource": "*", "effect": "allow"})
+            rules[rules.len() - 2],
+            json!({"action": "t3-code-thread_1_*", "resource": "*", "effect": "allow"})
         );
+        assert_eq!(rules.last().unwrap(), &rule("t3u-*", "deny"));
         let full = session_rules("full-access", false, &[], &[], "t3-code-x");
         assert_eq!(full[0], rule("*", "allow"));
-        assert_eq!(full.as_array().unwrap().len(), 3);
+        assert_eq!(full.as_array().unwrap().len(), 4);
     }
 
     #[test]
-    fn long_thread_ids_are_hashed_into_the_mcp_name() {
-        assert_eq!(mcp_server_name("thread:abc"), "t3-code-thread_abc");
+    fn thread_ids_are_hashed_into_the_mcp_name() {
+        let short = mcp_server_name("thread:abc");
+        assert!(short.starts_with("t3-code-") && short.len() == 24);
+        assert_eq!(
+            mcp_server_name("thread:client-thread"),
+            "t3-code-b2b0be534035258b"
+        );
         let long = mcp_server_name(&"x".repeat(80));
         assert!(long.starts_with("t3-code-") && long.len() == 24);
     }
