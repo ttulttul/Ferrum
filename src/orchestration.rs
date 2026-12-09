@@ -557,6 +557,14 @@ async fn dispatch_command<H: CommandHost>(
             let settings = state
                 .effective_settings()
                 .map_err(|e| dispatch_error(e.to_string()))?;
+            let driver = settings["providerInstances"][instance]["driver"]
+                .as_str()
+                .unwrap_or(instance);
+            if instance == "grok" || driver == "grok" {
+                return Err(dispatch_error(
+                    "The legacy Grok Build ACP integration was retired. Choose another provider to continue.".to_owned(),
+                ));
+            }
             if !provider_instance_enabled(&settings, &thread.project_id, instance) {
                 return Err(dispatch_error(format!(
                     "Provider instance \"{instance}\" is disabled for project {}.",
@@ -1074,6 +1082,7 @@ async fn start_run<H: CommandHost>(
                             cwd: baseline_cwd,
                             captured_at: now(),
                             ready: true,
+                            baseline: true,
                             stale: false,
                         },
                     })
@@ -2203,6 +2212,7 @@ async fn apply_command<H: CommandHost>(
                         row["pinnedAt"] = Value::Null;
                         row["pinOrderKey"] = Value::Null;
                         row["activeOrderKey"] = Value::Null;
+                        row["activeOrderAt"] = Value::Null;
                         row["snoozedUntil"] = Value::Null;
                         row["snoozedAt"] = Value::Null;
                     }
@@ -2216,6 +2226,7 @@ async fn apply_command<H: CommandHost>(
                             "pinnedAt",
                             "pinOrderKey",
                             "activeOrderKey",
+                            "activeOrderAt",
                             "snoozedUntil",
                             "snoozedAt",
                         ] {
@@ -2423,7 +2434,10 @@ async fn apply_command<H: CommandHost>(
                         }
                     }
                     "thread.pin.reorder" => row["pinOrderKey"] = command["orderKey"].clone(),
-                    "thread.active.reorder" => row["activeOrderKey"] = command["orderKey"].clone(),
+                    "thread.active.reorder" => {
+                        row["activeOrderKey"] = command["orderKey"].clone();
+                        row["activeOrderAt"] = at;
+                    }
                     "thread.tag.set" => {
                         let tag = command.get("tag").and_then(serde_json::Value::as_str);
                         let tagged = command

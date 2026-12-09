@@ -78,6 +78,7 @@ pub(super) async fn run(
         responses,
         runtime_mode: provider.runtime_mode().to_owned(),
         pending: HashMap::new(),
+        pending_steers: HashMap::new(),
         file_changes: HashMap::new(),
         subagents: Default::default(),
         stopped: false,
@@ -221,6 +222,9 @@ struct Session {
     runtime_mode: String,
     /// Requests waiting for the user, by request id.
     pending: HashMap<String, Pending>,
+    /// Steers sent to Codex (`turn/steer`) whose userMessage has not been
+    /// confirmed yet, by clientUserMessageId (`message_id -> rpc_id`).
+    pending_steers: HashMap<String, u64>,
     /// Each file change item's changes by path, for approval prompts.
     file_changes: HashMap<String, Value>,
     /// The native subagents the turn spawned, by their child thread.
@@ -610,11 +614,14 @@ impl Session {
             Some(thread) => thread,
             None => {
                 // Codex tags a delegated child's MCP calls with thread_source
-                // "subagent", as the reference starts it (`isDelegatedTaskThread`).
+                // "subagent", and user threads with "user" (`isDelegatedTaskThread`).
                 let mut params = thread_params;
-                if provider.app_thread_id.starts_with("thread:delegated-task:") {
-                    params["threadSource"] = json!("subagent");
-                }
+                params["threadSource"] =
+                    if provider.app_thread_id.starts_with("thread:delegated-task:") {
+                        json!("subagent")
+                    } else {
+                        json!("user")
+                    };
                 self.request("thread/start", params).await?
             }
         };
@@ -1019,21 +1026,39 @@ impl Session {
     }
 
     /// `turn/steer`: `text` joins the running turn as the user's input.
-    /// Its reply does not matter; the turn's items report what it did.
-    async fn steer(&mut self, text: &str) {
+    /// Registered as pending until Codex echoes `clientUserMessageId` on a
+    /// `userMessage` item (or rejects the steer RPC).
+    async fn steer(&mut self, message_id: &str, text: &str) {
         let (Some(thread_id), Some(turn_id)) = (self.thread_id.clone(), self.turn_id.clone())
         else {
             return;
         };
         let id = self.cli.next_id();
-        let _ = self
+        self.pending_steers.insert(message_id.to_owned(), id);
+        self.sink.send(ProviderEvent::SteerUpdated {
+            message_id: message_id.to_owned(),
+            status: "pending".into(),
+            untaken: false,
+            unread_notice_after: None,
+        });
+        let written = self
             .cli
             .write(&json!({"id": id, "method": "turn/steer", "params": {
+                "clientUserMessageId": message_id,
                 "expectedTurnId": turn_id,
                 "input": [{"type": "text", "text": text}],
                 "threadId": thread_id,
             }}))
-            .await;
+            .await
+            .is_ok();
+        if !written && self.pending_steers.remove(message_id).is_some() {
+            self.sink.send(ProviderEvent::SteerUpdated {
+                message_id: message_id.to_owned(),
+                status: "completed".into(),
+                untaken: false,
+                unread_notice_after: None,
+            });
+        }
     }
 
     async fn interrupt(&mut self) {
@@ -1233,11 +1258,25 @@ impl Session {
 
     async fn handle(&mut self, message: Value) {
         let Some(method) = message["method"].as_str() else {
-            // A child's model, which nothing waits for.
+            // A child's model, which nothing waits for, or a rejected turn/steer.
             if let Some(id) = message["id"].as_u64() {
                 if let Some((native, resumed)) = self.child_reads.remove(&id) {
                     self.child_selection(native, resumed, &message["result"])
                         .await;
+                } else if message.get("error").is_some() {
+                    if let Some(message_id) = self
+                        .pending_steers
+                        .iter()
+                        .find_map(|(msg_id, rpc_id)| (*rpc_id == id).then(|| msg_id.clone()))
+                    {
+                        self.pending_steers.remove(&message_id);
+                        self.sink.send(ProviderEvent::SteerUpdated {
+                            message_id,
+                            status: "completed".into(),
+                            untaken: false,
+                            unread_notice_after: None,
+                        });
+                    }
                 }
             }
             return; // A reply to a request nobody waits for.
@@ -1286,6 +1325,18 @@ impl Session {
             }
             "item/started" | "item/completed" => {
                 let native = &params["item"];
+                if native["type"] == "userMessage" {
+                    if let Some(client_id) = native["clientId"].as_str() {
+                        if self.pending_steers.remove(client_id).is_some() {
+                            self.sink.send(ProviderEvent::SteerUpdated {
+                                message_id: client_id.to_owned(),
+                                status: "completed".into(),
+                                untaken: false,
+                                unread_notice_after: None,
+                            });
+                        }
+                    }
+                }
                 // Only new model output proves recovery; an item's end can
                 // arrive while Codex still retries.
                 if method == "item/started"
@@ -1595,7 +1646,7 @@ impl Session {
     /// Answer a pending request with the user's response.
     async fn respond(&mut self, response: RuntimeResponse) {
         if let Some(text) = &response.steer {
-            return self.steer(text).await;
+            return self.steer(&response.id, text).await;
         }
         let Some(pending) = self.pending.remove(&response.id) else {
             return;
@@ -2013,6 +2064,7 @@ fn thread_params(spec: &TurnSpec, provider: &ProviderTurn) -> Value {
         // Code Mode runs a blocking wait as a nested call the model keeps
         // polling; a direct-only registration makes it a plain tool call.
         let mut direct = server;
+        direct["http_headers"]["t3-direct-tools"] = json!("1");
         direct["enabled_tools"] = json!(DIRECT_ONLY_T3_TOOLS);
         direct["omit_tools_from"] = json!(["code_mode", "deferred"]);
         config["mcp_servers.t3-code-direct"] = direct;

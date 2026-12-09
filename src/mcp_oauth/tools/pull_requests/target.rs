@@ -2,7 +2,7 @@ use super::*;
 use url::{Position, Url};
 
 const INVALID: &str =
-    "This is not a recognised pull request URL. Pass repository and number instead.";
+    "This is not a recognised pull request URL. For other HTTP(S) URLs, also pass repository and number.";
 
 fn canonical(host: &str, repository: &str) -> (String, String) {
     let host = host.trim().to_lowercase();

@@ -742,6 +742,37 @@ impl Thread {
                 }
                 let after = steer[LINK_CARD_POSITION].as_u64().unwrap_or(0);
                 steers.push((index, after, item));
+                if let Some(notice_at) = steer["unreadNoticeAt"].as_u64() {
+                    let run_id_str = steer["runId"].as_str().unwrap_or_default();
+                    let notice_iso = iso(notice_at);
+                    let notice = json!({
+                        "id": format!(
+                            "turn-item:run:{}:signal:{}",
+                            uri_component(run_id_str),
+                            uri_component(&format!("unread-steer:{}", message.id))
+                        ),
+                        "threadId": self.id,
+                        "runId": steer["runId"],
+                        "nodeId": steer["nodeId"],
+                        "providerThreadId": steer["providerThreadId"],
+                        "providerTurnId": steer["providerTurnId"],
+                        "nativeItemRef": null,
+                        "parentItemId": null,
+                        "ordinal": 0,
+                        "status": "completed",
+                        "title": "Steer delivery not confirmed",
+                        "startedAt": notice_iso,
+                        "completedAt": notice_iso,
+                        "updatedAt": notice_iso,
+                        "type": "system_notice",
+                        "message": format!(
+                            "The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: \"{}\"",
+                            message.content
+                        ),
+                    });
+                    let notice_after = steer["unreadNoticeAfter"].as_u64().unwrap_or(u64::MAX);
+                    steers.push((index, notice_after, notice));
+                }
                 continue;
             }
             let run = self.run_of(&message.id);
@@ -1303,24 +1334,38 @@ impl Thread {
             .unwrap_or_default();
         // The reference records the baseline with the first turn's checkpoint,
         // when a run ends; until then only the scope exists.
-        let captured_turn = self.checkpoints.iter().any(|c| c.turn_count > 0);
+        let captured_turn = self
+            .checkpoints
+            .iter()
+            .any(|c| !c.baseline && c.turn_count > 0);
         let checkpoints = self.checkpoints.iter().enumerate()
-            .filter(|(_, checkpoint)| captured_turn || checkpoint.turn_count > 0)
-            .map(|(position, checkpoint)| json!({
-            "id":checkpoint_id(&self.id, checkpoint.turn_count),
-            "threadId":self.id,
-            "scopeId":scope_id,
-            "runId":if checkpoint.turn_count == 0 { None } else { run_ids(checkpoint.turn_count).map(|(id, _)| id) },
-            "nodeId":node_of(checkpoint.turn_count),
-            "parentCheckpointId":position.checked_sub(1)
-                .map(|previous| checkpoint_id(&self.id, self.checkpoints[previous].turn_count)),
-            "ordinalWithinScope":checkpoint.turn_count,
-            "appRunOrdinal":if checkpoint.turn_count == 0 {Value::Null} else {json!(checkpoint.turn_count)},
-            "ref":checkpoint_ref(&checkpoint.tree, &scope_id, checkpoint.turn_count),
-            "status":if checkpoint.stale {"stale"} else if checkpoint.ready {"ready"} else {"missing"},
-            "files":[],
-            "capturedAt":iso(checkpoint.captured_at)
-        })).collect::<Vec<_>>();
+            .filter(|(_, checkpoint)| captured_turn || (!checkpoint.baseline && checkpoint.turn_count > 0))
+            .map(|(position, checkpoint)| {
+                let is_baseline = checkpoint.turn_count == 0 || checkpoint.baseline;
+                let mut record = json!({
+                    "id":checkpoint_id(&self.id, checkpoint.turn_count),
+                    "threadId":self.id,
+                    "scopeId":scope_id,
+                    "runId":if is_baseline { None } else { run_ids(checkpoint.turn_count).map(|(id, _)| id) },
+                    "nodeId":if is_baseline && checkpoint.turn_count > 0 { node_of(checkpoint.turn_count + 1) } else { node_of(checkpoint.turn_count) },
+                    "parentCheckpointId":if is_baseline {
+                        None
+                    } else {
+                        position.checked_sub(1)
+                            .map(|previous| checkpoint_id(&self.id, self.checkpoints[previous].turn_count))
+                    },
+                    "ordinalWithinScope":checkpoint.turn_count,
+                    "appRunOrdinal":if is_baseline {Value::Null} else {json!(checkpoint.turn_count)},
+                    "ref":checkpoint_ref(&checkpoint.tree, &scope_id, checkpoint.turn_count),
+                    "status":if checkpoint.stale {"stale"} else if checkpoint.ready {"ready"} else {"missing"},
+                    "files":[],
+                    "capturedAt":iso(checkpoint.captured_at)
+                });
+                if is_baseline && checkpoint.turn_count > 0 {
+                    record["conversationOnly"] = json!(true);
+                }
+                record
+            }).collect::<Vec<_>>();
         let (checkpoint_scopes, checkpoints) = self.with_repository_checkpoints(
             checkpoint_scopes,
             checkpoints,
@@ -1329,7 +1374,11 @@ impl Thread {
         );
         let mut provider = self.provider_records();
         // A provider turn that captured a checkpoint ends with its item.
-        for checkpoint in self.checkpoints.iter().filter(|c| c.turn_count > 0) {
+        for checkpoint in self
+            .checkpoints
+            .iter()
+            .filter(|c| !c.baseline && c.turn_count > 0)
+        {
             let index = checkpoint.turn_count as usize - 1;
             let Some(ids) = self.runs.get(index).and_then(|run| {
                 self.provider_run_ids(run)
@@ -2192,7 +2241,10 @@ fn stored_checkpoints(projection: &Value) -> Vec<crate::CheckpointRecord> {
         .flatten()
         .filter(root)
         .map(|checkpoint| crate::CheckpointRecord {
-            turn_count: checkpoint["appRunOrdinal"].as_u64().unwrap_or(0),
+            turn_count: checkpoint["ordinalWithinScope"]
+                .as_u64()
+                .or_else(|| checkpoint["appRunOrdinal"].as_u64())
+                .unwrap_or(0),
             tree: stored_checkpoint_tree(checkpoint),
             cwd: scopes
                 .iter()
@@ -2203,6 +2255,7 @@ fn stored_checkpoints(projection: &Value) -> Vec<crate::CheckpointRecord> {
             captured_at: iso_millis(&checkpoint["capturedAt"]),
             // A stale checkpoint was ready before a rollback undid its turn.
             ready: matches!(checkpoint["status"].as_str(), Some("ready" | "stale")),
+            baseline: checkpoint["runId"].is_null(),
             stale: checkpoint["status"] == "stale",
         })
         .collect()
@@ -2569,6 +2622,7 @@ mod sender_note_tests {
             cwd: "/w".into(),
             captured_at: at(0),
             ready: true,
+            baseline: true,
             stale: false,
         }];
         let projection = thread.full_projection();
@@ -2597,6 +2651,7 @@ mod sender_note_tests {
             cwd: "/scratch/t1".into(),
             captured_at: at(turn_count + 1),
             ready: false,
+            baseline: turn_count == 0,
             stale: false,
         };
         thread.checkpoints = vec![missing(0), missing(1)];

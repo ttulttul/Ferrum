@@ -248,6 +248,18 @@ pub(crate) fn list_with(
             row["versionAdvisory"] = json!({"status":"unknown","currentVersion":null,"latestVersion":null,"updateCommand":null,"canUpdate":false,"canInstallVersion":false,"checkedAt":started_at,"message":null});
         }
         let mut row = overlay(id, row);
+        if driver == "claudeAgent"
+            && enabled
+            && row["message"]
+                .as_str()
+                .is_none_or(|m| !m.ends_with("has not been checked in this session yet."))
+        {
+            let can_install = matches!(
+                config["binaryPath"].as_str().unwrap_or("").trim(),
+                "" | "claude"
+            );
+            row["setup"] = json!({"canAuthenticate": true, "canInstall": can_install});
+        }
         if options["workspaceSnapshotsOnDemand"] == true {
             // `withoutWorkspaceSnapshots`: on-demand clients fetch a folder's snapshot.
             if let Some(object) = row.as_object_mut() {
@@ -259,6 +271,13 @@ pub(crate) fn list_with(
         if driver == "opencode" && row.get("usageLimits").is_none() {
             row["usageLimits"] =
                 json!({"checkedAt":started_at,"windows":[],"unavailable":{"reason":"unsupported"}});
+        }
+        if driver == "antigravity"
+            && row["auth"]["status"] == "authenticated"
+            && row.get("usageLimits").is_none()
+        {
+            row["usageLimits"] =
+                json!({"checkedAt":started_at,"windows":[],"needsUsageAccess":true});
         }
         if options["workspaceSnapshotsOnDemand"] == true
             && options["providerCatalogsOnDemand"] == true

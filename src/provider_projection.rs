@@ -2941,6 +2941,7 @@ mod tests {
             cwd: "/w".into(),
             captured_at: 5,
             ready: true,
+            baseline: false,
             stale: false,
         });
         assert_eq!(thread_record(&live)["status"], "active");
@@ -3159,6 +3160,7 @@ mod tests {
             cwd: "/w".into(),
             captured_at: 4,
             ready: true,
+            baseline: false,
             stale: false,
         });
         live.runs[0].status = "completed".into();
