@@ -2802,6 +2802,9 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
         Some(result) => Some(result),
         None => provider_rpc::dispatch(state, method, params).await,
     };
+    if method == "pullRequests.detail" && matches!(result, Some(Ok(_))) {
+        crate::pull_request_links::refresh_after_detail(state, params);
+    }
     if let Some(result) = result {
         return match result {
             Ok(value) => Reply::Success(value),
