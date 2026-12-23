@@ -1020,13 +1020,62 @@ async fn add_task_folder_repository(state: &AppState, params: &Value) -> Reply {
 /// other path, which Git removes as a single worktree.
 async fn remove_task_folder(state: &AppState, params: &Value) -> Option<Reply> {
     let path = params["path"].as_str()?;
-    let folder = crate::task_folders::find_containing(&state.local.data_dir, path)?;
-    let target = crate::local_services::vcs::lexical_path(std::path::Path::new(path));
-    if target != std::path::Path::new(&folder.root)
-        && target != std::path::Path::new(&folder.project_path)
-    {
-        return None;
+    use std::path::Path;
+    let target =
+        crate::local_services::vcs::lexical_path(&Path::new(params["cwd"].as_str()?).join(path));
+    let folder = crate::task_folders::find_containing(&state.local.data_dir, target.to_str()?)
+        .filter(|folder| {
+            target == Path::new(&folder.root) || target == Path::new(&folder.project_path)
+        });
+    // A forced removal still has to protect nested projects and archived threads.
+    let root = folder
+        .as_ref()
+        .map_or(target.as_path(), |f| Path::new(&f.root));
+    let mut removed = vec![root.to_owned()];
+    if let Some(folder) = &folder {
+        removed.extend(
+            folder
+                .repositories
+                .iter()
+                .map(|repo| repo.worktree_path.clone().into()),
+        );
     }
+    let removed: Vec<_> = removed
+        .into_iter()
+        .flat_map(|p| std::fs::canonicalize(&p).into_iter().chain([p]))
+        .collect();
+    let inside = |path: &str| {
+        let path = crate::local_services::vcs::lexical_path(Path::new(path));
+        std::fs::canonicalize(&path)
+            .into_iter()
+            .chain([path])
+            .any(|p| removed.iter().any(|root| p.starts_with(root)))
+    };
+    let refused = |detail: String| {
+        Some(Reply::Failure(json!({"_tag":"Fail","error":{
+          "_tag":"GitCommandError","operation":"TaskFolders.remove","command":"git worktree remove","cwd":params["cwd"],"detail":detail
+        }})))
+    };
+    {
+        let store = state.store.read().await;
+        for project in store.project_rows.values() {
+            if project["deletedAt"].is_null()
+                && project["workspaceRoot"].as_str().is_some_and(inside)
+            {
+                return refused(format!(
+                    "The worktree is still used by the project \"{}\".",
+                    project["title"].as_str().unwrap_or_default()
+                ));
+            }
+        }
+        if store.threads.values().any(|thread| {
+            thread.row["deletedAt"].is_null()
+                && thread.row["worktreePath"].as_str().is_some_and(inside)
+        }) {
+            return refused("The worktree is still used by a thread.".to_owned());
+        }
+    }
+    let folder = folder?;
     let removal = crate::task_folders::remove(
         &folder,
         params["force"] == true,
@@ -2553,6 +2602,10 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                 // A CLI provider whose version probe failed reports unknown sign-in with its install hint.
                 (_, Some(_), false) => auth("unknown", None, None, install),
                 ("azure-devops", Some(executable), true) => azure_devops_auth(executable, &cwd),
+                ("github", _, _) if version.as_deref().and_then(|line|{
+                    let mut parts=line.strip_prefix("gh version ")?.split('.');
+                    Some((parts.next()?.parse::<u32>().ok()?,parts.next()?.parse::<u32>().ok()?))
+                }).is_some_and(|v|v<(2,81))=>auth("unknown",None,None,"GitHub CLI is too old to report sign-in status. Update `gh` to 2.81.0 or newer (for example `brew upgrade gh`) and rescan."),
                 ("github", _, _) => {
                     let mut auth = auth("unauthenticated", None, host, auth_detail);
                     auth["accounts"] = json!([]);
@@ -2567,11 +2620,13 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             }
             row
         };
+        const TANSTACK_INSTALL:&str="Install the TanStack Source CLI with `curl -fsSL https://source.tanstack.com/install | sh`, then run `src auth login --web --hostname source.tanstack.com`, save a token in Settings, or set SRC_TOKEN on the server.";
         let providers = vec![
             provider("github", "GitHub", Some("gh"), "Install the GitHub command-line tool (`gh`) via https://cli.github.com/ or your package manager (for example `brew install gh`).", "Run `gh auth login` to authenticate GitHub CLI with an active account.", None),
             provider("cursor-origin", "Cursor Origin", Some("origin"), "Install the Origin CLI with `curl -fsSL https://downloads.cursor.com/origin/install.sh | sh`, then run `origin auth login`.", "Install the Origin CLI with `curl -fsSL https://downloads.cursor.com/origin/install.sh | sh`, then run `origin auth login`.", None),
             provider("gitlab", "GitLab", Some("glab"), "Install the GitLab command-line tool (`glab`) from https://gitlab.com/gitlab-org/cli or your package manager (for example `brew install glab`).", "Install the GitLab command-line tool (`glab`) from https://gitlab.com/gitlab-org/cli or your package manager (for example `brew install glab`).", None),
             provider("gitcafe", "GitCafe", Some("cafe"), "Install the GitCafe CLI with `bun install -g @gitcafe/cli`, then run `cafe auth login --host https://git.cafe/api`, save a token in Settings, or set CAFE_TOKEN on the server.", "Install the GitCafe CLI with `bun install -g @gitcafe/cli`, then run `cafe auth login --host https://git.cafe/api`, save a token in Settings, or set CAFE_TOKEN on the server.", None),
+            provider("tanstack-source", "TanStack Source", Some("src"), TANSTACK_INSTALL, TANSTACK_INSTALL, None),
             provider("forgejo", "Forgejo / Gitea", Some("gt"), "Install `fj` 0.6 or later from https://codeberg.org/forgejo-contrib/forgejo-cli and run `fj --host <server-url> auth add-token`, or install `gt` 2.0 or later from https://gitea.com/gitea/cli and run `gt auth login --host <server-url>` for each Forgejo or Gitea server.", "Install `fj` 0.6 or later from https://codeberg.org/forgejo-contrib/forgejo-cli and run `fj --host <server-url> auth add-token`, or install `gt` 2.0 or later from https://gitea.com/gitea/cli and run `gt auth login --host <server-url>` for each Forgejo or Gitea server.", None),
             provider("bitbucket", "Bitbucket", None, "Add a Bitbucket token in Settings → Source control & issues.", "Add a Bitbucket token in Settings → Source control & issues, or set the T3CODE_BITBUCKET_* environment variables on the server.", Some("bitbucket.org")),
             provider("azure-devops", "Azure DevOps", Some("az"), "Install the Azure command-line tools (`az`), then enable Azure DevOps support with `az extension add --name azure-devops`.", "Install the Azure command-line tools (`az`), then enable Azure DevOps support with `az extension add --name azure-devops`.", None),

@@ -438,7 +438,10 @@ fn apply_patch(current: &Value, patch: &Value) -> Result<Value, String> {
     for (k, v) in fields(patch) {
         if matches!(
             k.as_str(),
-            "migrateModelPreferences"
+            "rememberCodexMcpToolApproval"
+                | "revokeCodexMcpToolApprovals"
+                | "setAgentMcpServerOff"
+                | "migrateModelPreferences"
                 | "setModelFavorites"
                 | "setModelsHidden"
                 | "setProviderModelOrder"
@@ -447,6 +450,31 @@ fn apply_patch(current: &Value, patch: &Value) -> Result<Value, String> {
             continue;
         }
         next[k] = merge(&current[k], v);
+    }
+    let mut approvals = array(&current["codexMcpToolApprovals"]);
+    if let Some(grant) = patch.get("rememberCodexMcpToolApproval") {
+        if !approvals.contains(grant) {
+            approvals.push(grant.clone());
+        }
+    }
+    let revoked = array(&patch["revokeCodexMcpToolApprovals"]);
+    approvals.retain(|grant| !revoked.contains(grant));
+    next["codexMcpToolApprovals"] = approvals.into();
+    if let Some(toggle) = patch.get("setAgentMcpServerOff") {
+        let mut disabled = array(&next["disabledAgentMcpServers"]);
+        let name = &toggle["name"];
+        if toggle["off"] == true {
+            if !disabled.contains(name) {
+                disabled.push(name.clone());
+            }
+        } else {
+            disabled.retain(|n| n != name);
+        }
+        next["disabledAgentMcpServers"] = disabled.into();
+    }
+    // A layout is one choice, including the empty stock layout.
+    if let Some(layout) = patch.get("defaultSidebarRowLayout") {
+        next["defaultSidebarRowLayout"] = layout.clone();
     }
     preferences(current, patch, &mut next);
     for key in ENTRIES {
@@ -871,5 +899,23 @@ mod tests {
             json!({"futureStored":true,"providerInstances":{"codex":{"enabled":false}},"defaultRuntimeMode":"auto"})
         );
         assert_eq!(next["projectAutoPullOverrides"], json!({}));
+    }
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+    #[test]
+    fn remember_is_idempotent_and_revoke_wins_in_the_same_patch() {
+        let approval =
+            json!({"projectId":"p","instanceId":"codex","server":"t3-code","tool":"t3_theme_read"});
+        let mut settings = crate::settings::schema::defaults();
+        let patch = json!({"rememberCodexMcpToolApproval":approval});
+        for _ in 0..2 {
+            settings = apply_patch(&settings, &patch).unwrap();
+        }
+        assert_eq!(settings["codexMcpToolApprovals"], json!([approval]));
+        let revoked=apply_patch(&settings,&json!({"rememberCodexMcpToolApproval":approval,"revokeCodexMcpToolApprovals":[approval]})).unwrap();
+        assert_eq!(revoked["codexMcpToolApprovals"], json!([]));
     }
 }

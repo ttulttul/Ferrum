@@ -2488,6 +2488,7 @@ impl mcp_oauth::McpHost for AppState {
         theme_id: Option<String>,
         theme: Option<serde_json::Value>,
         appearance: Option<String>,
+        layout: Option<serde_json::Value>,
     ) -> mcp_oauth::HostFuture<Result<(), mcp_oauth::ThemeRefusal>> {
         let state = self.clone();
         Box::pin(async move {
@@ -2497,6 +2498,7 @@ impl mcp_oauth::McpHost for AppState {
                     theme_id.as_deref(),
                     theme.as_ref(),
                     appearance.as_deref(),
+                    layout.as_ref(),
                     |patch| {
                         state
                             .settings

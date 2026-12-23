@@ -142,6 +142,16 @@ def run(command, home, legacy):
                         assert not result.get("isError"), result
                         return result["content"][0]["text"]
                     observations["widgets"] = widgets(url, cookie, invoke)
+                    stock = invoke("t3_theme_read")["sidebarRowLayout"]
+                    layout = dict(stock, middle=["title:wrap"])
+                    assert invoke("t3_theme_set", sidebarRowLayout=layout) == {"published": False}
+                    assert invoke("t3_theme_read")["sidebarRowLayout"] == layout
+                    rejected = tool("t3_theme_set", {"sidebarRowLayout": {"hidden": ["title"]}})
+                    assert rejected["result"]["isError"]
+                    observations["invalid_layout"] = rejected
+                    invoke("t3_theme_set", sidebarRowLayout={})
+                    assert invoke("t3_theme_read")["sidebarRowLayout"] == stock
+                    observations["stock"] = stock
                     observations["server"] = server_features(url, cookie, call, home)
                     observations["refusals"] = [
                         rpc_exit(url, cookie, "secrets.storePasted", dict(threadId=THREAD, value=value))
@@ -239,7 +249,7 @@ def main():
             rust = run(args.rust_command, root / label / "rust", source)
             for key in reference:
                 assert reference[key] == rust[key], (key, reference[key], rust[key])
-            print(f"{label}: schema, scheduled tasks, workspace move, fork, restart, replay and refusal matched")
+            print(f"{label}: schema, widget gate, scheduled tasks, workspace move, fork, restart, replay and refusal matched")
 
         # Give both readers identical timeline rows, independent of any local event log.
         fixture = root / "fresh/reference/userdata/statev2.sqlite"

@@ -468,6 +468,7 @@ pub trait McpHost: AuthHost {
         _theme_id: Option<String>,
         _theme: Option<Value>,
         _appearance: Option<String>,
+        _layout: Option<Value>,
     ) -> HostFuture<Result<(), ThemeRefusal>> {
         Box::pin(async { Err(ThemeRefusal::NotSelected) })
     }

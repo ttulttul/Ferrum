@@ -54,11 +54,33 @@ fn settings_scopes(p: &Value) -> Vec<&'static str> {
     for key in patch.as_object().into_iter().flat_map(|m| m.keys()) {
         match key.as_str() {
             "requireConnectDeviceApproval" | "enablePreviewTunnel" => access = true,
-            "providers" | "providerInstances" | "usageLimitSources" | "textGenerators"
-            | "secretProviders" => providers = true,
+            "providers"
+            | "providerInstances"
+            | "usageLimitSources"
+            | "textGenerators"
+            | "secretProviders"
+            | "autoUpdateProviders"
+            | "mcpServers" => providers = true,
             _ => settings = true,
         }
     }
+    let mut projects = patch["projectSettingsOverrides"]
+        .as_object()
+        .into_iter()
+        .flat_map(|map| map.values());
+    providers |= patch.get("removeProjectMcpServer").is_some()
+        || projects.clone().any(|row| {
+            row["mcpServers"].as_object().is_some_and(|servers| {
+                servers
+                    .values()
+                    .any(|server| server.get("transport").is_some())
+            })
+        });
+    let scripts = patch.get("defaultProjectScripts").is_some()
+        || patch["projectScriptOverrides"]
+            .as_object()
+            .is_some_and(|rows| rows.values().any(|s| !s.is_null()))
+        || projects.any(|row| row.get("defaultProjectScripts").is_some());
     let mut scopes = Vec::new();
     if settings || (!providers && !access) {
         scopes.push(SETTINGS)
@@ -68,6 +90,9 @@ fn settings_scopes(p: &Value) -> Vec<&'static str> {
     }
     if access {
         scopes.push("access:write")
+    }
+    if scripts {
+        scopes.push(OPERATE);
     }
     scopes
 }
@@ -133,5 +158,33 @@ pub(crate) fn http_scopes(path: &str, method: &str) -> Vec<&'static str> {
         "/api/pull-requests/diff" => vec![READ],
         _ if method == "GET" || method == "HEAD" => vec![READ],
         _ => vec![OPERATE],
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn host_commands_require_the_matching_scopes() {
+        for (patch, want) in [
+            (json!({"autoUpdateProviders":true}), vec![PROVIDERS]),
+            (
+                json!({"setAgentMcpServerOff":{"name":"local","off":true}}),
+                vec![SETTINGS],
+            ),
+            (json!({"defaultProjectScripts":[]}), vec![SETTINGS, OPERATE]),
+            (
+                json!({"projectSettingsOverrides":{"p":{"mcpServers":{"fixture":{"transport":"stdio"}}}}}),
+                vec![SETTINGS, PROVIDERS],
+            ),
+        ] {
+            assert_eq!(settings_scopes(&json!({"patch":patch})), want);
+        }
+        assert_eq!(
+            http_scopes("/api/preview/open", "POST"),
+            vec!["preview:operate"]
+        );
     }
 }

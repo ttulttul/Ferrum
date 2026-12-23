@@ -1323,21 +1323,27 @@ async fn list_scheduled_tasks<S: McpHost>(host: &S, caller: &Caller, args: &Valu
     Ok(json!({"tasks": summaries}))
 }
 
+fn scheduled_run_status(task: &Value) -> Value {
+    if task["lastRunStatus"] == "succeeded"
+        && (task["lastRunQueued"] == true || task["lastRunInProgress"] == true)
+    {
+        json!("running")
+    } else {
+        task["lastRunStatus"].clone()
+    }
+}
+
 fn scheduled_task_summary(task: &Value) -> Value {
     let mut summary = json!({
         "scheduledTaskId": task["id"], "title": task["title"], "prompt": task["prompt"],
         "enabled": task["enabled"], "projectId": task["projectId"], "boundThreadId": task["threadId"],
+        "freshSession": task["threadMode"] == "fresh_session",
         "sendMode": if task["threadMode"] == "continue" && task["sendMode"] == "auto" {"auto"} else {"queue"},
-        "freshSession": task["threadMode"] == "fresh_session", "schedule": task["schedule"],
-        "nextRunAt": task["nextRunAt"], "lastRunStatus": task["lastRunStatus"]
+        "schedule": task["schedule"],
+        "nextRunAt": task["nextRunAt"], "lastRunStatus": scheduled_run_status(task)
     });
     if task["lastRunQueued"] == true {
         summary["lastRunQueued"] = json!(true);
-    }
-    if task["lastRunStatus"] == "succeeded"
-        && (task["lastRunQueued"] == true || task["lastRunInProgress"] == true)
-    {
-        summary["lastRunStatus"] = json!("running");
     }
     if let Some(has_secret) = task["webhook"]["hasSecret"].as_bool() {
         summary["webhookSignature"] = json!(if has_secret { "set" } else { "none" });
@@ -1638,12 +1644,15 @@ async fn run_scheduled_task_now<S: McpHost>(
     let mut result = json!({
         "taskId":id,
         "threadId":task["threadId"],
-        "lastRunStatus":task["lastRunStatus"],
+        "lastRunStatus":scheduled_run_status(&task),
         "lastRunError":task["lastRunError"],
         "runCount":task["runCount"],
         "nextRunAt":task["nextRunAt"]
     });
     if let Some(thread_id) = task["threadId"].as_str() {
+        if task["lastRunQueued"] == true {
+            result["lastRunQueued"] = json!(true);
+        }
         // The reference links the task's thread without a title.
         result["link"] = thread_link(&**host, caller, thread_id, "").into();
     }

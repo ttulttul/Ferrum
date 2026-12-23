@@ -469,6 +469,15 @@ impl Node {
                     message = "Idle minutes must be smaller than session minutes.".into();
                     v["idleMinutes"].as_i64() < v["maxSessionMinutes"].as_i64()
                 }
+                // McpServerName and DeviceHostId each add a separate reserved-name filter.
+                "filter"
+                    if self.checks.iter().any(|(c, p, _)| {
+                        c == "isPattern" && p["source"] == "^[a-z][a-z0-9_-]*$"
+                    }) =>
+                {
+                    message = format!("{v} is reserved for T3 Code.");
+                    !matches!(v.as_str(), Some("t3-code" | "t3-code-direct"))
+                }
                 "filter" if self.checks.iter().any(|(c, _, _)| c == "isPattern") => {
                     message = "The local host id is reserved.".into();
                     v != "local"
