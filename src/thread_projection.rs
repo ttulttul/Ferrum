@@ -459,7 +459,7 @@ impl Thread {
                     "status": status,
                     "queuePosition": null,
                     "requestedAt": iso(requested_at),
-                    "startedAt": if waiting || self.cancelled_before_start(run) {
+                    "startedAt": if waiting || self.cancelled_before_start(run) || self.failed_before_turn(run.id) {
                         Value::Null
                     } else {
                         iso(run.started_at).into()

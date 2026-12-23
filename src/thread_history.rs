@@ -657,6 +657,18 @@ fn bounded_with_prompt(
     }
     let is_latest_todo = |plan: &Value| latest_todo.is_some() && plan["id"].as_str() == latest_todo;
     let mut control = projection.clone();
+    // The database window orders nodes by COALESCE(started_at, ''), node_id.
+    // In-memory snapshots also need that tie-breaker for compact run IDs.
+    if let Some(nodes) = control["nodes"].as_array_mut() {
+        nodes.sort_by(|a, b| {
+            fn key(node: &Value) -> &str {
+                node["startedAt"].as_str().unwrap_or_default()
+            }
+            key(a)
+                .cmp(key(b))
+                .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+        });
+    }
     control["plans"] = json!(array(projection, "plans")
         .iter()
         .filter(|plan| plan["status"] == "active" || is_latest_todo(plan))
@@ -1543,7 +1555,7 @@ pub(crate) fn bounded_read(projection: &Value, seq: u64, items: &[Value]) -> Val
 
 fn bounded_read_from(mut read: Value, seq: u64) -> Value {
     // In the order the window's queries read them (no stream snapshot reorders these): attempts
-    // by run id then ordinal, nodes by start then id (their cohort's order), subagents by start, then id.
+    // by run id then ordinal, subagents by start then id. Nodes are ordered in bounded_with_prompt.
     let text = |value: &Value, key: &str| value[key].as_str().unwrap_or_default().to_owned();
     if let Some(attempts) = read["attempts"].as_array_mut() {
         attempts.sort_by_key(|a| {
@@ -1553,9 +1565,6 @@ fn bounded_read_from(mut read: Value, seq: u64) -> Value {
                 text(a, "id"),
             )
         });
-    }
-    if let Some(nodes) = read["nodes"].as_array_mut() {
-        nodes.sort_by_key(|n| (text(n, "startedAt"), text(n, "id")));
     }
     if let Some(subagents) = read["subagents"].as_array_mut() {
         subagents.sort_by_key(|s| (text(s, "startedAt"), text(s, "id")));

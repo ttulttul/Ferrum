@@ -206,6 +206,9 @@ def run(command, home, legacy):
                 call(dispatch, fork)  # command receipt must survive a process restart
             if not legacy:
                 projection = call("orchestration.getThreadProjection", {"threadId": THREAD})
+                for collection in ("runs", "attempts", "nodes"):
+                    entry = projection[collection][0]
+                    assert entry["status"] == "failed" and entry["startedAt"] is None, collection
                 run_row = projection["runs"][0]
                 keys = ("id", "activeAttemptId", "rootNodeId", "providerThreadId")
                 ids = tuple(run_row[key] for key in keys)

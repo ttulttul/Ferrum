@@ -295,7 +295,21 @@ impl Thread {
     }
 }
 
+impl RunRecord {
+    fn failed_before_turn(&self, terminal: Option<&Terminal>) -> bool {
+        !self.turn_started
+            && self.native_turn_id.is_none()
+            && terminal.is_some_and(|t| t.status == TurnStatus::Failed)
+    }
+}
+
 impl Thread {
+    pub(crate) fn failed_before_turn(&self, id: uuid::Uuid) -> bool {
+        self.provider
+            .runs
+            .get(&id)
+            .is_some_and(|record| record.failed_before_turn(self.provider.terminals.get(&id)))
+    }
     pub(crate) fn failed_before_session_open(&self, run_id: uuid::Uuid) -> bool {
         let Some(terminal) = self.provider.terminals.get(&run_id) else {
             return false;
@@ -545,9 +559,7 @@ impl Thread {
         let (attempt, root_node) = self.saved_or_new_attempt_ids(&run_id, ordinal);
         // A run that failed before the provider started a turn uses
         // `failed:<attempt>` as its provider turn id (`RunExecutionService`).
-        let failed_before_start = !record.turn_started
-            && record.native_turn_id.is_none()
-            && terminal.is_some_and(|terminal| terminal.status == TurnStatus::Failed);
+        let failed_before_start = record.failed_before_turn(terminal);
         let native_turn = record.native_turn_id.clone().unwrap_or_else(|| {
             if failed_before_start {
                 format!("failed:{attempt}")
@@ -1533,7 +1545,7 @@ impl Thread {
         let status = if requeued { "pending" } else { status };
         let started = iso(record.started_at);
         let completed = ended.map(iso);
-        let started_value = if requeued {
+        let started_value = if requeued || record.failed_before_turn(terminal) {
             Value::Null
         } else {
             json!(started)
