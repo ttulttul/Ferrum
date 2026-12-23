@@ -925,6 +925,14 @@ impl ControlPlane {
         match provider {
             Some((mut provider, env)) => {
                 provider.restart_continuation = run.restart_continuation_of.is_some();
+                if provider.driver == crate::workspace::provider::CODEX
+                    && !provider.restart_continuation
+                {
+                    let store = self.store.read().await;
+                    provider.turn_trigger = crate::attachment_claims::run_message(&store, run)
+                        .as_ref()
+                        .and_then(crate::provider_state::codex_turn_trigger);
+                }
                 spec.provider = Some(provider);
                 spec.env = env;
             }

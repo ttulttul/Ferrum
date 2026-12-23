@@ -770,6 +770,13 @@ impl crate::orchestration::CommandHost for AppState {
                             let store = self.store.read().await;
                             crate::attachment_claims::run_message(&store, &run)
                         };
+                        if provider.driver == crate::workspace::provider::CODEX
+                            && !provider.restart_continuation
+                        {
+                            provider.turn_trigger = message
+                                .as_ref()
+                                .and_then(crate::provider_state::codex_turn_trigger);
+                        }
                         if let Some(message) =
                             message.filter(|message| message["text"] == spec.prompt.as_str())
                         {

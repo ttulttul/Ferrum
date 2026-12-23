@@ -212,6 +212,10 @@ _ACP_LOCAL = {"driver": "acpRegistry", "displayName": "Fixture ACP",
               "config": {"source": "local", "commandPath": "fixture-acp", "commandArgs": ["--acp"]}}
 PROVIDER_SCENARIOS = [
     {"name": "codex turn", "instance": "codex", "model": "fixture", "scenario": "codex_turn.json"},
+    {"name": "codex scheduled trigger", "instance": "codex", "model": "fixture", "scenario": "codex_turn.json",
+     "dispatch": {"scheduledTaskId": "scheduled-task:fixture"}},
+    {"name": "codex agent trigger", "instance": "codex", "model": "fixture", "scenario": "codex_turn.json",
+     "dispatch": {"createdBy": "agent", "creationSource": "mcp"}},
     # The message carries uploads: claimed for the thread, shown on it, and sent to the CLI.
     {"name": "codex attachments", "instance": "codex", "model": "fixture", "scenario": "codex_turn.json",
      "uploads": _UPLOADS},

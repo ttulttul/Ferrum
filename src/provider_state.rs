@@ -1093,6 +1093,7 @@ pub(crate) fn provider_turn(
         driver: driver.to_owned(),
         report_startup_phase: matches!(driver, provider::CLAUDE_AGENT | provider::ANTIGRAVITY),
         restart_continuation: false,
+        turn_trigger: None,
         instance_id: instance_id.to_owned(),
         binary_path: text("binaryPath"),
         launch_args: split_args(&text("launchArgs")),
@@ -1216,6 +1217,25 @@ pub(crate) fn split_args(text: &str) -> Vec<String> {
         args.push(current);
     }
     args
+}
+
+/// Codex distinguishes agent requests and automated notifications from user input.
+pub(crate) fn codex_turn_trigger(message: &Value) -> Option<String> {
+    let trigger = match (
+        message["createdBy"].as_str(),
+        message["creationSource"].as_str(),
+    ) {
+        _ if message["scheduledTaskId"].is_string() => "automation",
+        (Some("agent"), source)
+            if source == Some("mcp") || message["senderThreadId"].is_string() =>
+        {
+            "agent"
+        }
+        (Some("agent"), Some("server")) => "automation",
+        (Some("user"), Some("web" | "mobile")) => "user",
+        _ => return None,
+    };
+    Some(trigger.into())
 }
 
 #[cfg(test)]

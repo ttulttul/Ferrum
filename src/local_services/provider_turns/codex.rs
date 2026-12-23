@@ -769,6 +769,9 @@ impl Session {
                 mcp.device_tools,
             );
         }
+        if let Some(trigger) = &provider.turn_trigger {
+            turn_params["turnTrigger"] = json!(trigger);
+        }
         let started = self.request("turn/start", turn_params).await?;
         if let Some(id) = started["turn"]["id"].as_str() {
             self.turn_started(id);
