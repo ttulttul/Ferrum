@@ -1182,7 +1182,7 @@ pub(super) async fn read<S: McpHost>(
         "resultContextTransferId": null,
         "latestTerminalRunId": null,
         "latestTerminalStatus": if terminal { json!(status) } else { Value::Null },
-        "latestTerminalSummary": if terminal { task["result"].clone() } else { Value::Null },
+        "latestTerminalSummary": null,
         "latestTerminalResultContextTransferId": null,
         "hasPendingQuestion": false,
         "pendingApproval": null,

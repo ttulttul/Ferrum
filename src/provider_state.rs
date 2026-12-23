@@ -1242,6 +1242,17 @@ pub(crate) fn codex_turn_trigger(message: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn codex_trigger_uses_the_persisted_author_and_prioritizes_schedules() {
+        let mut message = json!({"createdBy":"agent","creationSource":"mcp"});
+        assert_eq!(codex_turn_trigger(&message).as_deref(), Some("agent"));
+        message["scheduledTaskId"] = json!("task:1");
+        assert_eq!(codex_turn_trigger(&message).as_deref(), Some("automation"));
+        message["scheduledTaskId"] = Value::Null;
+        message["createdBy"] = json!("user");
+        assert_eq!(codex_turn_trigger(&message), None);
+    }
+
+    #[test]
     fn a_fresh_session_opens_its_own_provider_thread_and_leaves_the_last_idle() {
         use uuid::Uuid;
         let (first, second, fresh) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());

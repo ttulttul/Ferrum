@@ -3467,14 +3467,13 @@ impl<'a> Turn<'a> {
             "edit" | "delete" | "move" => {
                 item.kind = "file_change".into();
                 item.title = Some("Changed files".into());
-                let path = tool_path(tool);
-                item.fields.insert(
-                    "fileName".into(),
-                    json!(path
-                        .clone()
-                        .or_else(|| tool.title.clone())
-                        .unwrap_or_else(|| "File change".into())),
-                );
+                let name = tool_path(tool)
+                    .or_else(|| tool.title.clone())
+                    .unwrap_or_else(|| "File change".into());
+                if let Some(operation) = file_operation(tool, kind, &name) {
+                    item = item.with("operation", operation);
+                }
+                item.fields.insert("fileName".into(), json!(name));
                 if let Some(diff) = unified_diff(tool) {
                     item.fields.insert("diffStr".into(), json!(diff));
                 }
@@ -4050,6 +4049,37 @@ fn tool_command(tool: &Tool) -> Option<String> {
         })
 }
 
+fn file_operation<'a>(tool: &Tool, kind: &'a str, name: &str) -> Option<&'a str> {
+    if !tool.changed_paths.only_target(name) {
+        return None;
+    }
+    let mut diffs = tool
+        .content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["type"] == "diff");
+    let first = diffs.next();
+    if diffs.next().is_some() {
+        return None;
+    }
+    if kind != "edit" {
+        return Some(kind);
+    }
+    let diff = first?;
+    if diff["path"].as_str()?.trim() != name
+        || !diff["newText"].is_string()
+        || !diff["patch"].is_null()
+    {
+        return None;
+    }
+    Some(if diff["oldText"].is_null() {
+        "create"
+    } else {
+        "edit"
+    })
+}
+
 fn tool_path(tool: &Tool) -> Option<String> {
     for source in [&tool.raw_input, &tool.raw_output] {
         for key in ["path", "filePath", "file_path"] {
@@ -4291,6 +4321,21 @@ fn unified_diff(tool: &Tool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operations_require_a_single_target_and_distinguish_empty_files() {
+        let mut tool = Tool {
+            content: json!([{"type":"diff","path":"a","newText":"x"}]),
+            ..Default::default()
+        };
+        tool.changed_paths.observe_content(&tool.content[0]);
+        assert_eq!(file_operation(&tool, "edit", "a"), Some("create"));
+        tool.content[0]["oldText"] = json!("");
+        assert_eq!(file_operation(&tool, "edit", "a"), Some("edit"));
+        tool.changed_paths
+            .observe_content(&json!({"type":"diff","path":"b"}));
+        assert_eq!(file_operation(&tool, "edit", "a"), None);
+    }
 
     #[test]
     fn a_permission_names_its_command_from_the_request_or_its_call() {

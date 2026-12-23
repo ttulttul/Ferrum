@@ -220,7 +220,7 @@
     "toolCallId": "call_1",
     "toolName": "bash",
     "args": {
-     "command": "echo hi"
+     "command": "echo hi", "description": "Print a greeting"
     }
    }
   },

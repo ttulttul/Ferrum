@@ -3333,6 +3333,10 @@ mod tests {
             "Delegated task t3 in child thread thread:child [failed]. Use task_status with taskId t3 to read the result."
         );
         assert_eq!(
+            wake_detail(&[json!("t2")], &tasks),
+            "Delegated task t2 reached a terminal state. Use task_status with taskId t2 to read the result."
+        );
+        assert_eq!(
             completion_text(&[json!("t2")]),
             r#"Delegated task finished. Read the result with task_status {"taskId":"t2"}"#
         );

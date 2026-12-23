@@ -229,7 +229,7 @@ PROVIDER_SCENARIOS = [
     {"name": "codex turn", "instance": "codex", "model": "fixture", "scenario": "codex_turn.json"},
     {"name": "codex scheduled trigger", "instance": "codex", "model": "fixture", "scenario": "codex_turn.json",
      "dispatch": {"scheduledTaskId": "scheduled-task:fixture"}},
-    {"name": "codex agent trigger", "instance": "codex", "model": "fixture", "scenario": "codex_turn.json",
+    {"name": "codex client claiming agent", "instance": "codex", "model": "fixture", "scenario": "codex_turn.json",
      "dispatch": {"createdBy": "agent", "creationSource": "mcp"}},
     {"name": "codex native audio", "instance": "codex", "model": "fixture", "scenario": "codex_audio.json",
      "statusBeforeTurn": True, "uploads": _AUDIO},
@@ -1593,7 +1593,7 @@ def live_content(live):
 
 
 # Codex request params that carry the thread's runtime mode.
-CODEX_POLICY_KEYS = ("approvalPolicy", "approvalsReviewer", "sandbox", "sandboxPolicy")
+CODEX_POLICY_KEYS = ("approvalPolicy", "approvalsReviewer", "sandbox", "sandboxPolicy", "turnTrigger")
 # Claude Code flags that carry it.
 CLAUDE_POLICY_FLAGS = ("--permission-mode", "--permission-prompt-tool", "--allow-dangerously-skip-permissions")
 

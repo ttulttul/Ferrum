@@ -4,7 +4,7 @@
   "seconds": {
     "codex audio unsupported": 16.0,
     "codex native audio": 16.0,
-    "codex agent trigger": 10.0,
+    "codex client claiming agent": 10.0,
     "codex scheduled trigger": 10.0,
     "acp approval": 9.7,
     "acp approval declined": 11.2,
