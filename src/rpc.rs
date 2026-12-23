@@ -3848,6 +3848,12 @@ pub(crate) async fn scheduled_task_upsert(state: &Arc<AppState>, params: &Value)
     task["sendMode"] = send_mode;
     if existing
         .as_ref()
+        .is_some_and(|task| task["lastRunInProgress"] == true)
+    {
+        task["lastRunInProgress"] = json!(true);
+    }
+    if existing
+        .as_ref()
         .is_some_and(|task| task["lastRunQueued"] == true)
     {
         task["lastRunQueued"] = json!(true);

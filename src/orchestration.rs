@@ -3732,7 +3732,16 @@ async fn apply_command<H: CommandHost>(
                     "No orchestration projection exists for thread {source_thread_id}."
                 )));
             };
-            if source_point == "latest_stable"
+            if command["sideChat"] == true {
+                if source.row["lineage"]["sideChat"] == true {
+                    anyhow::bail!("A side chat cannot start another side chat.");
+                }
+                if source.row["lineage"]["relationshipToParent"] == "subagent"
+                    || source.row["delegatedFrom"].is_object()
+                {
+                    anyhow::bail!("A subagent cannot start a side chat.");
+                }
+            } else if source_point == "latest_stable"
                 && !source.runs.iter().any(|run| run.status == "completed")
             {
                 return Err(anyhow::anyhow!(

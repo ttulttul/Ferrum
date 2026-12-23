@@ -1256,6 +1256,7 @@
         "thread_queue_parity.py",
         "thread_send_modes_parity.py",
         "v0116_features_parity.py",
+        "v0117_features_parity.py",
         "workers_initial_sync_parity.py"
       ],
       "validationOnly": false,
@@ -1489,6 +1490,7 @@
         "thread_history_parity.py",
         "thread_queue_parity.py",
         "v0116_features_parity.py",
+        "v0117_features_parity.py",
         "worktree_launch_parity.py"
       ],
       "validationOnly": false,
@@ -2524,6 +2526,7 @@
         "project_clone_parity.py",
         "storage_cleanup_parity.py",
         "v0116_features_parity.py",
+        "v0117_features_parity.py",
         "workers_initial_sync_parity.py"
       ],
       "validationOnly": false,
@@ -4117,7 +4120,8 @@
       "auth": "session (orchestration:read)",
       "usage": "client",
       "existingCoverage": [
-        "secret_request_parity.py"
+        "secret_request_parity.py",
+        "v0117_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [
@@ -4144,7 +4148,8 @@
         "client_thread_parity.py",
         "mcp_parity.py",
         "shared_store_parity.py",
-        "v0116_features_parity.py"
+        "v0116_features_parity.py",
+        "v0117_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [],
@@ -5996,8 +6001,10 @@
       "stream": false,
       "auth": "session (orchestration:operate)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
+      "validationOnly": false,
       "clientHarness": [],
       "knownGaps": []
     },

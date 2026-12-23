@@ -175,7 +175,15 @@ pub(crate) fn thread_row(
         row[key.as_str()] = value.clone();
     }
     if let Some(fields) = row.as_object_mut() {
-        fields.remove("appTurnItems");
+        for key in [
+            "appTurnItems",
+            "delegatedFrom",
+            "workflowRun",
+            "handoff",
+            "group",
+        ] {
+            fields.remove(key);
+        }
     }
     // Links follow the conversation. Only the source watches or owns a review.
     if let Some(links) = row["pullRequests"].as_array_mut() {

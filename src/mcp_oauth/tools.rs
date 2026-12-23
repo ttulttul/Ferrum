@@ -1307,6 +1307,14 @@ fn scheduled_task_summary(task: &Value) -> Value {
         "freshSession": task["threadMode"] == "fresh_session", "schedule": task["schedule"],
         "nextRunAt": task["nextRunAt"], "lastRunStatus": task["lastRunStatus"]
     });
+    if task["lastRunQueued"] == true {
+        summary["lastRunQueued"] = json!(true);
+    }
+    if task["lastRunStatus"] == "succeeded"
+        && (task["lastRunQueued"] == true || task["lastRunInProgress"] == true)
+    {
+        summary["lastRunStatus"] = json!("running");
+    }
     if let Some(has_secret) = task["webhook"]["hasSecret"].as_bool() {
         summary["webhookSignature"] = json!(if has_secret { "set" } else { "none" });
     }

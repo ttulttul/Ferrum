@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Compare v0.1.17 statev2 writes, upgrades and replay in isolated homes."""
+import argparse
+from contextlib import ExitStack, closing
+from pathlib import Path
+import secrets
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import time
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+
+from client_initial_sync_parity import PROJECT, THREAD, rpc, seed
+from parity_harness import managed_server, server_env, assert_nothing_escaped
+from long_thread_parity import subscribe, parity_cursor, history
+from secret_request_parity import first_chunk
+from v0116_features_parity import rpc_exit
+
+
+def inspect(path, upgraded):
+    with closing(sqlite3.connect(path)) as db:
+        ledger = db.execute("SELECT migration_id,name FROM effect_sql_migrations ORDER BY 1").fetchall()
+        assert len(ledger) == 164 and ledger[-1] == (164, "ProviderThreadNativeIdIndex")
+        if upgraded:
+            assert db.execute("SELECT send_mode,last_run_queued FROM scheduled_tasks WHERE task_id='legacy'").fetchone() == ("queue", 0)
+            assert db.execute("SELECT cjk_bigrams FROM orchestration_v2_projection_messages WHERE message_id='legacy'").fetchone() == ("東京 京駅",)
+        return ledger, db.execute("SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY 1,2").fetchall()
+
+
+def run(command, home, legacy):
+    db = home / "userdata/statev2.sqlite"
+    if legacy:
+        db.parent.mkdir(parents=True)
+        shutil.copyfile(legacy, db)
+    workspace = home / "workspace"
+    workspace.mkdir(parents=True)
+    task = dict(id="task:send", projectId=PROJECT, title="Check", prompt="Synthetic",
+                enabled=False, schedule=dict(type="interval", everyMs=60000),
+                threadId=THREAD, threadMode="continue", workspaceStrategy=dict(type="root"),
+                modelSelection=dict(instanceId="codex", model="fixture"),
+                runtimeMode="full-access", interactionMode="default")
+    fork = dict(type="thread.fork", commandId="fork", sideChat=True, sourceThreadId=THREAD,
+                targetThreadId="thread:fork", sourcePoint=dict(type="latest_stable"),
+                createdBy="user", creationSource="web")
+    observations = {}
+    for restart in (False, True):
+        with ExitStack() as stack:
+            url, cookie = managed_server(stack, shlex.split(command), home,
+                                         secrets.token_urlsafe(32), secrets.token_bytes(32))
+            def call(method, payload):
+                return rpc(url, cookie, method, payload)
+
+            dispatch = "orchestration.dispatchCommand"
+            if not restart:
+                seed(url, cookie, workspace)
+                for mode in (None, "auto", None):
+                    saved = call("scheduledTasks.upsert", {**task, **({"sendMode": mode} if mode else {})})
+                    observations.setdefault("modes", []).append(saved["task"]["sendMode"])
+                assert observations["modes"] == ["queue", "auto", "auto"]
+                call(dispatch, dict(type="thread.pull-request.link", commandId="link", threadId=THREAD,
+                                    host="github.com", repository="Example/Repo", number=23,
+                                    url="https://github.com/Example/Repo/pull/23", source="manual"))
+                call(dispatch, fork)
+                other = home / "other"
+                other.mkdir()
+                call("projects.mutate", dict(type="project.create", commandId="other",
+                     projectId="project:other", title="Other", workspaceRoot=str(other)))
+                call("threads.moveWorkspace", dict(threadId=THREAD, target=dict(type="project", projectId="project:other")))
+                if not legacy:
+                    # The offline fake home has no provider. Wait for the terminal error
+                    # before extending this synthetic turn with more timeline entries.
+                    call(dispatch, dict(type="message.dispatch", commandId="turn", threadId=THREAD,
+                         messageId="message:1", text="東京駅 東京", attachments=[], createdBy="user",
+                         creationSource="web", dispatchMode=dict(type="start_immediately")))
+                    deadline = time.monotonic() + 30
+                    while True:
+                        projection = call("orchestration.getThreadProjection", {"threadId": THREAD})
+                        if projection["turnItems"] and projection["turnItems"][-1]["type"] == "error":
+                            break
+                        assert time.monotonic() < deadline, "synthetic turn did not settle"
+                        time.sleep(0.2)
+            else:
+                call(dispatch, fork)  # command receipt must survive a process restart
+            tasks = first_chunk(SimpleNamespace(url=url, cookie=cookie), "scheduledTasks.subscribe")["tasks"]
+            current = next(t for t in tasks if t["id"] == task["id"])
+            assert current["projectId"] == "project:other" and current["sendMode"] == "auto"
+            assert "lastRunQueued" not in current
+            found = call("orchestration.getThreadProjection", {"threadId": "thread:fork"})
+            links = found.get("projection", found)["thread"]["pullRequests"]
+            assert [link["number"] for link in links] == [23]
+            observations[restart] = [{k: v for k, v in link.items() if k != "linkedAt"} for link in links]
+            error = rpc_exit(url, cookie, "threads.moveWorkspace",
+                             dict(threadId="unknown", target=dict(type="scratch")))
+            assert error["_tag"] == "Failure"
+            observations["missing"] = error
+        observations["schema"] = inspect(db, legacy is not None)
+        if not restart and not legacy:
+            with closing(sqlite3.connect(db)) as conn:
+                pairs = conn.execute("SELECT cjk_bigrams FROM orchestration_v2_projection_messages WHERE message_id='message:1'").fetchone()
+                assert pairs == ("東京 京駅",), pairs
+    return observations
+
+
+def gap_read(command, home, fixture):
+    db = home / "userdata/statev2.sqlite"
+    db.parent.mkdir(parents=True)
+    with closing(sqlite3.connect(fixture)) as source, closing(sqlite3.connect(db)) as target:
+        source.backup(target)
+    with ExitStack() as stack:
+        url, cookie = managed_server(stack, shlex.split(command), home,
+                                     secrets.token_urlsafe(32), secrets.token_bytes(32))
+        snapshot = subscribe(url, cookie, {"acceptHistoryGap": True}, THREAD)
+        gap = snapshot["historyGapCursor"]
+        rows = snapshot["projection"]["visibleTurnItems"]
+        assert rows[0]["item"]["type"] == "user_message"
+        assert "historyGapCursor" not in subscribe(url, cookie, {}, THREAD)
+        page = history(url, cookie, THREAD, {"cursor": gap})
+        assert page["status"] == 200 and page["body"]["items"]
+        return (parity_cursor(gap), snapshot["hasMoreHistory"],
+            [r["sourceItemId"] for r in rows],
+            [r["sourceItemId"] for r in page["body"]["items"]])
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--original-command", required=True)
+    parser.add_argument("--rust-command", required=True)
+    args = parser.parse_args()
+    with TemporaryDirectory() as temp:
+        root = Path(temp)
+        server = next(Path(arg).resolve().parents[1] for arg in shlex.split(args.original_command)
+                      if arg.endswith("/src/bin.ts"))
+        legacy = root / "legacy.sqlite"
+        subprocess.run(["node", str(Path(__file__).with_name("v0117_upgrade.mjs")), server, legacy],
+                       env=server_env(root), check=True, stdout=subprocess.DEVNULL)
+        for label, source in [("fresh", None), ("upgraded", legacy)]:
+            reference = run(args.original_command, root / label / "reference", source)
+            rust = run(args.rust_command, root / label / "rust", source)
+            for key in reference:
+                assert reference[key] == rust[key], (key, reference[key], rust[key])
+            print(f"{label}: schema, scheduled tasks, workspace move, fork, restart, replay and refusal matched")
+
+        # Give both readers identical timeline rows, independent of any local event log.
+        fixture = root / "fresh/reference/userdata/statev2.sqlite"
+        subprocess.run(["node", str(Path(__file__).with_name("v0117_long_turn.mjs")), fixture, THREAD],
+                       env=server_env(root), check=True)
+        expected = gap_read(args.original_command, root / "gap/reference", fixture)
+        actual = gap_read(args.rust_command, root / "gap/rust", fixture)
+        assert actual == expected, (expected[0], actual[0])
+        print("long turn: opt-in prompt, gap cursor and older page matched")
+        assert_nothing_escaped()
+
+
+if __name__ == "__main__":
+    main()

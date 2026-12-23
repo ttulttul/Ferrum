@@ -560,6 +560,79 @@ fn bounded_messages(projection: &Value, turn_items: &[Value]) -> Vec<Value> {
 /// `buildBoundedThreadProjection` with `PAGE_POLICY`: the projection with only its newest window
 /// of the timeline, and the cursor to the turns before it.
 pub(crate) fn bounded_projection(projection: &Value, seq: u64) -> (Value, Option<String>, bool) {
+    let (projection, cursor, more, _) = bounded_with_prompt(projection, seq, None);
+    (projection, cursor, more)
+}
+
+pub(crate) const PROMPT_LIMIT: usize = PAGE_POLICY.max_encoded_bytes / 4;
+
+// The last input that actually starts a turn must be a user prompt. A wake
+// notification in a different run breaks the connection to an older prompt.
+pub(crate) fn last_prompt<'a>(items: &[&'a Value]) -> Option<&'a Value> {
+    let starts = turn_starts(items);
+    starts
+        .iter()
+        .rposition(|start| *start)
+        .map(|i| items[i])
+        .filter(|i| is_user_turn(i))
+}
+
+pub(crate) fn snapshot_with_gap(
+    projection: &Value,
+    windowed: bool,
+    seq: u64,
+    items: &[Value],
+    defer: bool,
+) -> (Value, Option<String>, bool, Option<String>) {
+    let read = if windowed {
+        window_read(projection)
+    } else {
+        let work = defer.then(|| crate::deferred_work::WorkContext::of(projection, items));
+        snapshot_read(projection, &Kept::of(projection, items), work.as_ref())
+    };
+    let candidate = || {
+        let rows = array(&read, "visibleTurnItems");
+        let first = item(rows.first()?)["ordinal"].as_u64()?;
+        if projection["thread"]["forkedFrom"]["type"] == "run"
+            || rows
+                .iter()
+                .any(|row| row["visibility"] != "local" || is_user_turn(item(row)))
+        {
+            return None;
+        }
+        let (prompt, earlier) = if windowed {
+            let saved = &projection[KEPT_FIELD]["prompt"];
+            (saved.get("item")?, saved["earlier"] == true)
+        } else {
+            let timeline = array(projection, "visibleTurnItems");
+            let inputs = timeline
+                .iter()
+                .map(item)
+                .take_while(|i| i["ordinal"].as_u64().is_some_and(|o| o <= first))
+                .filter(|i| matches!(i["type"].as_str(), Some("user_message" | "notification")))
+                .collect::<Vec<_>>();
+            let prompt = last_prompt(&inputs)?;
+            (
+                prompt,
+                item(timeline.first()?)["ordinal"].as_u64()? < prompt["ordinal"].as_u64()?,
+            )
+        };
+        if prompt["ordinal"].as_u64()? >= first || bytes_of(prompt) > PROMPT_LIMIT {
+            return None;
+        }
+        Some((
+            json!({"position":0,"visibility":"local","sourceThreadId":projection["thread"]["id"],"sourceItemId":prompt["id"],"item":prompt}),
+            earlier,
+        ))
+    };
+    bounded_with_prompt(&read, seq, candidate())
+}
+
+fn bounded_with_prompt(
+    projection: &Value,
+    seq: u64,
+    prompt: Option<(Value, bool)>,
+) -> (Value, Option<String>, bool, Option<String>) {
     let thread_id = projection["thread"]["id"]
         .as_str()
         .unwrap_or_default()
@@ -625,8 +698,46 @@ pub(crate) fn bounded_projection(projection: &Value, seq: u64) -> (Value, Option
         }
     };
     let rows = array(&control, "visibleTurnItems").to_vec();
-    let (mut visible, cursor, has_more) =
-        select_older(&rows, rows.len(), seq, window_policy, &cost);
+    let budget = window_policy.max_encoded_bytes;
+    let prompt_bytes = prompt.as_ref().map_or(0, |(row, _)| cost(row));
+    let mut gap = None;
+    let select = |bytes| {
+        select_older(
+            &rows,
+            rows.len(),
+            seq,
+            Policy {
+                max_encoded_bytes: bytes,
+                ..window_policy
+            },
+            &cost,
+        )
+    };
+    let (mut visible, mut cursor, mut has_more) = select(budget.saturating_sub(prompt_bytes));
+    if let Some((row, earlier)) = prompt {
+        if visible.iter().map(cost).sum::<usize>() + prompt_bytes > budget {
+            (visible, cursor, has_more) = select(budget);
+        } else if let Some(first) = visible.first().filter(|_| {
+            visible
+                .iter()
+                .find_map(|r| item(r)["runId"].as_str())
+                .is_some_and(|id| item(&row)["runId"] == id)
+        }) {
+            let at = |r: &Value| {
+                encode_cursor(
+                    seq,
+                    &thread_id,
+                    r["sourceItemId"].as_str().unwrap_or_default(),
+                    0,
+                    item(r)["ordinal"].as_u64(),
+                )
+            };
+            gap = cursor.take().or_else(|| Some(at(first)));
+            cursor = earlier.then(|| at(&row));
+            has_more = earlier;
+            visible.insert(0, row);
+        }
+    }
     renumber(&mut visible);
     let mut turn_items: Vec<Value> = visible
         .iter()
@@ -700,7 +811,7 @@ pub(crate) fn bounded_projection(projection: &Value, seq: u64) -> (Value, Option
     bounded["messages"] = json!(messages);
     bounded["turnItems"] = json!(turn_items);
     bounded["visibleTurnItems"] = json!(visible);
-    (bounded, cursor, has_more)
+    (bounded, cursor, has_more, gap)
 }
 
 /// `THREAD_HISTORY_SNAPSHOT_ROW_LIMIT`, the snapshot read's row limit.
@@ -1531,6 +1642,26 @@ mod tests {
         let cursor = decode_cursor(&cursor.unwrap()).unwrap();
         assert_eq!((cursor.si.as_str(), cursor.p), ("item:48", 4));
         assert_eq!(bounded["visibleTurnItems"][0]["sourceItemId"], "item:48");
+    }
+
+    #[test]
+    fn a_prompt_before_a_long_turn_has_an_independent_gap_cursor() {
+        let mut rows = vec![row(0, "user_message", true)];
+        rows.extend((1..510).map(|i| row(i, "reasoning", false)));
+        for (i, row) in rows.iter_mut().enumerate() {
+            row["item"]["ordinal"] = json!(i + 1);
+            row["item"]["runId"] = json!("run:0");
+        }
+        let mut projection = json!({"thread":{"id":"thread:t"},"visibleTurnItems":rows,
+            "turnItems":[],"messages":[],"plans":[],"contextHandoffs":[],"runs":[]});
+        let (bounded, cursor, more, gap) = snapshot_with_gap(&projection, false, 7, &[], false);
+        assert!(!more && cursor.is_none());
+        assert_eq!(bounded["visibleTurnItems"][0]["sourceItemId"], "item:0");
+        assert_eq!(decode_cursor(&gap.unwrap()).unwrap().si, "item:435");
+        projection["visibleTurnItems"][0]["item"]["text"] = json!("x".repeat(PROMPT_LIMIT));
+        assert!(snapshot_with_gap(&projection, false, 7, &[], false)
+            .3
+            .is_none());
     }
 
     #[test]

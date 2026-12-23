@@ -455,6 +455,7 @@ mod native {
             "error": {
                 "_tag": "OrchestrationDispatchCommandError",
                 "message": message,
+                "cause": {"name":"ThreadWorkspaceError","message":message},
             }
         }))
     }

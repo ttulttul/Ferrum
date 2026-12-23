@@ -1576,17 +1576,32 @@ impl Thread {
             .max();
         // Only the newest window of the timeline, with a cursor to the turns before it, as the
         // reference's getThreadSnapshotWindow and buildBoundedThreadProjection give it.
-        let (bounded, history_cursor, has_more_history) = if windowed {
-            crate::thread_history::bounded_snapshot_of_window(&projection, sequence)
+        let defer = options["acceptDeferredWork"] == true;
+        let (bounded, history_cursor, has_more_history, gap) = if options["acceptHistoryGap"]
+            == true
+        {
+            if windowed {
+                crate::thread_history::snapshot_with_gap(&projection, true, sequence, &[], defer)
+            } else {
+                self.with_stored_turn_items(|items| {
+                    crate::thread_history::snapshot_with_gap(
+                        &projection,
+                        false,
+                        sequence,
+                        items,
+                        defer,
+                    )
+                })
+            }
         } else {
-            self.with_stored_turn_items(|items| {
-                crate::thread_history::bounded_snapshot(
-                    &projection,
-                    sequence,
-                    items,
-                    options["acceptDeferredWork"] == true,
-                )
-            })
+            let (bounded, cursor, more) = if windowed {
+                crate::thread_history::bounded_snapshot_of_window(&projection, sequence)
+            } else {
+                self.with_stored_turn_items(|items| {
+                    crate::thread_history::bounded_snapshot(&projection, sequence, items, defer)
+                })
+            };
+            (bounded, cursor, more, None)
         };
         projection = bounded;
         if options["acceptDedupedBodies"] == true {
@@ -1607,6 +1622,9 @@ impl Thread {
         // The reference's field order (ThreadStream.boundedSnapshotResponseFields).
         let mut item = json!({"kind":"snapshot","snapshotSequence":sequence,"projection":projection,
             "historyCursor":history_cursor,"hasMoreHistory":has_more_history,"latestLocalTurnOrdinal":latest_local_turn_ordinal});
+        if let Some(cursor) = gap {
+            item["historyGapCursor"] = json!(cursor);
+        }
         if omitted {
             item["turnItemsOmitLocalVisible"] = json!(true);
         }
@@ -1889,6 +1907,10 @@ pub(crate) fn wire_window_of(
         items.extend(records.cards.iter().map(crate::wire_items::wire_item));
     }
     projection[crate::thread_history::KEPT_FIELD] = records.kept.to_value();
+    if let Some((prompt, earlier)) = records.prompt {
+        projection[crate::thread_history::KEPT_FIELD]["prompt"] =
+            json!({"item":crate::wire_items::wire_item(&prompt),"earlier":earlier});
+    }
     projection
 }
 

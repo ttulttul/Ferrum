@@ -168,6 +168,7 @@ pub(super) async fn thread_snapshot(
             &json!({"acceptBoundedSnapshot": true,
                 "acceptCompactTurnItems": flag("compactTurnItems"),
                 "acceptDedupedBodies": flag("dedupeBodies"),
+                "acceptHistoryGap": flag("historyGap"),
                 "acceptDeferredWork": flag("deferWork"),
                 "acceptCompactIds": flag("compactIds")}),
         );

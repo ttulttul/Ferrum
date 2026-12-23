@@ -92,6 +92,9 @@ impl Database {
             "runCount":row.get::<_,i64>("run_count")?
         });
         task["sendMode"] = json!(text("send_mode")?);
+        if text("pending_outcome_message_id")?.is_some() {
+            task["lastRunInProgress"] = json!(true);
+        }
         if row.get::<_, bool>("last_run_queued")? {
             task["lastRunQueued"] = json!(true);
         }
@@ -257,12 +260,13 @@ impl Database {
         error: Option<&str>,
         next_run_at: Option<&str>,
         pending_outcome: Option<(&str, &str)>,
+        queued: bool,
     ) -> anyhow::Result<bool> {
         let (pending_thread, pending_message) = pending_outcome.unzip();
         let changed = self.conn.execute(
             "UPDATE scheduled_tasks
              SET updated_at=?3,next_run_at=?4,last_run_status=?5,last_run_error=?6,
-                 pending_outcome_thread_id=?7,pending_outcome_message_id=?8,
+                 pending_outcome_thread_id=?7,pending_outcome_message_id=?8,last_run_queued=?9,
                  run_count=run_count+1
              WHERE task_id=?1 AND last_run_status='running' AND last_run_at=?2",
             params![
@@ -274,6 +278,7 @@ impl Database {
                 error,
                 pending_thread,
                 pending_message,
+                queued,
             ],
         )?;
         Ok(changed != 0)
@@ -506,6 +511,7 @@ mod tests {
                 None,
                 Some("2026-01-01T00:03:01.000Z"),
                 None,
+                false,
             )
             .unwrap());
         let stored = db.get("due").unwrap().unwrap();
@@ -588,9 +594,13 @@ mod tests {
                 None,
                 Some("2026-01-01T00:02:01.000Z"),
                 Some(("thread:t1", "message:m1")),
+                true,
             )
             .unwrap());
-        assert!(db.mark_queued("tracked", "message:m1", true).unwrap());
+        assert_eq!(
+            db.get("tracked").unwrap().unwrap()["lastRunInProgress"],
+            true
+        );
         assert!(!db.mark_queued("tracked", "older", false).unwrap());
         assert_eq!(db.get("tracked").unwrap().unwrap()["lastRunQueued"], true);
         assert!(db.mark_queued("tracked", "message:m1", false).unwrap());

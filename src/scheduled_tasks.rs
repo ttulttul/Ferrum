@@ -474,6 +474,22 @@ async fn dispatch_claimed(state: Arc<AppState>, task: Value, started_ms: i64) ->
         Ok((thread_id, message_id)) => ("succeeded", None, Some(thread_id), Some(message_id)),
         Err(error) => ("failed", Some(error), None, None),
     };
+    let queued =
+        if let Some((thread_id, message_id)) = thread_id.as_deref().zip(message_id.as_deref()) {
+            state
+                .store
+                .read()
+                .await
+                .threads
+                .get(thread_id)
+                .is_some_and(|thread| {
+                    thread.runs.iter().any(|run| {
+                        run.status == "queued" && run.user_message_id.as_deref() == Some(message_id)
+                    })
+                })
+        } else {
+            false
+        };
     let recorded = {
         let mut database = state.scheduled_database.lock().await;
         let result = database.complete(
@@ -484,6 +500,7 @@ async fn dispatch_claimed(state: Arc<AppState>, task: Value, started_ms: i64) ->
             error.as_deref(),
             next.as_deref(),
             thread_id.as_deref().zip(message_id.as_deref()),
+            queued,
         );
         if let Err(error) = &result {
             tracing::warn!(%error, task_id = %id, "could not record scheduled task run");
