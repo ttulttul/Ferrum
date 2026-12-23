@@ -411,9 +411,6 @@ async fn run_call(
         }
     }
     if matches!(method, "homeWidgets.delete" | "homeWidgets.applyEdits") {
-        if params["id"].as_str().is_none_or(|s| s.trim().is_empty()) {
-            return Reply::defect("Expected a non-blank string\n  at [\"id\"]".into());
-        }
         let operation = if method == "homeWidgets.delete" {
             "delete"
         } else {
@@ -445,17 +442,7 @@ async fn run_call(
         };
     }
     if method == "secrets.storePasted" {
-        for key in ["threadId", "value"] {
-            if params[key].as_str().is_none_or(|s| s.trim().is_empty()) {
-                return Reply::defect(format!("Expected a non-blank string\n  at [{key:?}]"));
-            }
-        }
-        let value = params["value"].as_str().unwrap().trim();
-        if value.encode_utf16().count() > 4096 {
-            return Reply::defect(
-                "Expected a value with a length of at most 4096\n  at [\"value\"]".into(),
-            );
-        }
+        let value = crate::settings::schema::trim(params["value"].as_str().unwrap_or_default());
         let store = crate::secret_requests::Store::new(state.paths.secrets.clone());
         return match store.save_pasted(
             params["threadId"].as_str().unwrap().trim(),

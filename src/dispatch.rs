@@ -185,6 +185,16 @@ pub(crate) fn check(
         {
             return Err(Reply::defect(format!("Missing key\n  at [{key:?}]")));
         }
+        let strings: &[(&str, Option<usize>)] = match method {
+            "secrets.storePasted" => &[("threadId", None), ("value", Some(4096))],
+            "homeWidgets.delete" | "homeWidgets.applyEdits" => &[("id", None)],
+            _ => &[],
+        };
+        for &(field, limit) in strings {
+            if let Some(defect) = trimmed_non_blank_defect(&params[field], field, limit) {
+                return Err(Reply::defect(defect));
+            }
+        }
         if let Some(scope) =
             crate::auth_service::permissions::missing_rpc(principal, contract, params)
         {

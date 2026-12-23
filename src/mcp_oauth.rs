@@ -956,7 +956,16 @@ impl OAuth {
 
     fn validate(&self, req: Authorization, issuer: String) -> Result<Verified, Invalid> {
         let id = req.client_id.unwrap_or_default();
-        let client = self.client(&id).ok_or(Invalid::Page(UNKNOWN_CLIENT))?;
+        let client = self.client(&id).ok_or_else(|| {
+            let local = Url::parse(&issuer).is_ok_and(|url| {
+                matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+            });
+            Invalid::Page(if local {
+                "This T3 Code server doesn't recognize the app. If your agent runs on another computer, open this link on that computer."
+            } else {
+                UNKNOWN_CLIENT
+            })
+        })?;
         let redirect = req
             .redirect_uri
             .as_deref()
@@ -1346,7 +1355,15 @@ async fn authorize<S: McpHost>(
                     ("referrer-policy", "no-referrer"),
                     ("x-content-type-options", "nosniff"),
                 ],
-                include_str!("oauth_error.html").replace("{{description}}", desc),
+                include_str!("oauth_error.html").replace(
+                    "{{description}}",
+                    &desc
+                        .replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;")
+                        .replace('"', "&quot;")
+                        .replace(char::from(39), "&#39;"),
+                ),
             )
                 .into_response()
         }

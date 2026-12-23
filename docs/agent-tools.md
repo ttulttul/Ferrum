@@ -13,6 +13,11 @@ A thread with Agent browser access can run JavaScript, change the color scheme, 
 server browser tab. The Chromium parity suite exercises these tools against loopback pages
 through the fake provider CLI, including control handoff and project-level access refusals.
 
+The native server lists `t3_widget_set`, `t3_widget_list` and `t3_widget_delete` when
+`T3CODE_FEATURE_FLAGS` includes `home_widgets`. Clients can subscribe to widget changes
+and sync checklist and counter edits even when the agent tools are disabled. The v0.1.17
+suite checks tool visibility, live updates, stale edits and prompt buttons without a thread.
+
 Device discovery, boot, and screenshots depend on the host's iOS Simulator or Android Emulator.
 All four device tools are served on the native server. `scripts/device_tools_parity.py` checks them
 against loopback fakes without booting a real simulator or emulator: refusals when access is off, local

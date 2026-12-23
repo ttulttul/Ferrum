@@ -1663,13 +1663,25 @@ impl DeviceService {
             }
             let settings = self.settings.update(&json!({"patch":patch}), true)
                 .map_err(|cause| json!({"_tag":"DeviceOperationError","operation":"configure","reason":"settings_failed","cause":cause}))?;
+            let was_enabled = enabled;
             enabled = settings["enableDeviceSupport"] == true;
-            state["hostStatus"] = json!(if enabled { "idle" } else { "disabled" });
-            state["hostStatusDetail"] = Value::Null;
-            state["hostStatuses"] = json!({});
+            let changed = was_enabled != enabled
+                || state["agentAccessEnabled"] != settings["enableAgentDeviceAccess"]
+                || state["onboardingCompleted"] != settings["deviceOnboardingCompleted"];
+            if was_enabled != enabled {
+                state["hostStatus"] = json!(if enabled { "idle" } else { "disabled" });
+                state
+                    .as_object_mut()
+                    .unwrap()
+                    .shift_remove("hostStatusDetail");
+                state["hostStatuses"] = json!({});
+            }
             state["agentAccessEnabled"] = settings["enableAgentDeviceAccess"].clone();
             state["onboardingCompleted"] = settings["deviceOnboardingCompleted"].clone();
-            if !enabled || input["agentAccessEnabled"] == false {
+            if (was_enabled && !enabled)
+                || (preferences["enableAgentDeviceAccess"] == true
+                    && input["agentAccessEnabled"] == false)
+            {
                 self.stop_agent_locked(dir).await;
             }
             if enabled && input["agentAccessEnabled"] == false {
@@ -1684,7 +1696,7 @@ impl DeviceService {
                     self.ssh_stop_agent(config, dir).await;
                 }
             }
-            if !enabled {
+            if was_enabled && !enabled {
                 let hosts: Vec<SshConfig> = self
                     .ssh_hosts
                     .lock()
@@ -1719,10 +1731,10 @@ impl DeviceService {
                 state["sessions"] = json!([]);
                 state["devices"] = json!([]);
                 state["bootingDevices"] = json!([]);
-            } else if state.get("bootingDevices").is_none() {
-                state["bootingDevices"] = Value::Null;
             }
-            self.publish(&mut state);
+            if changed {
+                self.publish(&mut state);
+            }
             if enabled
                 && settings["enableAgentDeviceAccess"] == true
                 && input["agentAccessEnabled"] == true

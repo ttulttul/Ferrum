@@ -12,12 +12,26 @@ fn error(message: impl Into<String>, id: Option<&str>) -> Value {
 
 fn list(db: &Connection) -> Result<Value, Value> {
     let read = |_| error("Could not read Home Screen widgets.", None);
-    let mut s=db.prepare("SELECT widget_id,title,elements_json,thread_id,created_at,updated_at FROM home_widgets ORDER BY updated_at DESC").map_err(read)?;
-    let rows=s.query_map([],|row|{
- let mut widget=json!({"id":row.get::<_,String>(0)?,"title":row.get::<_,String>(1)?,"createdAt":row.get::<_,String>(4)?,"updatedAt":row.get::<_,String>(5)?});
- if let Some(thread)=row.get::<_,Option<String>>(3)? {widget["threadId"]=json!(thread);}
- Ok((widget,row.get::<_,String>(2)?))
- }).map_err(read)?;
+    let mut statement = db
+        .prepare(
+            "SELECT widget_id,title,elements_json,thread_id,created_at,updated_at
+         FROM home_widgets ORDER BY updated_at DESC",
+        )
+        .map_err(read)?;
+    let rows = statement
+        .query_map([], |row| {
+            let mut widget = json!({
+                "id": row.get::<_,String>(0)?,
+                "title": row.get::<_,String>(1)?,
+                "createdAt": row.get::<_,String>(4)?,
+                "updatedAt": row.get::<_,String>(5)?,
+            });
+            if let Some(thread) = row.get::<_, Option<String>>(3)? {
+                widget["threadId"] = json!(thread);
+            }
+            Ok((widget, row.get::<_, String>(2)?))
+        })
+        .map_err(read)?;
     let mut widgets = vec![];
     for row in rows {
         let (mut w, elements) = row.map_err(read)?;
@@ -102,7 +116,8 @@ impl super::Database {
                 Ok(json!({"id":id}))
             }
             "edit" => {
-                let save = |_| error("Could not save the widget's changes.", id);
+                let failed = || error("Could not save the widget's changes.", id);
+                let save = |_| failed();
                 let tx = self
                     .conn
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -118,8 +133,8 @@ impl super::Database {
                 let Some((elements, previous)) = row else {
                     return Ok(json!({"applied":0}));
                 };
-                let mut elements: Vec<Value> = serde_json::from_str(&elements)
-                    .map_err(|_| save(rusqlite::Error::InvalidQuery))?;
+                let mut elements: Vec<Value> =
+                    serde_json::from_str(&elements).map_err(|_| failed())?;
                 let applied = apply(&mut elements, input);
                 if applied == 0 {
                     return Ok(json!({"applied":0}));
@@ -160,7 +175,12 @@ impl super::Database {
                             Some(id),
                         ));
                     }
-                    tx.execute("UPDATE home_widgets SET title=?,elements_json=?,thread_id=?,updated_at=? WHERE widget_id=?",params![title,elements.to_string(),thread,updated,id]).map_err(fail)?;
+                    tx.execute(
+                        "UPDATE home_widgets SET title=?,elements_json=?,thread_id=?,updated_at=?
+                         WHERE widget_id=?",
+                        params![title, elements.to_string(), thread, updated, id],
+                    )
+                    .map_err(fail)?;
                     id.to_owned()
                 } else {
                     if tx
@@ -176,7 +196,11 @@ impl super::Database {
                         ));
                     }
                     let id = format!("home-widget:{}", uuid::Uuid::new_v4());
-                    tx.execute("INSERT INTO home_widgets(widget_id,title,elements_json,thread_id,created_at,updated_at) VALUES(?,?,?,?,?5,?5)",params![id,title,elements.to_string(),thread,updated]).map_err(fail)?;
+                    tx.execute(
+                        "INSERT INTO home_widgets(widget_id,title,elements_json,thread_id,created_at,updated_at)
+                         VALUES(?,?,?,?,?5,?5)",
+                        params![id,title,elements.to_string(),thread,updated],
+                    ).map_err(fail)?;
                     id
                 };
                 let widget = list(&tx)?["widgets"]

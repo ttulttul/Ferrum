@@ -13,8 +13,8 @@ import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from client_initial_sync_parity import PROJECT, THREAD, rpc, seed
-from parity_harness import http, encode, managed_server, server_env, assert_nothing_escaped
+from client_initial_sync_parity import PROJECT, THREAD, rpc, seed, socket as ws_socket
+from parity_harness import http, encode, recv_frame, managed_server, server_env, assert_nothing_escaped
 from long_thread_parity import subscribe, parity_cursor, history
 from secret_request_parity import first_chunk
 from v0116_features_parity import mcp_session, rpc_exit
@@ -62,9 +62,18 @@ def server_features(url, cookie, call, home):
 
 
 def widgets(url, cookie, call_tool):
-    client = SimpleNamespace(url=url, cookie=cookie)
+    with ws_socket(url, cookie) as ws:
+        ws.send(encode(dict(_tag="Request", id="widgets", tag="homeWidgets.subscribe",
+                            payload={}, headers=[])).decode())
+        return widget_changes(ws, url, cookie, call_tool)
+
+
+def widget_changes(ws, url, cookie, call_tool):
     def listing():
-        return first_chunk(client, "homeWidgets.subscribe")["widgets"]
+        frame = json.loads(recv_frame(ws, timeout=20))
+        assert frame["_tag"] == "Chunk", frame
+        ws.send(encode(dict(_tag="Ack", requestId="widgets")).decode())
+        return frame["values"][0]["widgets"]
 
     assert listing() == []
     elements = [
@@ -91,6 +100,11 @@ def widgets(url, cookie, call_tool):
     updated = dict(widget, elements=elements, updatedAt=change["updatedAt"])
     assert listing() == [updated] == call_tool("t3_widget_list")["widgets"]
     assert rpc(url, cookie, "homeWidgets.delete", {"id": widget_id}) == {"id": widget_id}
+    assert listing() == []
+    other = call_tool("t3_widget_set", title="Another", elements=[dict(type="text", text="Hello")])
+    assert listing() == [other["widget"]]
+    other_id = other["widget"]["id"]
+    assert call_tool("t3_widget_delete", id=other_id) == {"id": other_id}
     assert listing() == []
     return created["placement"], elements
 
@@ -142,6 +156,10 @@ def run(command, home, legacy):
                         assert not result.get("isError"), result
                         return result["content"][0]["text"]
                     observations["widgets"] = widgets(url, cookie, invoke)
+                    refused = tool("t3_widget_set", {"title": "Prompt", "elements": [
+                        dict(type="button", label="Ask", action=dict(type="prompt", text="Hello"))]})
+                    assert refused["result"]["isError"]
+                    observations["prompt_without_thread"] = refused
                     stock = invoke("t3_theme_read")["sidebarRowLayout"]
                     layout = dict(stock, middle=["title:wrap"])
                     assert invoke("t3_theme_set", sidebarRowLayout=layout) == {"published": False}

@@ -119,10 +119,10 @@ fn validate_layout(layout: &Value) -> Result<(), String> {
     for (line, values) in lines {
         let items = values.as_array().ok_or("Expected array")?;
         if line == "keep" {
-            if !items.is_empty()
-                && !(items.len() == 2
+            if !(items.is_empty()
+                || (items.len() == 2
                     && items.contains(&json!("middle"))
-                    && items.contains(&json!("bottom")))
+                    && items.contains(&json!("bottom"))))
             {
                 return Err("`keep` must be [] or [\"middle\", \"bottom\"].".into());
             }
