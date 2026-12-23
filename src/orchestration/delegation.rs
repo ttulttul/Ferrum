@@ -31,7 +31,7 @@ fn task_turn_item_id(command_id: &str) -> String {
 }
 /// A run's root node (`derive.rootNode`).
 pub(crate) fn root_node_id(run_id: &str) -> String {
-    join_id("node", &["run", run_id, "root"])
+    crate::provider_projection::attempt_ids(run_id, 1).1
 }
 
 /// `contextSourcePointForRun`: where in `projection`'s thread `run` left off.
@@ -3272,7 +3272,7 @@ mod tests {
         );
         assert_eq!(
             root_node_id("run:thread:t:ordinal:1"),
-            "node:run:run%3Athread%3At%3Aordinal%3A1:root"
+            "node:run:FwuGoqhaLDv9g-jZsf9LMf"
         );
     }
 

@@ -81,14 +81,26 @@ fn acp_session_id(instance: &str, thread_id: &str, run_id: &str) -> String {
     )
 }
 
-/// The id the reference gives a new provider thread's record: named after
-/// the run that opens it (`pending:<run id>`).
-fn pending_thread_id(driver: &str, run_id: &str) -> String {
+/// IdAllocator.compactDigest uses 22 base64url characters of the full digest.
+fn compact_digest(key: &str) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use sha2::{Digest, Sha256};
+    URL_SAFE_NO_PAD.encode(Sha256::digest(key.as_bytes()))[..22].to_owned()
+}
+
+pub(crate) fn pending_thread_id(driver: &str, run_id: &str) -> String {
+    let attempt = attempt_ids(run_id, 1).0;
     format!(
-        "provider-thread:provider:{}:native-thread:{}",
-        uri_component(driver),
-        uri_component(&format!("pending:{run_id}"))
+        "provider-thread:{}",
+        compact_digest(&join("pending", &[driver, &attempt]))
     )
+}
+
+fn opened_thread_id(thread: &crate::provider_state::ThreadRecord, first: &Run) -> String {
+    thread
+        .stored_id
+        .clone()
+        .unwrap_or_else(|| pending_thread_id(&thread.driver, &first.wire_id()))
 }
 
 fn join(prefix: &str, parts: &[&str]) -> String {
@@ -114,16 +126,16 @@ pub(crate) struct RunIds {
 /// `rootNode`/`rootNodeAttempt`): a run's first attempt's root node is the
 /// run's own.
 pub(crate) fn attempt_ids(run_id: &str, ordinal: u32) -> (String, String) {
-    let attempt = join("run-attempt:run", &[run_id]) + &format!(":attempt:{ordinal}");
-    let root = if ordinal <= 1 {
-        join("node:run", &[run_id]) + ":root"
-    } else {
-        join("node:run", &[run_id]) + &format!(":attempt:{ordinal}:root")
-    };
+    let digest = compact_digest(run_id);
+    let attempt = format!("run-attempt:{digest}:{ordinal}");
+    let mut root = format!("node:run:{digest}");
+    if ordinal > 1 {
+        root.push_str(&format!(":{ordinal}"));
+    }
     (attempt, root)
 }
 
-/// The ordinal at the end of an attempt id (`...:attempt:<n>`).
+/// Both legacy and compact attempt ids end in the attempt ordinal.
 fn attempt_ordinal(attempt: &str) -> u32 {
     attempt
         .rsplit(':')
@@ -342,8 +354,7 @@ impl Thread {
             .to_owned()
     }
 
-    /// The provider thread record's id, named after the run that first used
-    /// it (`pending:<run id>`), as the reference names a new thread's record.
+    /// Keep the saved id on resume. New records derive it from the opening attempt.
     pub(crate) fn provider_thread_id(&self) -> Option<String> {
         let Some(thread) = self.provider.thread.as_ref() else {
             // A run waiting to start (queued, preparing, or sent and not yet
@@ -355,7 +366,7 @@ impl Thread {
             return Some(pending_thread_id(&driver, &run.wire_id()));
         };
         let run = self.runs.iter().find(|run| run.id == thread.first_run)?;
-        Some(pending_thread_id(&thread.driver, &run.wire_id()))
+        Some(opened_thread_id(thread, run))
     }
 
     /// The provider thread a run not yet reported by its CLI opens or
@@ -372,7 +383,7 @@ impl Thread {
                     .find(|other| other.driver == driver)
                     .and_then(|other| {
                         let first = self.runs.iter().find(|r| r.id == other.first_run)?;
-                        Some(pending_thread_id(driver, &first.wire_id()))
+                        Some(opened_thread_id(other, first))
                     });
                 Some(earlier.unwrap_or_else(|| pending_thread_id(driver, &run.wire_id())))
             }
@@ -392,7 +403,7 @@ impl Thread {
             .runs
             .iter()
             .find(|candidate| candidate.id == *opened_by)?;
-        Some(pending_thread_id(&record.driver, &first.wire_id()))
+        Some(opened_thread_id(record, first))
     }
 
     /// Whether `run` was sent to a CLI that has not reported its thread
@@ -406,13 +417,34 @@ impl Thread {
             && !self.provider.runs.contains_key(&run.id)
     }
 
+    // The unique key is (run_id, attempt_ordinal). Reallocating a pre-164
+    // attempt under a compact id would insert a second row for that key.
+    pub(crate) fn saved_or_new_attempt_ids(&self, run_id: &str, ordinal: u32) -> (String, String) {
+        let saved = || {
+            let stored = self.stored.as_ref()?;
+            let (base, layer) = stored.parts().ok()?;
+            let row = layer
+                .into_iter()
+                .chain(std::iter::once(base))
+                .filter_map(|p| p["attempts"].as_array())
+                .flatten()
+                .find(|a| a["runId"] == run_id && a["attemptOrdinal"] == ordinal)?;
+            Some((
+                row["id"].as_str()?.to_owned(),
+                row["rootNodeId"].as_str()?.to_owned(),
+            ))
+        };
+        saved().unwrap_or_else(|| attempt_ids(run_id, ordinal))
+    }
+
     /// The ids of a [`Self::starting`] run's pending records.
     pub(crate) fn starting_run_ids(&self, run: &Run) -> Option<RunIds> {
         if !self.starting(run) {
             return None;
         }
         let run_id = run.wire_id();
-        let (attempt, root_node) = attempt_ids(&run_id, run.steering_restarts + 1);
+        let (attempt, root_node) =
+            self.saved_or_new_attempt_ids(&run_id, run.steering_restarts + 1);
         Some(RunIds {
             root_node,
             provider_thread: self.waiting_thread_id(run)?,
@@ -432,7 +464,8 @@ impl Thread {
             return None;
         }
         let run_id = run.wire_id();
-        let (attempt, root_node) = attempt_ids(&run_id, run.steering_restarts + 1);
+        let (attempt, root_node) =
+            self.saved_or_new_attempt_ids(&run_id, run.steering_restarts + 1);
         let driver = self
             .provider
             .thread
@@ -509,7 +542,7 @@ impl Thread {
         ordinal: u32,
     ) -> Option<RunIds> {
         let run_id = run.wire_id();
-        let (attempt, root_node) = attempt_ids(&run_id, ordinal);
+        let (attempt, root_node) = self.saved_or_new_attempt_ids(&run_id, ordinal);
         // A run that failed before the provider started a turn uses
         // `failed:<attempt>` as its provider turn id (`RunExecutionService`).
         let failed_before_start = !record.turn_started
@@ -948,7 +981,7 @@ impl Thread {
                 )
             };
             out.provider_threads.push(json!({
-                "id": pending_thread_id(&thread.driver, &first.wire_id()),
+                "id": opened_thread_id(thread,first),
                 "driver": thread.driver,
                 "providerInstanceId": instance,
                 "providerSessionId": session,
@@ -2638,6 +2671,7 @@ impl Thread {
 
 #[cfg(test)]
 mod tests {
+    use super::attempt_ids;
     use crate::workspace::provider::{ProviderEvent, RuntimeRequestOpen, TurnStatus};
     use crate::{Run, Thread};
     use serde_json::{json, Map, Value};
@@ -3202,14 +3236,10 @@ mod tests {
         // Sent again: pending records for attempt 2 until its turn starts.
         let pending = live.projection();
         let run = &pending["runs"][0];
-        assert!(run["activeAttemptId"]
-            .as_str()
-            .unwrap()
-            .ends_with(":attempt:2"));
-        assert!(run["rootNodeId"]
-            .as_str()
-            .unwrap()
-            .ends_with(":attempt:2:root"));
+        let wire = run["id"].as_str().unwrap();
+        let (second, root) = attempt_ids(wire, 2);
+        assert_eq!(run["activeAttemptId"], second);
+        assert_eq!(run["rootNodeId"], root);
         assert_eq!(run["userMessageId"], "message:restart");
         live.provider.apply(
             run_id,
@@ -3260,16 +3290,7 @@ mod tests {
             .filter(|node| node["kind"] == "root_turn")
             .map(|node| {
                 (
-                    node["id"]
-                        .as_str()
-                        .unwrap()
-                        .rsplit_once(":run:")
-                        .unwrap()
-                        .1
-                        .split_once(':')
-                        .unwrap()
-                        .1
-                        .to_owned(),
+                    node["id"].as_str().unwrap().to_owned(),
                     node["status"].clone(),
                 )
             })
@@ -3277,8 +3298,8 @@ mod tests {
         assert_eq!(
             roots,
             [
-                ("root".to_owned(), json!("interrupted")),
-                ("attempt:2:root".to_owned(), json!("completed")),
+                (attempt_ids(wire, 1).1, json!("interrupted")),
+                (root, json!("completed")),
             ]
         );
         let turns: Vec<_> = projection["providerTurns"]
@@ -3289,7 +3310,7 @@ mod tests {
                 (
                     t["ordinal"].clone(),
                     t["status"].clone(),
-                    t["runAttemptId"].as_str().unwrap().ends_with(":attempt:2"),
+                    t["runAttemptId"] == second,
                 )
             })
             .collect();
@@ -3302,10 +3323,7 @@ mod tests {
         );
         let run = &projection["runs"][0];
         assert_eq!(run["status"], "completed");
-        assert!(run["activeAttemptId"]
-            .as_str()
-            .unwrap()
-            .ends_with(":attempt:2"));
+        assert_eq!(run["activeAttemptId"], second);
     }
 
     #[test]
@@ -3751,5 +3769,26 @@ mod tests {
             4,
         );
         assert_eq!(status(&live), "running");
+    }
+}
+
+#[cfg(test)]
+mod compact_id_tests {
+    use super::*;
+    #[test]
+    fn checkpoint_record_ids_match_the_reference_allocator() {
+        let run = "run:thread:thread%3Ascopes:ordinal:1";
+        assert_eq!(
+            attempt_ids(run, 1),
+            (
+                "run-attempt:J35b80PN7Uwl1H5HfEFoC2:1".into(),
+                "node:run:J35b80PN7Uwl1H5HfEFoC2".into()
+            )
+        );
+        assert_eq!(attempt_ids(run, 2).1, "node:run:J35b80PN7Uwl1H5HfEFoC2:2");
+        assert_eq!(
+            pending_thread_id("codex", run),
+            "provider-thread:bQblHKBtU_izNVpGO5DYBP"
+        );
     }
 }

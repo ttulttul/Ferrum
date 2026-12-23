@@ -114,6 +114,8 @@ pub struct NativeThread {
 #[derive(Clone, Debug)]
 pub struct ThreadRecord {
     pub driver: String,
+    /// A database record keeps its original id across upgrades and driver switches.
+    pub stored_id: Option<String>,
     pub first_run: Uuid,
     pub created_at: u64,
     pub updated_at: u64,
@@ -468,6 +470,7 @@ impl ProviderState {
                 });
                 let thread = self.thread.get_or_insert_with(|| ThreadRecord {
                     driver: driver.clone(),
+                    stored_id: None,
                     first_run: run,
                     created_at: at,
                     updated_at: at,
@@ -711,6 +714,7 @@ impl ProviderState {
                 // run, not loaded.
                 let thread = self.thread.get_or_insert_with(|| ThreadRecord {
                     driver: record.driver.clone(),
+                    stored_id: None,
                     first_run: run,
                     created_at: at,
                     updated_at: at,

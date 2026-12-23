@@ -83,6 +83,12 @@ def run(command, home, legacy):
                         time.sleep(0.2)
             else:
                 call(dispatch, fork)  # command receipt must survive a process restart
+            if not legacy:
+                projection = call("orchestration.getThreadProjection", {"threadId": THREAD})
+                run_row = projection["runs"][0]
+                keys = ("id", "activeAttemptId", "rootNodeId", "providerThreadId")
+                ids = tuple(run_row[key] for key in keys)
+                assert ids == observations.setdefault("record_ids", ids)
             tasks = first_chunk(SimpleNamespace(url=url, cookie=cookie), "scheduledTasks.subscribe")["tasks"]
             current = next(t for t in tasks if t["id"] == task["id"])
             assert current["projectId"] == "project:other" and current["sendMode"] == "auto"

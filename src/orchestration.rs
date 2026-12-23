@@ -5372,6 +5372,7 @@ mod queue_race_tests {
             let mut store = host.store.write().await;
             let thread = store.threads.get_mut("thread:fs").unwrap();
             thread.provider.thread = Some(crate::provider_state::ThreadRecord {
+                stored_id: None,
                 first_run: run2_id,
                 driver: "claudeAgent".into(),
                 native_id: Some("native-1".into()),

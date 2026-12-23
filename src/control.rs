@@ -4552,7 +4552,10 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
         let run = &ended["runs"][0];
         let run_id = run["id"].as_str().unwrap();
         assert_eq!(run["status"], "failed");
-        assert_eq!(run["rootNodeId"], format!("node:run:{}:root", uri(run_id)));
+        assert_eq!(
+            run["rootNodeId"],
+            crate::provider_projection::attempt_ids(run_id, 1).1
+        );
         assert_eq!(
             ended["thread"]["activeProviderThreadId"],
             run["providerThreadId"]
@@ -4701,7 +4704,10 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
         let ended = &reply[0]["exit"]["value"];
         let run = &ended["runs"][0];
         let thread_id = run["providerThreadId"].as_str().unwrap();
-        assert!(thread_id.starts_with("provider-thread:provider:codex:native-thread:pending"));
+        assert_eq!(
+            thread_id,
+            crate::provider_projection::pending_thread_id("codex", run["id"].as_str().unwrap())
+        );
         let thread = &ended["providerThreads"][0];
         assert_eq!(thread["id"], thread_id);
         assert_eq!(thread["status"], "not_loaded");

@@ -872,7 +872,7 @@ impl Thread {
                 {
                     // On its first attempt's, after a steering restart.
                     let root = if started.steering_restarts > 0 {
-                        crate::provider_projection::attempt_ids(&started.wire_id(), 1).1
+                        self.saved_or_new_attempt_ids(&started.wire_id(), 1).1
                     } else {
                         ids.root_node
                     };
@@ -2416,7 +2416,7 @@ fn stored_provider(
             id,
         });
     }
-    // `provider-thread:provider:<driver>:native-thread:pending:<run id>`.
+    // Older ids embed the opening run. Compact ids use the persisted ordinal.
     let first_run = record["id"]
         .as_str()
         .and_then(|id| id.split_once(":native-thread:"))
@@ -2425,7 +2425,16 @@ fn stored_provider(
                 .decode_utf8_lossy()
                 .into_owned()
         })
-        .and_then(|rest| rest.strip_prefix("pending:").map(str::to_owned));
+        .and_then(|rest| rest.strip_prefix("pending:").map(str::to_owned))
+        .or_else(|| {
+            let ordinal = record["firstRunOrdinal"].as_u64()?;
+            projection["runs"]
+                .as_array()?
+                .iter()
+                .find(|run| run["ordinal"] == ordinal)?["id"]
+                .as_str()
+                .map(str::to_owned)
+        });
     let turns = projection["providerTurns"]
         .as_array()
         .into_iter()
@@ -2508,6 +2517,7 @@ fn stored_provider(
                 })
                 .flatten(),
             driver,
+            stored_id: record["id"].as_str().map(str::to_owned),
             first_run: crate::Run::uuid_for(&first_run),
             created_at: iso_millis(&record["createdAt"]),
             updated_at: iso_millis(&record["updatedAt"]),
@@ -2633,6 +2643,15 @@ mod stored_tests {
                 "updatedAt": "2026-01-01T00:00:05.000Z"}],
             "checkpoints": [], "checkpointScopes": [], "turnItems": []
         });
+        let mut compact = projection.clone();
+        let saved = "provider-thread:WhVBxFxPhFGF0RT1qjsZtU";
+        compact["runs"][0]["ordinal"] = json!(1);
+        compact["thread"]["activeProviderThreadId"] = json!(saved);
+        compact["providerThreads"][0]["id"] = json!(saved);
+        compact["providerTurns"][0]["providerThreadId"] = json!(saved);
+        let resumed = Thread::from_stored(compact, Some("/work"));
+        assert_eq!(resumed.provider_thread_id().as_deref(), Some(saved));
+        assert_eq!(resumed.provider.prior_turns, Some((1, 1)));
         let thread = Thread::from_stored(projection, Some("/work"));
         assert_eq!(thread.runs.len(), 1);
         assert_eq!(thread.runs[0].wire_id(), "run:thread:t:ordinal:1");

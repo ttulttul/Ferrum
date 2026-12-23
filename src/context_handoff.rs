@@ -2596,8 +2596,8 @@ mod tests {
 
         let prompt = with_inline_context(&prepared.inline_context, continue_prompt);
         let prompt_bytes = json!(prompt).to_string().len() as u64;
-        // Exact match with the reference's claudeAttachmentBudget.bytesUsed: 33 + 2153 = 2186.
-        assert_eq!(33 + prompt_bytes, 2186);
+        // The compact record ids count toward the serialized attachment budget.
+        assert_eq!(33 + prompt_bytes, 1897);
 
         // Wire projection clears summaryText, strips history, and projects delivery with empty itemIds.
         let delivered = prepared.into_delivered_as("inline", Some("sess-saved"), 73);
