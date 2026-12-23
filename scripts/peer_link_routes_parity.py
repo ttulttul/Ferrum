@@ -39,7 +39,7 @@ CLIENT_PAIRING = "/api/peer-link/client-pairing"
 
 
 def set_linked_environments(home, enabled):
-    """Kept for callers that import it; linked environments is on by default in v0.1.16."""
+    """Kept for callers that import it; linked environments is on by default."""
     assert enabled, "use links_disabled_env() to turn linked environments off via managed policy"
 
 

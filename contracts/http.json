@@ -218,6 +218,15 @@
   },
   {
     "source": "packages/contracts/src/environmentHttp.ts",
+    "name": "open",
+    "method": "POST",
+    "path": "/api/preview/open",
+    "auth": [
+      "EnvironmentAuthenticatedAuth"
+    ]
+  },
+  {
+    "source": "packages/contracts/src/environmentHttp.ts",
     "name": "snapshot",
     "method": "GET",
     "path": "/api/projects",

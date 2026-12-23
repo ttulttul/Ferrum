@@ -750,7 +750,7 @@ mod tests {
     async fn setup() -> (tempfile::TempDir, Arc<AppState>) {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::new(dir.path(), Vec::new()).await.unwrap();
-        // Linked environments are enabled by default in v0.1.16 unless restricted by managed policy.
+        // Linked environments are enabled by default unless restricted by managed policy.
         let _ = state.settings.update(&json!({ "patch": {} }), false);
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();

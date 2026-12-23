@@ -1,6 +1,6 @@
 # Expected failures: what they are
 
-The parity suites list the checks known to differ from the pinned reference (`2e830d77`) in expected-failure files. Each entry fails CI if it starts passing, and is removed then. This page groups them, so it's clear which ones are Ferrum gaps worth fixing and who owns each one.
+The parity suites list the checks known to differ from the pinned reference (`60731df4`) in expected-failure files. Each entry fails CI if it starts passing, and is removed then. This page groups them, so it's clear which ones are Ferrum gaps worth fixing and who owns each one.
 
 Counts are as of `main` `b8545ca` (#413 removed five Muse `live content` entries), less the two delegation `live content` entries a queued run's `not_loaded` provider thread removed, plus the ten `claude delegate stop` race entries (#416), less the Muse refused-answer gap (#420), plus the Claude failed-turn usage entry, plus the four failed-turn-with-a-running-tool placement entries.
 

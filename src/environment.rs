@@ -11,7 +11,7 @@ use std::collections::HashMap;
 /// kind is unknown; `desktop_managed` marks a desktop-owned server.
 /// The reference's migration head, as its descriptor reports it. The native
 /// build checks it against the pinned ledger (`statev2::supported_head`).
-pub const DATABASE_MIGRATION: i64 = 135;
+pub const DATABASE_MIGRATION: i64 = 164;
 
 pub fn descriptor(
     environment_id: &str,
@@ -153,7 +153,7 @@ pub fn descriptor_with_link_routes(
         capability!("issueTrackerAccounts", true);
     }
     capability!("wsAckWindow", 4);
-    json!({"environmentId":environment_id,"label":label,"platform":platform,"serverVersion":"0.1.16","orchestrationProtocolVersion":2,"databaseMigration":DATABASE_MIGRATION,"capabilities":capabilities})
+    json!({"environmentId":environment_id,"label":label,"platform":platform,"serverVersion":"0.1.17","orchestrationProtocolVersion":2,"databaseMigration":DATABASE_MIGRATION,"capabilities":capabilities})
 }
 
 pub(crate) fn project_shell(row: &Value) -> Value {

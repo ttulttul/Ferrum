@@ -15,7 +15,7 @@
 
 ## Overview
 
-Ferrum reimplements the TypeScript T3 Code environment server and standalone relay in Rust. Compatibility work targets one pinned upstream commit, listed under [Parity status](#parity-status). At that commit the server declares 261 WebSocket RPC methods, 91 typed HTTP operations (including 32 relay operations), and 58 orchestration dispatch command types.
+Ferrum reimplements the TypeScript T3 Code environment server and standalone relay in Rust. Compatibility work targets one pinned upstream commit, listed under [Parity status](#parity-status). At that commit the server declares 281 WebSocket RPC methods, 113 typed HTTP operations (including 39 relay operations), and 60 orchestration dispatch command types.
 
 ## Quick start
 
@@ -103,17 +103,17 @@ Connect to `/ws?orchestrationProtocol=2` with a session cookie or WebSocket tick
 
 Parity is tested by running the original TypeScript server and the Rust server side by side and comparing their responses. Each server gets a fresh home directory, the same fake provider CLIs (replaying recorded Codex and Claude sessions, scripted ACP sessions for Grok, ACP Registry agents, Antigravity, Kiro and fx, Pi RPC sessions, Muse MSP hosts, and OpenCode servers), and local stand-ins for outside services. No test reaches the network or a real model.
 
-- **Pinned reference:** [upstream commit `3350c92f`](https://github.com/pingdotgg/t3code/tree/3350c92fbad649ae5d955a99afce9c9714c79ffb) (`3350c92fbad649ae5d955a99afce9c9714c79ffb`, v0.1.16). This is the only place the README names it.
+- **Pinned reference:** [upstream commit `60731df4`](https://github.com/pingdotgg/t3code/tree/60731df456721e8f55ccece81958a2c6ad8219dc) (`60731df456721e8f55ccece81958a2c6ad8219dc`, v0.1.17). This is the only place the README names it.
 
 | Area | Current status |
 | --- | --- |
-| CI parity suites | 66 suites across 13 shards on every code change (plus twice nightly); 6 more run on their own |
+| CI parity suites | 74 suites across 13 shards on every code change (plus twice nightly); 6 more run on their own |
 | Client RPC ([cases](scripts/client_rpc_cases.json)) | 260 client steps and 18 raw RPC comparisons; 0 expected failures ([xfail](scripts/client_rpc_parity_xfail.json)) |
-| Live provider turns | 251 provider scenarios; 101 checks expected to fail, 48 of them races ([xfail](scripts/client_thread_parity_xfail.json), [grouped](docs/expected-failures.md)) |
+| Live provider turns | 251 provider scenarios; 97 checks expected to fail, 48 of them races ([xfail](scripts/client_thread_parity_xfail.json), [grouped](docs/expected-failures.md)) |
 | Shared home / server switch | 0 expected failures ([xfail](scripts/shared_store_parity_xfail.json)) |
 | Provider status ([suite](scripts/provider_status_parity.py)) | 0 expected failures ([xfail](scripts/provider_status_parity_xfail.json)) |
 | Other suites | 0 known differences |
-| Agent tools ([checklist](docs/agent-tools.md#checklist)) | 94 of 94 served |
+| Agent tools ([checklist](docs/agent-tools.md#checklist)) | 100 of 100 default tools served |
 
 A suite fails on any unlisted difference, and on any listed expected failure that starts to match.
 
@@ -142,7 +142,7 @@ Based on `main` and the parity test suites:
 - **Delegated & scheduled tasks:** Child tasks (wait or async delivery, progress checks, cancel, follow-ups, worktree isolation, linked machines, new threads), restart recovery, delivery into a parent's running turn, and scheduled task management and execution.
 - **Checkpoints, interrupts, usage & recovery:** Reference-compatible checkpoint naming, turn interrupts (stopping spawned child processes), token usage and model reporting, idle Claude threads compacted before their prompt cache expires (beta), usage-limit reset times, and restart recovery for interrupted turns, retries, rewinds, and background work.
 - **Thread titles:** Text generation titling via Codex, Claude, Pi, Grok, OpenCode (1.x and 2), and Antigravity.
-- **MCP server & agent tools:** Serving MCP sign-in and all 94 agent tools over `/mcp` with the original's instructions and capabilities ([checklist](docs/agent-tools.md#checklist)).
+- **MCP server & agent tools:** Serving MCP sign-in and all 100 default agent tools over `/mcp` with the original's instructions and capabilities ([checklist](docs/agent-tools.md#checklist)).
 - **T3 Connect relay & environment links:** Provisioning, running, releasing, and handing off the T3 Connect managed tunnel; incoming and outgoing environment links shared with the TypeScript server on the same home, MCP forwarding to linked machines, and in-conversation link requests (`t3_environment_link`).
 - **Provider status checks & shell discovery:** Status checks (installed version, sign-in, usage, models, CLI releases, Claude skills, and Claude/Codex reset-credit redemption) for all built-in providers (Claude Code, Codex, Cursor, OpenCode, Grok, Pi, fx, Kiro, Antigravity, Muse Code) at startup, on settings changes, every 5 minutes while a client watches, and on refresh. One-click CLI updates (`server.updateProvider`) show their progress on the provider rows. Claude Code also installs its CLI through Anthropic's vendor script (`provider.install.*`), sharing one live install operation per driver across instances and refreshing every Claude Code instance when it succeeds. Login-shell `PATH` discovery at startup and before source-control discovery.
 - **Git, forges, previews & auth:** File operations, PTY terminals, git workflows, GitHub/Linear/Bitbucket provider RPCs (Bitbucket credentials from Settings or `T3CODE_BITBUCKET_*`), Chromium previews and preview tunnel, shared `userdata/` layout, browser session cookies, WebSocket tickets with DPoP checks, CORS, and desktop SSH launcher adoption.
@@ -156,6 +156,7 @@ Based on `main` and the parity test suites:
 - **Older databases:** Both servers share the current database format. If a home has only the older TypeScript database, start the matching TypeScript server once to upgrade it (see [`docs/shared-store.md`](docs/shared-store.md)).
 
 #### Agents and tools
+- **Home widgets:** The three optional widget tools require the upstream `home_widgets` feature flag and are outside the default tool list.
 - **Devices:** Simulators and emulators work locally, on SSH device hosts, from Simlock pools (alpha), and in Expo Simulators sessions; device detail and actions (settings, foreground app) work on this machine only.
 - **Delegated tasks (embeddable control plane):** A child cannot run in its own worktree (`isolation: "worktree"`).
 - **Secrets in schedules:** Scheduled tasks cannot use secrets yet, and the embeddable control plane stores no secrets.

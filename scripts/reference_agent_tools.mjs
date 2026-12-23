@@ -24,6 +24,7 @@ const { McpProviderSessions } = await import(
 );
 
 const mocked = [
+  ["orchestration-v2/PullRequestSyncReactor.ts", "PullRequestSyncReactor"],
   ["assets/AssetSigner.ts", "AssetSigner"],
   ["device/DeviceService.ts", "DeviceService"],
   ["provider/DocumentText.ts", "DocumentText"],
