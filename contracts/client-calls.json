@@ -618,9 +618,13 @@
       "stream": false,
       "auth": "session (orchestration:operate)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
-      "clientHarness": [],
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
+      "validationOnly": false,
+      "clientHarness": [
+        "connect.homeWidgets.applyEdits.missing"
+      ],
       "knownGaps": []
     },
     {
@@ -638,9 +642,13 @@
       "stream": false,
       "auth": "session (orchestration:operate)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
-      "clientHarness": [],
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
+      "validationOnly": false,
+      "clientHarness": [
+        "connect.homeWidgets.delete.missing"
+      ],
       "knownGaps": []
     },
     {
@@ -658,9 +666,13 @@
       "stream": true,
       "auth": "session (orchestration:read)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
-      "clientHarness": [],
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
+      "validationOnly": false,
+      "clientHarness": [
+        "connect.homeWidgets.subscribe"
+      ],
       "knownGaps": []
     },
     {
@@ -4193,9 +4205,13 @@
       "stream": false,
       "auth": "session (orchestration:operate)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
-      "clientHarness": [],
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
+      "validationOnly": false,
+      "clientHarness": [
+        "connect.secrets.storePasted"
+      ],
       "knownGaps": []
     },
     {
@@ -4370,7 +4386,8 @@
         "managed_policy_parity.py",
         "preview_tunnel_parity.py",
         "provider_status_parity.py",
-        "v0116_features_parity.py"
+        "v0116_features_parity.py",
+        "v0117_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [],
@@ -6678,6 +6695,7 @@
         "peer_link_outgoing_parity.py",
         "peer_link_parity.py",
         "peer_link_routes_parity.py",
+        "v0117_features_parity.py",
         "workers_initial_sync_parity.py"
       ],
       "validationOnly": false,
@@ -7436,9 +7454,13 @@
       "stream": false,
       "auth": "session (cookie/bearer/DPoP)",
       "usage": "server-only/unused",
-      "existingCoverage": [],
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
       "validationOnly": false,
-      "clientHarness": [],
+      "clientHarness": [
+        "connect.preview.open"
+      ],
       "knownGaps": []
     },
     {

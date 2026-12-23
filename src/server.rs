@@ -28,6 +28,7 @@ pub struct AppState {
     /// The event log, store, auth and state documents; AppState dereferences
     /// to it.
     pub control: crate::control_state::ControlState,
+    pub(crate) widget_changes: tokio::sync::watch::Sender<()>,
     pub(crate) scheduled_database: Arc<Mutex<crate::statev2::scheduled_tasks::Database>>,
     pub(crate) config_started_at: String,
     /// What `server.getConfig` looked up on the host (editors, remote open
@@ -98,6 +99,24 @@ pub struct AppState {
     /// Set once the server stops serving its clients: their RPC sockets
     /// close.
     pub(crate) closing: tokio::sync::watch::Sender<bool>,
+}
+impl AppState {
+    pub(crate) async fn widget_operation(
+        &self,
+        operation: &str,
+        args: &serde_json::Value,
+        thread: Option<&str>,
+    ) -> Result<serde_json::Value, serde_json::Value> {
+        let result = self
+            .scheduled_database
+            .lock()
+            .await
+            .widgets(operation, args, thread)?;
+        if operation != "list" && result["applied"] != 0 {
+            self.widget_changes.send_replace(());
+        }
+        Ok(result)
+    }
 }
 impl AppState {
     /// Do not check the provider CLIs (`claude`, `codex`) on PATH, for a
@@ -412,6 +431,7 @@ impl AppState {
         local.share_opencode_servers(provider_status.opencode().clone());
         Ok(Arc::new(Self {
             control,
+            widget_changes: tokio::sync::watch::Sender::new(()),
             scheduled_database,
             config_started_at: auth_service::iso(auth_service::now()),
             config_discovery: Default::default(),
@@ -942,6 +962,7 @@ impl std::ops::Deref for AppState {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .merge(provider_http::routes())
+        .route("/api/preview/open", post(environment_http::preview_open))
         .route("/api/preview/tunnel", get(crate::preview_tunnel::handler))
         .route("/api/projects", get(projects::snapshot))
         .route("/api/projects/mutate", post(projects::mutate_http))
@@ -1977,6 +1998,20 @@ impl mcp_oauth::McpHost for AppState {
                 thread_id,
             };
             crate::feedback::submit(&state, &input, caller).await
+        })
+    }
+    fn home_widget(
+        self: &Arc<Self>,
+        op: String,
+        args: serde_json::Value,
+        thread: Option<String>,
+    ) -> mcp_oauth::HostFuture<Result<serde_json::Value, String>> {
+        let state = self.clone();
+        Box::pin(async move {
+            state
+                .widget_operation(&op, &args, thread.as_deref())
+                .await
+                .map_err(|e| e["message"].as_str().unwrap_or_default().to_owned())
         })
     }
     fn workflow_tool(

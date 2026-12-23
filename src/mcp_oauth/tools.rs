@@ -12,6 +12,7 @@ mod agent_tools;
 mod arguments;
 mod attachments;
 mod delegation;
+mod widgets;
 pub(crate) use delegation::resume_remote_followers;
 mod devices;
 #[allow(unused_imports)]
@@ -63,6 +64,9 @@ const CHECKED: &[(&str, &[(&str, &str)])] = &[
     ("t3_background_wait", &[]),
     ("tool_search", &[]),
     // Scheduled tasks (batch 6).
+    ("t3_widget_set", &[]),
+    ("t3_widget_list", &[]),
+    ("t3_widget_delete", &[]),
     ("list_scheduled_tasks", &[]),
     ("schedule_task", &[]),
     ("delete_scheduled_task", &[]),
@@ -174,6 +178,9 @@ const SERVED: &[&str] = &[
     "send_to_user",
     "t3_background_wait",
     // Scheduled tasks (batch 6).
+    "t3_widget_set",
+    "t3_widget_list",
+    "t3_widget_delete",
     "list_scheduled_tasks",
     "schedule_task",
     "delete_scheduled_task",
@@ -405,6 +412,7 @@ pub(super) async fn thread_has_forge<S: McpHost>(host: &S, granted: &McpAccess) 
 /// never hides a tool here.
 fn visible_to<S: McpHost>(host: &S, granted: &McpAccess, listed: &str) -> bool {
     match listed {
+        "hiddenWhileHomeWidgetsOff" => crate::feature_flags::home_widgets(),
         LINKS_ONLY => host.linked_environments_enabled(),
         "hiddenWhileThreadGroupsOff" => host.thread_groups_enabled(),
         "linkedCallersOnly" => granted.peer_link,
@@ -512,6 +520,7 @@ pub(super) fn callable<S: McpHost>(host: &S, caller: &Caller, name: &str) -> Res
                     | "hiddenFromThreads"
                     | "linkedCallersOnly"
                     | "hiddenWhileLinksOff"
+                    | "hiddenWhileHomeWidgetsOff"
                     | "hiddenWhileThreadGroupsOff"
             )
             && !visible_to(host, &caller.granted, listed)
@@ -1194,6 +1203,21 @@ async fn call_tool<S: McpHost>(
         "send_to_user" => session::send_to_user(&**host, caller, args).await,
         "t3_background_wait" => session::background_wait(&**host, caller, args).await,
 
+        "t3_widget_set" | "t3_widget_list" | "t3_widget_delete" => {
+            let op = name.trim_start_matches("t3_widget_");
+            if op != "list" {
+                threads::writing_caller(&**host, caller).await?;
+                assert_not_linked(caller, "change this environment's Home Screen widgets")?;
+            }
+            let args = widgets::decode(name, args)?;
+            host.home_widget(
+                op.to_owned(),
+                args,
+                caller.thread.as_ref().map(|t| t.id.clone()),
+            )
+            .await
+            .map_err(|message| failure("invalid_request", message))
+        }
         "list_scheduled_tasks" => list_scheduled_tasks(&**host, caller, args).await,
         "schedule_task" => schedule_task(host, caller, args).await,
         "delete_scheduled_task" => delete_scheduled_task(&**host, caller, args).await,
@@ -4465,6 +4489,7 @@ mod sender_tests {
                             | "hiddenFromThreads"
                             | "hiddenWithoutBackgroundWait"
                             | "hiddenWhileFeedbackOff"
+                            | "hiddenWhileHomeWidgetsOff"
                             | "hiddenWhileThreadGroupsOff",
                     )
                 ),

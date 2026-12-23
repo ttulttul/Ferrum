@@ -1849,6 +1849,7 @@ impl ControlPlane {
             "threadFindServerSkills",
             "secretProviderSettings",
             "secretReferences",
+            "pastedSecretFiles",
             "secretRequestReferences",
         ] {
             config[key] = true.into();

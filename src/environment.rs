@@ -54,6 +54,12 @@ pub fn descriptor_with_link_routes(
     capability!("pullRequestChecks", true);
     capability!("issues", true);
     capability!("sideChats", true);
+    capability!("gitLabIssueSummaries", true);
+    capability!("worktreeLaunchWithoutBaseRef", true);
+    capability!("agentMcpServerUpdates", true);
+    capability!("windowsDrivePaths", os == "win32");
+    capability!("scheduledTaskSendMode", true);
+    capability!("threadHandoffBlocked", true);
     capability!("vcsBranchStatus", true);
     capability!("inlineMessageContext", true);
     capability!("requiredWorktreeBootstrap", true);

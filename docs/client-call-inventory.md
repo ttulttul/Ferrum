@@ -20,11 +20,11 @@ lists the `client_rpc_parity.py` cases that call it through the reference client
 
 | Kind | Calls | Used by the client | Mobile only | Server-only / unused | Existing parity | Client harness | Either |
 |---|---|---|---|---|---|---|---|
-| rpc | 246 | 244 | 0 | 2 | 159 | 78 | 182 |
-| rpc-stream | 35 | 34 | 0 | 1 | 22 | 23 | 29 |
-| http | 70 | 54 | 1 | 15 | 41 | 14 | 41 |
+| rpc | 246 | 244 | 0 | 2 | 162 | 81 | 185 |
+| rpc-stream | 35 | 34 | 0 | 1 | 23 | 24 | 30 |
+| http | 70 | 54 | 1 | 15 | 42 | 15 | 42 |
 | http-raw | 7 | 7 | 0 | 0 | 7 | 3 | 7 |
-| **all** | 358 | 339 | 1 | 18 | 229 | 118 | 259 |
+| **all** | 358 | 339 | 1 | 18 | 234 | 123 | 264 |
 
 Newly covered by the client harness (no earlier parity script): 30. Calls with a known Rust gap (an expected failure in `scripts/client_rpc_parity_xfail.json`): 0.
 
@@ -59,8 +59,8 @@ model providers, T3 Connect relay, voice models, simulators, a browser), are des
 | `git.preparePullRequestThread` | user action | `packages/client-runtime/src/state/git.ts:20` | GitPreparePullRequestThreadInput | GitPreparePullRequestThreadResult | session (source-control:write) | client | git_workflow_parity.py | — |
 | `git.resolvePullRequest` | user action | `packages/client-runtime/src/state/git.ts:16` | GitPullRequestRefInput | GitResolvePullRequestResult | session (orchestration:read) | client | git_workflow_parity.py, login_shell_refresh_parity.py | 1 case(s) |
 | `guestShare.create` | user action | `packages/client-runtime/src/state/server.ts:2157` | GuestShareCreateInput | GuestShareCreateResult | session (access:write) | client | provider-parity.json | 1 case(s) |
-| `homeWidgets.applyEdits` | user action | `packages/client-runtime/src/state/server.ts:2095` | HomeWidgetApplyEditsInput | HomeWidgetApplyEditsResult | session (orchestration:operate) | client | validation only | — |
-| `homeWidgets.delete` | user action | `packages/client-runtime/src/state/server.ts:2101` | HomeWidgetDeleteInput | HomeWidgetDeleteResult | session (orchestration:operate) | client | validation only | — |
+| `homeWidgets.applyEdits` | user action | `packages/client-runtime/src/state/server.ts:2095` | HomeWidgetApplyEditsInput | HomeWidgetApplyEditsResult | session (orchestration:operate) | client | v0117_features_parity.py | 1 case(s) |
+| `homeWidgets.delete` | user action | `packages/client-runtime/src/state/server.ts:2101` | HomeWidgetDeleteInput | HomeWidgetDeleteResult | session (orchestration:operate) | client | v0117_features_parity.py | 1 case(s) |
 | `issueTrackers.bindProject` | user action | `packages/client-runtime/src/state/issueTrackers.ts:60` | IssueTrackerBindProjectInput | Schema.Void | session (settings:write) | client | client_thread_parity.py, linear_provider_parity.py | — |
 | `issueTrackers.connect` | user action | `packages/client-runtime/src/state/issueTrackers.ts:52` | IssueTrackerConnectInput | IssueTrackerConnection | session (settings:write) | client | client_thread_parity.py, github-voice-parity.json, linear_provider_parity.py | — |
 | `issueTrackers.list` | user action | `packages/client-runtime/src/state/issueTrackers.ts:37` | Struct{} | IssueTrackerConnectionList | session (orchestration:read) | client | github-voice-parity.json, linear_provider_parity.py | 1 case(s) |
@@ -194,7 +194,7 @@ model providers, T3 Connect relay, voice models, simulators, a browser), are des
 | `scheduledTasks.setEnabled` | user action | `packages/client-runtime/src/state/server.ts:2089` | ScheduledTaskSetEnabledInput | ScheduledTaskMutationResult | session (orchestration:operate) | client | rpc_edge_parity.py, shared_store_parity.py | — |
 | `scheduledTasks.upsert` | user action | `packages/client-runtime/src/state/server.ts:2083` | ScheduledTaskUpsertInput | ScheduledTaskMutationResult | session (orchestration:operate) | client | client_thread_parity.py, mcp_parity.py, shared_store_parity.py, v0116_features_parity.py, v0117_features_parity.py | — |
 | `secrets.answerRequest` | user action | `packages/client-runtime/src/state/server.ts:2163` | SecretRequestAnswerInput | void | session (orchestration:operate) | client | rpc_edge_parity.py, secret_request_parity.py | — |
-| `secrets.storePasted` | user action | `packages/client-runtime/src/state/server.ts:2172` | SecretStorePastedInput | SecretStorePastedResult | session (orchestration:operate) | client | validation only | — |
+| `secrets.storePasted` | user action | `packages/client-runtime/src/state/server.ts:2172` | SecretStorePastedInput | SecretStorePastedResult | session (orchestration:operate) | client | v0117_features_parity.py | 1 case(s) |
 | `server.acceptAcpRegistryUrlAuth` | user action | `packages/client-runtime/src/state/server.ts:2008` | AcpRegistryAcceptUrlAuthInput | AcpRegistryAcceptUrlAuthResult | session (providers:manage) | client | validation only | — |
 | `server.checkOtlpEndpoint` | user action | `packages/client-runtime/src/state/server.ts:2228` | OtlpEndpointCheckInput | OtlpEndpointCheckResult | session (settings:write) | client | validation only | — |
 | `server.checkSecretSource` | user action | `packages/client-runtime/src/state/server.ts:2232` | Struct{source} | SecretSourceCheckResult | session (settings:write) | client | settings_secrets_parity.py | — |
@@ -202,7 +202,7 @@ model providers, T3 Connect relay, voice models, simulators, a browser), are des
 | `server.deleteAcpRegistrySession` | user action | `packages/client-runtime/src/state/server.ts:2035` | AcpRegistryDeleteSessionInput | AcpRegistryDeleteSessionResult | session (orchestration:operate) | client | validation only | — |
 | `server.disableAcpRegistryProvider` | user action | `packages/client-runtime/src/state/server.ts:2062` | AcpRegistryDisableProviderInput | AcpRegistryDisableProviderResult | session (providers:manage) | client | validation only | — |
 | `server.discoverSourceControl` | user action | `packages/client-runtime/src/state/sourceControl.ts:22` | Struct{} | SourceControlDiscoveryResult | session (orchestration:read) | client | bitbucket_settings_parity.py, login_shell_refresh_parity.py | 2 case(s) |
-| `server.getConfig` | connect | `packages/client-runtime/src/connection/supervisor.ts:742`<br>`packages/client-runtime/src/connection/supervisor.ts:744` | Struct{} | ServerConfig | session (orchestration:read) | client | client_thread_parity.py, config_snapshot_parity.py, managed_policy_parity.py, preview_tunnel_parity.py, provider_status_parity.py, v0116_features_parity.py | — |
+| `server.getConfig` | connect | `packages/client-runtime/src/connection/supervisor.ts:742`<br>`packages/client-runtime/src/connection/supervisor.ts:744` | Struct{} | ServerConfig | session (orchestration:read) | client | client_thread_parity.py, config_snapshot_parity.py, managed_policy_parity.py, preview_tunnel_parity.py, provider_status_parity.py, v0116_features_parity.py, v0117_features_parity.py | — |
 | `server.getHostResources` | user action | `packages/client-runtime/src/state/server.ts:1664`<br>`packages/client-runtime/src/state/server.ts:1673` | Struct{} | HostResourcesSnapshot | session (orchestration:read) | client | validation only | — |
 | `server.getNpmRelease` | user action | `packages/client-runtime/src/state/server.ts:1651` | ServerNpmReleaseInput | Schema.NullOr(ServerNpmRelease) | session (orchestration:read) | client | rpc_edge_parity.py | — |
 | `server.getProcessDiagnostics` | user action | `packages/client-runtime/src/state/server.ts:1657` | Struct{} | ServerProcessDiagnosticsResult | session (diagnostics:read) | client | validation only | — |
@@ -289,7 +289,7 @@ model providers, T3 Connect relay, voice models, simulators, a browser), are des
 |---|---|---|---|---|---|---|---|---|
 | `cloud.installRelayClient` | user action | `apps/web/src/cloud/linkEnvironment.ts:92` | Struct{} | RelayClientInstallProgressEventSchema | session (relay:write) | client | validation only | — |
 | `git.runStackedAction` | user action | `packages/client-runtime/src/state/vcsAction.ts:543` | GitRunStackedActionInput | GitActionProgressEvent | session (source-control:write) | client | git_workflow_parity.py | — |
-| `homeWidgets.subscribe` | user action | `packages/client-runtime/src/state/server.ts:1735` | HomeWidgetListInput | HomeWidgetListResult | session (orchestration:read) | client | validation only | — |
+| `homeWidgets.subscribe` | user action | `packages/client-runtime/src/state/server.ts:1735` | HomeWidgetListInput | HomeWidgetListResult | session (orchestration:read) | client | v0117_features_parity.py | 1 case(s) |
 | `orchestration.searchThreadStream` | user action | `packages/client-runtime/src/state/orchestration.ts:231` | OrchestrationV2SearchThreadInput | OrchestrationV2SearchThreadResult | session (orchestration:read) | client | rpc_edge_parity.py | 1 case(s) |
 | `orchestration.subscribeCommandOutput` | user action | `packages/client-runtime/src/state/orchestration.ts:167` | OrchestrationV2RpcSchemas.subscribeCommandOutput.input | OrchestrationV2RpcSchemas.subscribeCommandOutput.output | session (orchestration:read) | client | validation only | 1 case(s) |
 | `orchestration.subscribePromptSuggestion` | user action | `packages/client-runtime/src/state/orchestration.ts:181` | OrchestrationV2RpcSchemas.subscribePromptSuggestion.input | OrchestrationV2RpcSchemas.subscribePromptSuggestion.output | session (orchestration:read) | client | provider-parity.json | 1 case(s) |
@@ -327,7 +327,7 @@ model providers, T3 Connect relay, voice models, simulators, a browser), are des
 
 | Call | Trigger | Callers | Request | Response | Auth | Usage | Existing | Client harness |
 |---|---|---|---|---|---|---|---|---|
-| `GET /.well-known/t3/environment` | connect | `apps/desktop/src/backend/DesktopBackendManager.ts:62`<br>`apps/desktop/src/backend/tailscaleEndpointProvider.ts:117`<br>(+2) | metadata.descriptor | metadata.descriptor | none | client | client_initial_sync_parity.py, client_thread_parity.py, cors_parity.py, link_request_parity.py, peer_forwarding_parity.py, peer_link_outgoing_parity.py, peer_link_parity.py, peer_link_routes_parity.py, workers_initial_sync_parity.py | 1 case(s) |
+| `GET /.well-known/t3/environment` | connect | `apps/desktop/src/backend/DesktopBackendManager.ts:62`<br>`apps/desktop/src/backend/tailscaleEndpointProvider.ts:117`<br>(+2) | metadata.descriptor | metadata.descriptor | none | client | client_initial_sync_parity.py, client_thread_parity.py, cors_parity.py, link_request_parity.py, peer_forwarding_parity.py, peer_link_outgoing_parity.py, peer_link_parity.py, peer_link_routes_parity.py, v0117_features_parity.py, workers_initial_sync_parity.py | 1 case(s) |
 | `GET /api/auth/session` | connect | `apps/web/src/environments/primary/auth.ts:204`<br>`packages/client-runtime/src/authorization/remote.ts:184`<br>(+2) | auth.session | auth.session | none | client | auth_parity.py, cors_parity.py, v0116_features_parity.py | 1 case(s) |
 | `POST /api/auth/browser-session` | connect | `apps/web/src/environments/primary/auth.ts:247` | auth.browserSession | auth.browserSession | none | client | auth_parity.py, client_sessions_parity.py, cors_parity.py | — |
 | `POST /oauth/token` | connect | `packages/client-runtime/src/authorization/remote.ts:131`<br>`packages/client-runtime/src/authorization/remote.ts:133`<br>(+5) | auth.token | auth.token | none | client | auth_parity.py, cors_parity.py, relay_provisioning_parity.py, v0116_features_parity.py | 1 case(s) |
@@ -356,7 +356,7 @@ model providers, T3 Connect relay, voice models, simulators, a browser), are des
 | `GET /api/projects` | - | — | projects.snapshot | projects.snapshot | session (cookie/bearer/DPoP) | server-only/unused | auth_parity.py, bitbucket_pull_request_parity.py, bitbucket_pull_requests_parity.py, bitbucket_settings_parity.py, checkpoint_rewind_parity.py, checkpoint_rollback_parity.py, checkpoint_scopes_parity.py, client_initial_sync_parity.py, client_thread_parity.py, cors_parity.py, github_provider_parity.py, linear_provider_parity.py, long_thread_parity.py, mcp_parity.py, peer_forwarding_parity.py, peer_link_history_parity.py, peer_link_routes_parity.py, project_clone_parity.py, project_favicon_parity.py, provider-parity.json, shared_store_parity.py, worktree_launch_parity.py | 3 case(s) |
 | `POST /api/projects/mutate` | - | — | projects.mutate | projects.mutate | session (cookie/bearer/DPoP) | server-only/unused | auth_parity.py, bitbucket_pull_request_parity.py, bitbucket_pull_requests_parity.py, bitbucket_settings_parity.py, checkpoint_rewind_parity.py, checkpoint_rollback_parity.py, checkpoint_scopes_parity.py, client_initial_sync_parity.py, client_thread_parity.py, github_provider_parity.py, linear_provider_parity.py, long_thread_parity.py, mcp_parity.py, peer_forwarding_parity.py, peer_link_history_parity.py, peer_link_routes_parity.py, project_favicon_parity.py, shared_store_parity.py, worktree_launch_parity.py | — |
 | `POST /api/pull-requests/diff` | user action | `packages/client-runtime/src/state/pullRequestDiffHttp.ts:76` | pullRequests.diff | pullRequests.diff | session (cookie/bearer/DPoP) | client | bitbucket_pull_request_parity.py, github-voice-parity.json, github_provider_parity.py | — |
-| `POST /api/preview/open` | - | — | preview.open | preview.open | session (cookie/bearer/DPoP) | server-only/unused | — | — |
+| `POST /api/preview/open` | - | — | preview.open | preview.open | session (cookie/bearer/DPoP) | server-only/unused | v0117_features_parity.py | 1 case(s) |
 | `GET /api/voice/synthesis/:provider/models` | user action | `packages/client-runtime/src/voice-input/environment.ts:486` | voice.synthesisModels | voice.synthesisModels | session (cookie/bearer/DPoP) | client | — | — |
 | `POST /api/voice/synthesis/:provider/stream` | user action | `packages/client-runtime/src/voice-input/environment.ts:505` | voice.startSynthesis | voice.startSynthesis | session (cookie/bearer/DPoP) | client | — | — |
 | `POST /api/voice/synthesis/timings` | user action | `packages/client-runtime/src/voice-input/environment.ts:536` | voice.synthesisTimings | voice.synthesisTimings | session (cookie/bearer/DPoP) | client | — | — |

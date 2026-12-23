@@ -1,5 +1,6 @@
 //! The scheduled_tasks table in the pinned reference database. Run bookkeeping
 //! and webhook credentials share the task row. Only public task fields leave the server.
+mod widgets;
 use crate::asset_grant::encode_component;
 use rusqlite::{params, Connection, Row, TransactionBehavior};
 use serde_json::{json, Value};

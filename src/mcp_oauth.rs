@@ -608,6 +608,14 @@ pub trait McpHost: AuthHost {
     /// `invalid_arguments` with the problem for an argument its schema turns
     /// down; hosts with no
     /// workflow store leave it unavailable.
+    fn home_widget(
+        self: &Arc<Self>,
+        _op: String,
+        _args: Value,
+        _thread: Option<String>,
+    ) -> HostFuture<Result<Value, String>> {
+        Box::pin(async { Err("Home Screen widgets are unavailable.".into()) })
+    }
     fn workflow_tool(
         self: &Arc<Self>,
         _input: Value,

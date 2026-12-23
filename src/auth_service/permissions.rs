@@ -108,6 +108,7 @@ pub(crate) fn missing_rpc(session: &Session, rpc: &RpcContract, p: &Value) -> Op
 }
 pub(crate) fn http_scopes(path: &str, method: &str) -> Vec<&'static str> {
     match path {
+        "/api/preview/open" => vec!["preview:operate"],
         "/api/connect/link-state" | "/api/connect/reachability" => vec!["relay:read"],
         "/api/connect/link-proof" | "/api/connect/relay-config" => vec!["relay:configure"],
         p if p.starts_with("/api/connect/") => vec!["relay:write"],

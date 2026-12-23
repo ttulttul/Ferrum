@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Compare v0.1.17 statev2 writes, upgrades and replay in isolated homes."""
+import json
 import argparse
 from contextlib import ExitStack, closing
 from pathlib import Path
@@ -13,10 +14,86 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from client_initial_sync_parity import PROJECT, THREAD, rpc, seed
-from parity_harness import managed_server, server_env, assert_nothing_escaped
+from parity_harness import http, encode, managed_server, server_env, assert_nothing_escaped
 from long_thread_parity import subscribe, parity_cursor, history
 from secret_request_parity import first_chunk
-from v0116_features_parity import rpc_exit
+from v0116_features_parity import mcp_session, rpc_exit
+
+
+def server_features(url, cookie, call, home):
+    headers = {"Cookie": cookie, "Content-Type": "application/json"}
+    def preview(body, auth=True):
+        status, _, raw = http(url, "POST", "/api/preview/open", encode(body),
+                              headers if auth else {"Content-Type": "application/json"})
+        return status, raw[:300] if status != 200 else json.loads(raw)
+
+    open_tab = dict(threadId=THREAD, url="http://127.0.0.1:1/fixture")
+    assert preview(open_tab, False)[0] == 401
+    for invalid in ["javascript:alert(1)", "example.com", "file:///tmp/test", " ", "https://example.invalid/" + "x"*2048]:
+        assert preview(dict(open_tab, url=invalid))[0] == 400
+    opened = preview(open_tab)
+    assert opened == (200, {"target": "system"}), opened
+    (home / "userdata/client-settings.json").write_text(json.dumps({"settings": {"browserLinkTarget": "app"}}))
+    opened = preview(open_tab)
+    assert opened == (200, {"target": "app"}), opened
+
+    config = call("server.getConfig", {})
+    assert config["pastedSecretFiles"] is True
+    assert config["featureFlags"] == {"secretProviders": False}
+    status, _, body = http(url, "GET", "/.well-known/t3/environment", headers=headers)
+    assert status == 200
+    capabilities = json.loads(body)["capabilities"]
+    for key in ["gitLabIssueSummaries", "worktreeLaunchWithoutBaseRef", "agentMcpServerUpdates",
+                "scheduledTaskSendMode", "threadHandoffBlocked"]:
+        assert capabilities[key] is True, key
+    assert isinstance(capabilities["windowsDrivePaths"], bool)
+
+    paths = []
+    for _ in range(2):
+        file = Path(call("secrets.storePasted", dict(threadId=THREAD, value="  synthetic fixture  "))["file"])
+        assert file.resolve().is_relative_to(home.resolve())
+        assert file.stat().st_mode & 0o077 == 0
+        assert file.read_text() == "synthetic fixture"
+        paths.append(file)
+    assert paths[0] != paths[1]
+    for file in paths:
+        file.unlink()
+    return {key: capabilities[key] for key in ["windowsDrivePaths", "scheduledTaskSendMode"]}
+
+
+def widgets(url, cookie, call_tool):
+    client = SimpleNamespace(url=url, cookie=cookie)
+    def listing():
+        return first_chunk(client, "homeWidgets.subscribe")["widgets"]
+
+    assert listing() == []
+    elements = [
+        dict(type="list", toggleable=True, items=[dict(text="Task")]),
+        dict(type="counter", label="Count", value=0),
+        dict(type="list", items=[dict(text="Static")]),
+    ]
+    created = call_tool("t3_widget_set", title="Fixture", elements=elements)
+    widget = created["widget"]
+    assert widget["id"].startswith("home-widget:") and widget["elements"] == elements
+    assert listing() == [widget]
+    widget_id = widget["id"]
+    def edits(items, counters):
+        return rpc(url, cookie, "homeWidgets.applyEdits",
+                   dict(id=widget_id, items=items, counters=counters))
+
+    assert edits([dict(element=2, item=0, text="Static", done=True)],
+                 [dict(element=1, label="Old", value=9)]) == {"applied": 0}
+    change = edits([dict(element=0, item=0, text="Task", done=True)],
+                   [dict(element=1, label="Count", value=n) for n in (2, 3)])
+    assert change["applied"] == 2 and change["updatedAt"] > widget["updatedAt"]
+    elements[0]["items"][0]["done"] = True
+    elements[1]["value"] = 3
+    updated = dict(widget, elements=elements, updatedAt=change["updatedAt"])
+    assert listing() == [updated] == call_tool("t3_widget_list")["widgets"]
+    assert rpc(url, cookie, "homeWidgets.delete", {"id": widget_id}) == {"id": widget_id}
+    assert listing() == []
+    return created["placement"], elements
+
 
 
 def inspect(path, upgraded):
@@ -48,13 +125,29 @@ def run(command, home, legacy):
     for restart in (False, True):
         with ExitStack() as stack:
             url, cookie = managed_server(stack, shlex.split(command), home,
-                                         secrets.token_urlsafe(32), secrets.token_bytes(32))
+                                         secrets.token_urlsafe(32), secrets.token_bytes(32),
+                                         env={"T3CODE_FEATURE_FLAGS": "home_widgets" if not legacy else ""})
             def call(method, payload):
                 return rpc(url, cookie, method, payload)
 
             dispatch = "orchestration.dispatchCommand"
             if not restart:
                 seed(url, cookie, workspace)
+                tool, names = mcp_session(url, cookie)
+                enabled = sorted(n for n in names() if n.startswith("t3_widget_"))
+                assert enabled == ([] if legacy else ["t3_widget_delete", "t3_widget_list", "t3_widget_set"])
+                if not legacy:
+                    def invoke(name, **args):
+                        result = tool(name, args)["result"]
+                        assert not result.get("isError"), result
+                        return result["content"][0]["text"]
+                    observations["widgets"] = widgets(url, cookie, invoke)
+                    observations["server"] = server_features(url, cookie, call, home)
+                    observations["refusals"] = [
+                        rpc_exit(url, cookie, "secrets.storePasted", dict(threadId=THREAD, value=value))
+                        for value in ["  ", "x"*4097]
+                    ] + [rpc_exit(url, cookie, "homeWidgets.delete", dict(id="missing"))]
+                    assert all(e["_tag"] == "Failure" for e in observations["refusals"])
                 for mode in (None, "auto", None):
                     saved = call("scheduledTasks.upsert", {**task, **({"sendMode": mode} if mode else {})})
                     observations.setdefault("modes", []).append(saved["task"]["sendMode"])

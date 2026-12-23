@@ -15829,6 +15829,1321 @@
    }
   },
   {
+   "name": "t3_widget_set",
+   "title": "Set Home Screen widget",
+   "description": "Create or update a widget the user can place on their phone's Home Screen with the T3 Code mobile app. Without `id`, creates one; with `id`, replaces that widget's title and elements. Gather the data first: text, gauges and lists are fixed until you set them again, for example from a scheduled task. Buttons open an https URL, send a prompt to this thread, or run a scheduled task. A `toggleable` list and a `counter` change on the phone and sync back, so call `t3_widget_list` before rewriting one. Tapping elsewhere opens this thread.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "title": {
+      "type": "string"
+     },
+     "elements": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "type": {
+         "type": "string",
+         "enum": [
+          "text",
+          "gauge",
+          "list",
+          "row",
+          "button",
+          "counter"
+         ]
+        },
+        "text": {
+         "type": "string"
+        },
+        "style": {
+         "type": "string",
+         "enum": [
+          "title",
+          "body",
+          "caption",
+          "metric"
+         ],
+         "description": "`metric` is a large number or short value. Default `body`."
+        },
+        "tone": {
+         "type": "string",
+         "enum": [
+          "primary",
+          "secondary",
+          "accent",
+          "success",
+          "warning",
+          "danger"
+         ]
+        },
+        "label": {
+         "type": "string"
+        },
+        "value": {
+         "anyOf": [
+          {
+           "type": "number",
+           "minimum": 0,
+           "maximum": 1,
+           "description": "Fill from 0 to 1."
+          },
+          {
+           "type": "integer"
+          }
+         ]
+        },
+        "valueText": {
+         "type": "string"
+        },
+        "items": {
+         "anyOf": [
+          {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "text": {
+              "type": "string"
+             },
+             "detail": {
+              "type": "string"
+             },
+             "done": {
+              "type": "boolean",
+              "description": "Draws a checkbox."
+             }
+            },
+            "required": [
+             "text"
+            ]
+           },
+           "maxItems": 8
+          },
+          {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "type": {
+              "type": "string",
+              "enum": [
+               "text",
+               "gauge",
+               "button"
+              ]
+             },
+             "text": {
+              "type": "string"
+             },
+             "style": {
+              "type": "string",
+              "enum": [
+               "title",
+               "body",
+               "caption",
+               "metric"
+              ],
+              "description": "`metric` is a large number or short value. Default `body`."
+             },
+             "tone": {
+              "type": "string",
+              "enum": [
+               "primary",
+               "secondary",
+               "accent",
+               "success",
+               "warning",
+               "danger"
+              ]
+             },
+             "label": {
+              "type": "string"
+             },
+             "value": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "Fill from 0 to 1."
+             },
+             "valueText": {
+              "type": "string"
+             },
+             "action": {
+              "type": "object",
+              "properties": {
+               "type": {
+                "type": "string",
+                "enum": [
+                 "url",
+                 "prompt",
+                 "runTask"
+                ]
+               },
+               "url": {
+                "type": "string",
+                "maxLength": 2000
+               },
+               "text": {
+                "type": "string"
+               },
+               "scheduledTaskId": {
+                "type": "string"
+               }
+              },
+              "required": [
+               "type"
+              ]
+             }
+            },
+            "required": [
+             "type"
+            ]
+           },
+           "minItems": 1,
+           "maxItems": 4,
+           "description": "Side by side, equal widths."
+          }
+         ]
+        },
+        "toggleable": {
+         "type": "boolean",
+         "description": "Tapping an item on the phone checks it off; the change syncs back."
+        },
+        "action": {
+         "type": "object",
+         "properties": {
+          "type": {
+           "type": "string",
+           "enum": [
+            "url",
+            "prompt",
+            "runTask"
+           ]
+          },
+          "url": {
+           "type": "string",
+           "maxLength": 2000
+          },
+          "text": {
+           "type": "string"
+          },
+          "scheduledTaskId": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "type"
+         ]
+        },
+        "step": {
+         "type": "integer",
+         "exclusiveMinimum": 0,
+         "description": "Default 1."
+        }
+       },
+       "required": [
+        "type"
+       ]
+      },
+      "minItems": 1,
+      "maxItems": 12
+     }
+    },
+    "required": [
+     "title",
+     "elements"
+    ]
+   },
+   "outputSchema": {
+    "type": "object",
+    "properties": {
+     "widget": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "string"
+       },
+       "title": {
+        "type": "string"
+       },
+       "elements": {
+        "type": "array",
+        "items": {
+         "anyOf": [
+          {
+           "type": "object",
+           "properties": {
+            "type": {
+             "type": "string",
+             "enum": [
+              "text"
+             ]
+            },
+            "text": {
+             "type": "string"
+            },
+            "style": {
+             "type": "string",
+             "enum": [
+              "title",
+              "body",
+              "caption",
+              "metric"
+             ],
+             "description": "`metric` is a large number or short value. Default `body`."
+            },
+            "tone": {
+             "type": "string",
+             "enum": [
+              "primary",
+              "secondary",
+              "accent",
+              "success",
+              "warning",
+              "danger"
+             ]
+            }
+           },
+           "required": [
+            "type",
+            "text"
+           ],
+           "additionalProperties": true
+          },
+          {
+           "type": "object",
+           "properties": {
+            "type": {
+             "type": "string",
+             "enum": [
+              "gauge"
+             ]
+            },
+            "label": {
+             "type": "string"
+            },
+            "value": {
+             "type": "number",
+             "minimum": 0,
+             "maximum": 1,
+             "description": "Fill from 0 to 1."
+            },
+            "valueText": {
+             "type": "string"
+            },
+            "tone": {
+             "type": "string",
+             "enum": [
+              "primary",
+              "secondary",
+              "accent",
+              "success",
+              "warning",
+              "danger"
+             ]
+            }
+           },
+           "required": [
+            "type",
+            "label",
+            "value"
+           ],
+           "additionalProperties": true
+          },
+          {
+           "type": "object",
+           "properties": {
+            "type": {
+             "type": "string",
+             "enum": [
+              "list"
+             ]
+            },
+            "items": {
+             "type": "array",
+             "items": {
+              "type": "object",
+              "properties": {
+               "text": {
+                "type": "string"
+               },
+               "detail": {
+                "type": "string"
+               },
+               "done": {
+                "type": "boolean",
+                "description": "Draws a checkbox."
+               }
+              },
+              "required": [
+               "text"
+              ],
+              "additionalProperties": true
+             },
+             "maxItems": 8
+            },
+            "toggleable": {
+             "type": "boolean",
+             "description": "Tapping an item on the phone checks it off; the change syncs back."
+            }
+           },
+           "required": [
+            "type",
+            "items"
+           ],
+           "additionalProperties": true
+          },
+          {
+           "type": "object",
+           "properties": {
+            "type": {
+             "type": "string",
+             "enum": [
+              "row"
+             ]
+            },
+            "items": {
+             "type": "array",
+             "items": {
+              "anyOf": [
+               {
+                "type": "object",
+                "properties": {
+                 "type": {
+                  "type": "string",
+                  "enum": [
+                   "text"
+                  ]
+                 },
+                 "text": {
+                  "type": "string"
+                 },
+                 "style": {
+                  "type": "string",
+                  "enum": [
+                   "title",
+                   "body",
+                   "caption",
+                   "metric"
+                  ],
+                  "description": "`metric` is a large number or short value. Default `body`."
+                 },
+                 "tone": {
+                  "type": "string",
+                  "enum": [
+                   "primary",
+                   "secondary",
+                   "accent",
+                   "success",
+                   "warning",
+                   "danger"
+                  ]
+                 }
+                },
+                "required": [
+                 "type",
+                 "text"
+                ],
+                "additionalProperties": true
+               },
+               {
+                "type": "object",
+                "properties": {
+                 "type": {
+                  "type": "string",
+                  "enum": [
+                   "gauge"
+                  ]
+                 },
+                 "label": {
+                  "type": "string"
+                 },
+                 "value": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1,
+                  "description": "Fill from 0 to 1."
+                 },
+                 "valueText": {
+                  "type": "string"
+                 },
+                 "tone": {
+                  "type": "string",
+                  "enum": [
+                   "primary",
+                   "secondary",
+                   "accent",
+                   "success",
+                   "warning",
+                   "danger"
+                  ]
+                 }
+                },
+                "required": [
+                 "type",
+                 "label",
+                 "value"
+                ],
+                "additionalProperties": true
+               },
+               {
+                "type": "object",
+                "properties": {
+                 "type": {
+                  "type": "string",
+                  "enum": [
+                   "button"
+                  ]
+                 },
+                 "label": {
+                  "type": "string"
+                 },
+                 "action": {
+                  "anyOf": [
+                   {
+                    "type": "object",
+                    "properties": {
+                     "type": {
+                      "type": "string",
+                      "enum": [
+                       "url"
+                      ]
+                     },
+                     "url": {
+                      "type": "string",
+                      "maxLength": 2000
+                     }
+                    },
+                    "required": [
+                     "type",
+                     "url"
+                    ],
+                    "additionalProperties": true
+                   },
+                   {
+                    "type": "object",
+                    "properties": {
+                     "type": {
+                      "type": "string",
+                      "enum": [
+                       "prompt"
+                      ]
+                     },
+                     "text": {
+                      "type": "string"
+                     }
+                    },
+                    "required": [
+                     "type",
+                     "text"
+                    ],
+                    "additionalProperties": true
+                   },
+                   {
+                    "type": "object",
+                    "properties": {
+                     "type": {
+                      "type": "string",
+                      "enum": [
+                       "runTask"
+                      ]
+                     },
+                     "scheduledTaskId": {
+                      "type": "string"
+                     }
+                    },
+                    "required": [
+                     "type",
+                     "scheduledTaskId"
+                    ],
+                    "additionalProperties": true
+                   }
+                  ]
+                 },
+                 "tone": {
+                  "type": "string",
+                  "enum": [
+                   "primary",
+                   "secondary",
+                   "accent",
+                   "success",
+                   "warning",
+                   "danger"
+                  ]
+                 }
+                },
+                "required": [
+                 "type",
+                 "label",
+                 "action"
+                ],
+                "additionalProperties": true
+               }
+              ]
+             },
+             "minItems": 1,
+             "maxItems": 4,
+             "description": "Side by side, equal widths."
+            }
+           },
+           "required": [
+            "type",
+            "items"
+           ],
+           "additionalProperties": true
+          },
+          {
+           "type": "object",
+           "properties": {
+            "type": {
+             "type": "string",
+             "enum": [
+              "button"
+             ]
+            },
+            "label": {
+             "type": "string"
+            },
+            "action": {
+             "anyOf": [
+              {
+               "type": "object",
+               "properties": {
+                "type": {
+                 "type": "string",
+                 "enum": [
+                  "url"
+                 ]
+                },
+                "url": {
+                 "type": "string",
+                 "maxLength": 2000
+                }
+               },
+               "required": [
+                "type",
+                "url"
+               ],
+               "additionalProperties": true
+              },
+              {
+               "type": "object",
+               "properties": {
+                "type": {
+                 "type": "string",
+                 "enum": [
+                  "prompt"
+                 ]
+                },
+                "text": {
+                 "type": "string"
+                }
+               },
+               "required": [
+                "type",
+                "text"
+               ],
+               "additionalProperties": true
+              },
+              {
+               "type": "object",
+               "properties": {
+                "type": {
+                 "type": "string",
+                 "enum": [
+                  "runTask"
+                 ]
+                },
+                "scheduledTaskId": {
+                 "type": "string"
+                }
+               },
+               "required": [
+                "type",
+                "scheduledTaskId"
+               ],
+               "additionalProperties": true
+              }
+             ]
+            },
+            "tone": {
+             "type": "string",
+             "enum": [
+              "primary",
+              "secondary",
+              "accent",
+              "success",
+              "warning",
+              "danger"
+             ]
+            }
+           },
+           "required": [
+            "type",
+            "label",
+            "action"
+           ],
+           "additionalProperties": true
+          },
+          {
+           "type": "object",
+           "properties": {
+            "type": {
+             "type": "string",
+             "enum": [
+              "counter"
+             ]
+            },
+            "label": {
+             "type": "string"
+            },
+            "value": {
+             "type": "integer",
+             "minimum": -9007199254740991,
+             "maximum": 9007199254740991
+            },
+            "step": {
+             "type": "integer",
+             "maximum": 9007199254740991,
+             "exclusiveMinimum": 0,
+             "description": "Default 1."
+            },
+            "tone": {
+             "type": "string",
+             "enum": [
+              "primary",
+              "secondary",
+              "accent",
+              "success",
+              "warning",
+              "danger"
+             ]
+            }
+           },
+           "required": [
+            "type",
+            "label",
+            "value"
+           ],
+           "additionalProperties": true
+          },
+          {}
+         ]
+        }
+       },
+       "threadId": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "type": "null"
+         }
+        ]
+       },
+       "createdAt": {
+        "type": "string"
+       },
+       "updatedAt": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "id",
+       "title",
+       "elements",
+       "createdAt",
+       "updatedAt"
+      ],
+      "additionalProperties": true
+     },
+     "placement": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "widget",
+     "placement"
+    ],
+    "additionalProperties": true
+   },
+   "annotations": {
+    "title": "Set Home Screen widget",
+    "readOnlyHint": false,
+    "destructiveHint": false,
+    "idempotentHint": false,
+    "openWorldHint": true
+   }
+  },
+  {
+   "name": "t3_widget_list",
+   "title": "List Home Screen widgets",
+   "description": "List this environment's phone Home Screen widgets with their ids and content.",
+   "inputSchema": {
+    "type": "object",
+    "additionalProperties": false
+   },
+   "outputSchema": {
+    "type": "object",
+    "properties": {
+     "widgets": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "string"
+        },
+        "title": {
+         "type": "string"
+        },
+        "elements": {
+         "type": "array",
+         "items": {
+          "anyOf": [
+           {
+            "type": "object",
+            "properties": {
+             "type": {
+              "type": "string",
+              "enum": [
+               "text"
+              ]
+             },
+             "text": {
+              "type": "string"
+             },
+             "style": {
+              "type": "string",
+              "enum": [
+               "title",
+               "body",
+               "caption",
+               "metric"
+              ],
+              "description": "`metric` is a large number or short value. Default `body`."
+             },
+             "tone": {
+              "type": "string",
+              "enum": [
+               "primary",
+               "secondary",
+               "accent",
+               "success",
+               "warning",
+               "danger"
+              ]
+             }
+            },
+            "required": [
+             "type",
+             "text"
+            ],
+            "additionalProperties": true
+           },
+           {
+            "type": "object",
+            "properties": {
+             "type": {
+              "type": "string",
+              "enum": [
+               "gauge"
+              ]
+             },
+             "label": {
+              "type": "string"
+             },
+             "value": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "Fill from 0 to 1."
+             },
+             "valueText": {
+              "type": "string"
+             },
+             "tone": {
+              "type": "string",
+              "enum": [
+               "primary",
+               "secondary",
+               "accent",
+               "success",
+               "warning",
+               "danger"
+              ]
+             }
+            },
+            "required": [
+             "type",
+             "label",
+             "value"
+            ],
+            "additionalProperties": true
+           },
+           {
+            "type": "object",
+            "properties": {
+             "type": {
+              "type": "string",
+              "enum": [
+               "list"
+              ]
+             },
+             "items": {
+              "type": "array",
+              "items": {
+               "type": "object",
+               "properties": {
+                "text": {
+                 "type": "string"
+                },
+                "detail": {
+                 "type": "string"
+                },
+                "done": {
+                 "type": "boolean",
+                 "description": "Draws a checkbox."
+                }
+               },
+               "required": [
+                "text"
+               ],
+               "additionalProperties": true
+              },
+              "maxItems": 8
+             },
+             "toggleable": {
+              "type": "boolean",
+              "description": "Tapping an item on the phone checks it off; the change syncs back."
+             }
+            },
+            "required": [
+             "type",
+             "items"
+            ],
+            "additionalProperties": true
+           },
+           {
+            "type": "object",
+            "properties": {
+             "type": {
+              "type": "string",
+              "enum": [
+               "row"
+              ]
+             },
+             "items": {
+              "type": "array",
+              "items": {
+               "anyOf": [
+                {
+                 "type": "object",
+                 "properties": {
+                  "type": {
+                   "type": "string",
+                   "enum": [
+                    "text"
+                   ]
+                  },
+                  "text": {
+                   "type": "string"
+                  },
+                  "style": {
+                   "type": "string",
+                   "enum": [
+                    "title",
+                    "body",
+                    "caption",
+                    "metric"
+                   ],
+                   "description": "`metric` is a large number or short value. Default `body`."
+                  },
+                  "tone": {
+                   "type": "string",
+                   "enum": [
+                    "primary",
+                    "secondary",
+                    "accent",
+                    "success",
+                    "warning",
+                    "danger"
+                   ]
+                  }
+                 },
+                 "required": [
+                  "type",
+                  "text"
+                 ],
+                 "additionalProperties": true
+                },
+                {
+                 "type": "object",
+                 "properties": {
+                  "type": {
+                   "type": "string",
+                   "enum": [
+                    "gauge"
+                   ]
+                  },
+                  "label": {
+                   "type": "string"
+                  },
+                  "value": {
+                   "type": "number",
+                   "minimum": 0,
+                   "maximum": 1,
+                   "description": "Fill from 0 to 1."
+                  },
+                  "valueText": {
+                   "type": "string"
+                  },
+                  "tone": {
+                   "type": "string",
+                   "enum": [
+                    "primary",
+                    "secondary",
+                    "accent",
+                    "success",
+                    "warning",
+                    "danger"
+                   ]
+                  }
+                 },
+                 "required": [
+                  "type",
+                  "label",
+                  "value"
+                 ],
+                 "additionalProperties": true
+                },
+                {
+                 "type": "object",
+                 "properties": {
+                  "type": {
+                   "type": "string",
+                   "enum": [
+                    "button"
+                   ]
+                  },
+                  "label": {
+                   "type": "string"
+                  },
+                  "action": {
+                   "anyOf": [
+                    {
+                     "type": "object",
+                     "properties": {
+                      "type": {
+                       "type": "string",
+                       "enum": [
+                        "url"
+                       ]
+                      },
+                      "url": {
+                       "type": "string",
+                       "maxLength": 2000
+                      }
+                     },
+                     "required": [
+                      "type",
+                      "url"
+                     ],
+                     "additionalProperties": true
+                    },
+                    {
+                     "type": "object",
+                     "properties": {
+                      "type": {
+                       "type": "string",
+                       "enum": [
+                        "prompt"
+                       ]
+                      },
+                      "text": {
+                       "type": "string"
+                      }
+                     },
+                     "required": [
+                      "type",
+                      "text"
+                     ],
+                     "additionalProperties": true
+                    },
+                    {
+                     "type": "object",
+                     "properties": {
+                      "type": {
+                       "type": "string",
+                       "enum": [
+                        "runTask"
+                       ]
+                      },
+                      "scheduledTaskId": {
+                       "type": "string"
+                      }
+                     },
+                     "required": [
+                      "type",
+                      "scheduledTaskId"
+                     ],
+                     "additionalProperties": true
+                    }
+                   ]
+                  },
+                  "tone": {
+                   "type": "string",
+                   "enum": [
+                    "primary",
+                    "secondary",
+                    "accent",
+                    "success",
+                    "warning",
+                    "danger"
+                   ]
+                  }
+                 },
+                 "required": [
+                  "type",
+                  "label",
+                  "action"
+                 ],
+                 "additionalProperties": true
+                }
+               ]
+              },
+              "minItems": 1,
+              "maxItems": 4,
+              "description": "Side by side, equal widths."
+             }
+            },
+            "required": [
+             "type",
+             "items"
+            ],
+            "additionalProperties": true
+           },
+           {
+            "type": "object",
+            "properties": {
+             "type": {
+              "type": "string",
+              "enum": [
+               "button"
+              ]
+             },
+             "label": {
+              "type": "string"
+             },
+             "action": {
+              "anyOf": [
+               {
+                "type": "object",
+                "properties": {
+                 "type": {
+                  "type": "string",
+                  "enum": [
+                   "url"
+                  ]
+                 },
+                 "url": {
+                  "type": "string",
+                  "maxLength": 2000
+                 }
+                },
+                "required": [
+                 "type",
+                 "url"
+                ],
+                "additionalProperties": true
+               },
+               {
+                "type": "object",
+                "properties": {
+                 "type": {
+                  "type": "string",
+                  "enum": [
+                   "prompt"
+                  ]
+                 },
+                 "text": {
+                  "type": "string"
+                 }
+                },
+                "required": [
+                 "type",
+                 "text"
+                ],
+                "additionalProperties": true
+               },
+               {
+                "type": "object",
+                "properties": {
+                 "type": {
+                  "type": "string",
+                  "enum": [
+                   "runTask"
+                  ]
+                 },
+                 "scheduledTaskId": {
+                  "type": "string"
+                 }
+                },
+                "required": [
+                 "type",
+                 "scheduledTaskId"
+                ],
+                "additionalProperties": true
+               }
+              ]
+             },
+             "tone": {
+              "type": "string",
+              "enum": [
+               "primary",
+               "secondary",
+               "accent",
+               "success",
+               "warning",
+               "danger"
+              ]
+             }
+            },
+            "required": [
+             "type",
+             "label",
+             "action"
+            ],
+            "additionalProperties": true
+           },
+           {
+            "type": "object",
+            "properties": {
+             "type": {
+              "type": "string",
+              "enum": [
+               "counter"
+              ]
+             },
+             "label": {
+              "type": "string"
+             },
+             "value": {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+             },
+             "step": {
+              "type": "integer",
+              "maximum": 9007199254740991,
+              "exclusiveMinimum": 0,
+              "description": "Default 1."
+             },
+             "tone": {
+              "type": "string",
+              "enum": [
+               "primary",
+               "secondary",
+               "accent",
+               "success",
+               "warning",
+               "danger"
+              ]
+             }
+            },
+            "required": [
+             "type",
+             "label",
+             "value"
+            ],
+            "additionalProperties": true
+           },
+           {}
+          ]
+         }
+        },
+        "threadId": {
+         "anyOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "createdAt": {
+         "type": "string"
+        },
+        "updatedAt": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "id",
+        "title",
+        "elements",
+        "createdAt",
+        "updatedAt"
+       ],
+       "additionalProperties": true
+      }
+     }
+    },
+    "required": [
+     "widgets"
+    ],
+    "additionalProperties": true
+   },
+   "annotations": {
+    "title": "List Home Screen widgets",
+    "readOnlyHint": true,
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": true
+   }
+  },
+  {
+   "name": "t3_widget_delete",
+   "title": "Delete Home Screen widget",
+   "description": "Delete a phone Home Screen widget, only when the user asks.",
+   "inputSchema": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "id"
+    ]
+   },
+   "outputSchema": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "id"
+    ],
+    "additionalProperties": true
+   },
+   "annotations": {
+    "title": "Delete Home Screen widget",
+    "readOnlyHint": false,
+    "destructiveHint": true,
+    "idempotentHint": false,
+    "openWorldHint": true
+   }
+  },
+  {
    "name": "t3_preview_list",
    "description": "List this thread's preview tabs. Only `runtime:'server'` entries can be automated here. Others are in the user's local desktop app. Never pass a non-server `tabId` to a `preview_*` tool. Tell the user that tab is on their local desktop and this environment cannot reach it.",
    "inputSchema": {
@@ -21587,6 +22902,9 @@
   "t3_mcp_server_update": "everyone",
   "t3_theme_read": "everyone",
   "t3_theme_set": "everyone",
+  "t3_widget_set": "hiddenWhileHomeWidgetsOff",
+  "t3_widget_list": "hiddenWhileHomeWidgetsOff",
+  "t3_widget_delete": "hiddenWhileHomeWidgetsOff",
   "t3_preview_list": "hiddenFromOutsideClients",
   "t3_preview_close": "hiddenFromOutsideClients",
   "t3_worktree_handoff": "hiddenFromOutsideClients",

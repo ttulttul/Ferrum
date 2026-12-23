@@ -150,6 +150,7 @@ pub(crate) async fn snapshot(
         "threadFindServerSkills",
         "secretProviderSettings",
         "secretReferences",
+        "pastedSecretFiles",
         "secretRequestReferences",
     ] {
         config[key] = true.into();
