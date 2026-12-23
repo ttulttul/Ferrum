@@ -1777,6 +1777,34 @@ fn environment_read<S: McpHost>(host: &S) -> Value {
     })
 }
 
+// HostResources.diskLevel applies a 25% recovery margin to each threshold.
+#[cfg(any(test, all(feature = "native", target_os = "linux")))]
+fn disk_pressure(previous: &str, free: u64, total: u64) -> &'static str {
+    let below = |gib: u64, share: f64, recovering: bool| {
+        let limit = ((gib << 30) as f64).min(total as f64 * share);
+        (free as f64) < limit * if recovering { 1.25 } else { 1.0 }
+    };
+    if below(5, 0.05, previous == "severe") {
+        "severe"
+    } else if below(20, 0.15, previous != "none") {
+        "elevated"
+    } else {
+        "none"
+    }
+}
+
+#[test]
+fn disk_pressure_tracks_relative_and_absolute_thresholds() {
+    let gib = 1 << 30;
+    assert_eq!(disk_pressure("none", gib, 16 * gib), "elevated");
+    assert_eq!(disk_pressure("none", 4 * gib, 500 * gib), "severe");
+    assert_eq!(disk_pressure("severe", 6 * gib, 500 * gib), "severe");
+    assert_eq!(disk_pressure("none", 5 * gib, 500 * gib), "elevated");
+    assert_eq!(disk_pressure("none", 20 * gib, 500 * gib), "none");
+    assert_eq!(disk_pressure("elevated", 24 * gib, 500 * gib), "elevated");
+    assert_eq!(disk_pressure("elevated", 25 * gib, 500 * gib), "none");
+}
+
 fn environment_machine() -> Value {
     fn gigabytes(bytes: u64) -> Value {
         let tenths = ((bytes as f64 / 1e9) * 10.0).round();
@@ -1793,7 +1821,7 @@ fn environment_machine() -> Value {
     let cpu_count = 1usize;
 
     #[cfg(all(feature = "native", target_os = "linux"))]
-    let (memory_total_bytes, memory_available_bytes, disk_free_bytes) = {
+    let (memory_total_bytes, memory_available_bytes, disk_free_bytes, disk_level) = {
         let mut total = 0u64;
         let mut available = 0u64;
         if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
@@ -1812,6 +1840,8 @@ fn environment_machine() -> Value {
         let disk_path = std::env::var_os("HOME")
             .and_then(|v| std::ffi::CString::new(v.into_encoded_bytes()).ok())
             .unwrap_or_else(|| std::ffi::CString::new("/").expect("slash has no nul"));
+        static LEVEL: std::sync::Mutex<&str> = std::sync::Mutex::new("none");
+        let mut level = LEVEL.lock().unwrap_or_else(|e| e.into_inner());
         let disk_free = unsafe {
             let mut stat: libc::statvfs = std::mem::zeroed();
             if libc::statvfs(disk_path.as_ptr(), &mut stat) == 0 {
@@ -1820,16 +1850,26 @@ fn environment_machine() -> Value {
                 } else {
                     stat.f_bsize as u64
                 };
-                Some((stat.f_bavail as u64).saturating_mul(block_size))
+                let free = (stat.f_bavail as u64).saturating_mul(block_size);
+                *level = disk_pressure(
+                    *level,
+                    free,
+                    (stat.f_blocks as u64).saturating_mul(block_size),
+                );
+                Some(free)
             } else {
                 None
             }
         };
-        (total, available, disk_free)
+        (total, available, disk_free, *level)
     };
     #[cfg(not(all(feature = "native", target_os = "linux")))]
-    let (memory_total_bytes, memory_available_bytes, disk_free_bytes): (u64, u64, Option<u64>) =
-        (0, 0, None);
+    let (memory_total_bytes, memory_available_bytes, disk_free_bytes, disk_level): (
+        u64,
+        u64,
+        Option<u64>,
+        &str,
+    ) = (0, 0, None, "none");
 
     #[cfg(all(feature = "native", target_os = "linux"))]
     let cpu_used_percent: Value = {
@@ -1880,7 +1920,7 @@ fn environment_machine() -> Value {
             "memory": "none",
             "cpu": "none",
             "io": "none",
-            "disk": "none",
+            "disk": disk_level,
         },
         "cpuCount": cpu_count,
         "cpuUsedPercent": cpu_used_percent,
