@@ -2126,7 +2126,9 @@ pub(super) fn tool_item(id: &str, name: &str, state: &Value, interrupted: bool) 
         "command_execution" => {
             let command = nonblank(&["command", "cmd"])
                 .unwrap_or_else(|| serde_json::to_string_pretty(&input).unwrap_or_default());
-            item = item.with("input", command);
+            item = item
+                .with("input", command)
+                .command_description(input["description"].as_str());
             if let Some(output) = output {
                 item = item.with("output", output);
             }

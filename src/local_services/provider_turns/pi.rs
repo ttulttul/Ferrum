@@ -686,7 +686,60 @@ struct Block {
     completed: bool,
 }
 
+/// Pi's per-message counters exclude cache reads and writes from input.
+#[derive(Default)]
+struct TurnUsage {
+    messages: u64,
+    counted: u64,
+    input: u64,
+    output: u64,
+    read: u64,
+    write: u64,
+    subagents: bool,
+}
+
+impl TurnUsage {
+    fn record(&mut self, usage: &Value) {
+        self.messages += 1;
+        let (Some(input), Some(output)) = (usage["input"].as_u64(), usage["output"].as_u64())
+        else {
+            return;
+        };
+        self.counted += 1;
+        self.input = self.input.saturating_add(input);
+        self.output = self.output.saturating_add(output);
+        self.read = self
+            .read
+            .saturating_add(usage["cacheRead"].as_u64().unwrap_or_default());
+        self.write = self
+            .write
+            .saturating_add(usage["cacheWrite"].as_u64().unwrap_or_default());
+    }
+
+    fn report(&self, status: TurnStatus) -> Value {
+        let mut usage = json!({"usageScope":"main_agent","usageStatus":"unavailable","hasSubagents":self.subagents});
+        if self.counted != 0 {
+            usage["usageStatus"] = json!(if status == TurnStatus::Completed
+                && self.counted == self.messages
+            {
+                "complete"
+            } else {
+                "partial"
+            });
+            usage["inputTokens"] = json!(self
+                .input
+                .saturating_add(self.read)
+                .saturating_add(self.write));
+            usage["cachedInputTokens"] = json!(self.read);
+            usage["cacheCreationTokens"] = json!(self.write);
+            usage["outputTokens"] = json!(self.output);
+        }
+        usage
+    }
+}
+
 struct Turn<'a> {
+    turn_usage: TurnUsage,
     sink: &'a Sink,
     responses: &'a mut mpsc::UnboundedReceiver<RuntimeResponse>,
     /// The provider turn's id, which its items' ids extend.
@@ -731,6 +784,7 @@ impl<'a> Turn<'a> {
             model: None,
             failure: None,
             interrupted: false,
+            turn_usage: TurnUsage::default(),
             last_usage: None,
             reported_tokens: 0,
             runtime_mode: provider.runtime_mode().to_owned(),
@@ -885,6 +939,7 @@ impl<'a> Turn<'a> {
                 if role == "assistant" {
                     self.complete_blocks();
                     let reported = &message["message"];
+                    self.turn_usage.record(&reported["usage"]);
                     if let (Some(provider), Some(model)) =
                         (reported["provider"].as_str(), reported["model"].as_str())
                     {
@@ -1079,7 +1134,8 @@ impl<'a> Turn<'a> {
                 ThreadDisposition::Reusable,
             ),
             _ => TurnEnd::completed(),
-        };
+        }
+        .with_usage(None, self.turn_usage.report(status));
         if self.interrupted {
             Ended::Stopped(end)
         } else {
@@ -1158,7 +1214,10 @@ impl<'a> Turn<'a> {
             session: None,
             history_injected: false,
         });
-        Ended::Stopped(TurnEnd::interrupted(true))
+        Ended::Stopped(
+            TurnEnd::interrupted(true)
+                .with_usage(None, self.turn_usage.report(TurnStatus::Interrupted)),
+        )
     }
 
     /// The process ended mid-turn.
@@ -1248,6 +1307,7 @@ impl<'a> Turn<'a> {
             return;
         };
         let name = event["toolName"].as_str().unwrap_or_default().to_owned();
+        self.turn_usage.subagents |= name == "subagent";
         let kind = event["type"].as_str().unwrap_or_default();
         let entry = self.tools.entry(id.to_owned()).or_insert((Value::Null, 0));
         if !event["args"].is_null() {
@@ -1292,7 +1352,9 @@ impl<'a> Turn<'a> {
         let mut item = ProviderItem::new(id, "dynamic_tool", status).titled(name.clone());
         if shell {
             item.kind = "command_execution".into();
-            item = item.with("input", args["command"].as_str().unwrap_or_default());
+            item = item
+                .with("input", args["command"].as_str().unwrap_or_default())
+                .command_description(args["description"].as_str());
             if !output.is_empty() {
                 item = item.with("output", output);
             }

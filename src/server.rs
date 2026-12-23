@@ -799,6 +799,14 @@ impl crate::orchestration::CommandHost for AppState {
                         if let Some(message) =
                             message.filter(|message| message["text"] == spec.prompt.as_str())
                         {
+                            if provider.driver == crate::workspace::provider::CODEX {
+                                if let Some(ids) =
+                                    message["delegatedCompletion"]["taskIds"].as_array()
+                                {
+                                    spec.prompt =
+                                        crate::orchestration::delegation::completion_text(ids);
+                                }
+                            }
                             spec.prompt = crate::thread_projection::with_message_sender_note(
                                 &message,
                                 &spec.prompt,

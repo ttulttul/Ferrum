@@ -1816,6 +1816,15 @@ async fn start(
             meta = Some(json!({"antigravity": {"systemPrompt": {
                 "append": crate::agent_instructions::pull_request_linking()}}}));
         }
+        if agent
+            .agent_version
+            .as_deref()
+            .and_then(crate::provider_status::antigravity_text::runtime_version)
+            .is_some_and(|version| version >= (1, 5, 26))
+        {
+            meta.get_or_insert_with(|| json!({}))["antigravity"]["eagerMcpServers"] =
+                json!(["t3-code"]);
+        }
         if agent.mcp_http {
             if let Some(server) = &provider.mcp {
                 mcp = json!([{"type": "http", "name": "t3-code", "url": server.url,
@@ -3441,6 +3450,7 @@ impl<'a> Turn<'a> {
             "execute" => {
                 item.kind = "command_execution".into();
                 item.title = Some("Ran command".into());
+                item = item.command_description(tool.raw_input["description"].as_str());
                 item.fields
                     .insert("input".into(), json!(command.clone().unwrap_or_default()));
                 if let Some(output) = output.filter(|text| !text.is_empty()) {

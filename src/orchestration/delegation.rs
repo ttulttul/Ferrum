@@ -811,16 +811,17 @@ fn completion_notification(parent_run: &str, task_ids: &[Value], tasks: &[Value]
 }
 
 /// `delegatedCompletionText`: the delivery message's own text.
-fn completion_text(task_ids: &[Value]) -> String {
-    let list = task_ids
-        .iter()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join(", ");
-    if task_ids.len() == 1 {
-        format!("Delegated task {list} reached a terminal state. Use task_status with taskId {list} to read the result.")
+pub(crate) fn completion_text(task_ids: &[Value]) -> String {
+    if let [id] = task_ids {
+        format!(
+            "Delegated task finished. Read the result with task_status {}",
+            json!({"taskId": id})
+        )
     } else {
-        format!("Delegated tasks {list} reached terminal states. Use task_status with each taskId to read the results.")
+        format!(
+            "Delegated tasks finished. Call task_status once per taskId in {}",
+            json!(task_ids)
+        )
     }
 }
 
@@ -3332,12 +3333,12 @@ mod tests {
             "Delegated task t3 in child thread thread:child [failed]. Use task_status with taskId t3 to read the result."
         );
         assert_eq!(
-            wake_detail(&[json!("t2")], &tasks),
-            "Delegated task t2 reached a terminal state. Use task_status with taskId t2 to read the result."
+            completion_text(&[json!("t2")]),
+            r#"Delegated task finished. Read the result with task_status {"taskId":"t2"}"#
         );
         assert_eq!(
             completion_text(&[json!("a"), json!("b")]),
-            "Delegated tasks a, b reached terminal states. Use task_status with each taskId to read the results."
+            r#"Delegated tasks finished. Call task_status once per taskId in ["a","b"]"#
         );
     }
 

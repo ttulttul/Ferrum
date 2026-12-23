@@ -825,6 +825,12 @@ impl ProviderItem {
         self.fields.insert(key.into(), value.into());
         self
     }
+    pub fn command_description(mut self, description: Option<&str>) -> Self {
+        if let Some(text) = description.filter(|s| !s.trim().is_empty()) {
+            self.fields.insert("description".into(), text.into());
+        }
+        self
+    }
     pub fn titled(mut self, title: impl Into<String>) -> Self {
         self.title = Some(title.into());
         self

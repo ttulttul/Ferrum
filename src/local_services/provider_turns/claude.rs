@@ -2012,17 +2012,9 @@ fn settle_tool(mut item: ProviderItem, block: &Value, message: &Value) -> Provid
 
 fn tool_item(id: &str, name: &str, input: &Value) -> ProviderItem {
     match name {
-        "Bash" => {
-            let mut item = ProviderItem::new(id, "command_execution", "running")
-                .with("input", input["command"].as_str().unwrap_or_default());
-            if let Some(description) = input["description"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-            {
-                item = item.with("description", description);
-            }
-            item
-        }
+        "Bash" => ProviderItem::new(id, "command_execution", "running")
+            .with("input", input["command"].as_str().unwrap_or_default())
+            .command_description(input["description"].as_str()),
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
             let path = input["file_path"]
                 .as_str()
