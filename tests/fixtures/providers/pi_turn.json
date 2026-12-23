@@ -361,6 +361,7 @@
     }
    }
   },
+  {"sleep": 0.5},
   {
    "send": {
     "type": "turn_end"
