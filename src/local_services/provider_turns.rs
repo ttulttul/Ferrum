@@ -15,6 +15,7 @@ mod claude_forks;
 mod claude_sessions;
 mod claude_subagents;
 mod codex;
+mod codex_audio;
 mod codex_server;
 mod codex_subagents;
 mod muse;

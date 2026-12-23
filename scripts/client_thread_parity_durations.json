@@ -2,6 +2,8 @@
   "_comment": "Seconds each provider scenario of client_thread_parity.py took on both servers in CI on main (PARITY_REAL_TIME=1), the slower of the e4f8e8f and 672452d runs. scripts/thread_shard_durations.py regenerates it from parity runs; client_thread_parity.py balances its thread-I-N shards by it.",
   "grok retired": 5.0,
   "seconds": {
+    "codex audio unsupported": 16.0,
+    "codex native audio": 16.0,
     "codex agent trigger": 10.0,
     "codex scheduled trigger": 10.0,
     "acp approval": 9.7,

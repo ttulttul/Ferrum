@@ -104,6 +104,9 @@ pub struct ProviderTurn {
     /// Codex passes `codexLoadPermissions` on `thread/resume` only for continuations.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restart_continuation: bool,
+    /// Whether the selected Codex model advertises native audio input.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_audio_input: bool,
     /// Who initiated the Codex prompt. Absent for continuations and older peers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_trigger: Option<String>,

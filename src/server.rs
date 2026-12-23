@@ -563,6 +563,25 @@ impl crate::orchestration::CommandHost for AppState {
                 let mut provider = provider;
                 if let Ok(Some((turn, env))) = provider.as_mut() {
                     turn.restart_continuation = run.restart_continuation_of.is_some();
+                    if turn.driver == crate::workspace::provider::CODEX {
+                        let row = self.provider_status.latest_row(&turn.instance_id);
+                        if let Some(model) = row
+                            .as_ref()
+                            .and_then(|r| r["models"].as_array())
+                            .and_then(|models| models.iter().find(|m| m["slug"] == turn.model))
+                        {
+                            turn.supports_audio_input = model["supportsAudioInput"] == true;
+                            if turn.reasoning_effort.is_none() {
+                                turn.reasoning_effort = model["capabilities"]["optionDescriptors"]
+                                    .as_array()
+                                    .and_then(|options| {
+                                        options.iter().find(|o| o["id"] == "reasoningEffort")
+                                    })
+                                    .and_then(|o| o["currentValue"].as_str())
+                                    .map(str::to_owned);
+                            }
+                        }
+                    }
                     if turn.driver == crate::workspace::provider::ACP_REGISTRY {
                         let roots = crate::acp_install::Roots {
                             caches: self.paths.caches.clone(),

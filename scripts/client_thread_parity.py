@@ -202,6 +202,21 @@ PI_TITLE_SPEC = {"commands": [
 _ATTACHMENT_PNG = bytes.fromhex(
     "89504e470d0a1a0a0000000d4948445200000001000000010806000000"
     "1f15c4890000000d49444154789c63f8cfc0f01f0005000201a5f5cc2a0000000049454e44ae426082")
+# A short PCM recording and an invalid file claiming the same type.
+_WAV = bytes.fromhex("524946462600000057415645666d74201000000001000100803e0000007d0000"
+                     "0200100064617461020000000000")
+_AUDIO = [
+    {"type": "file", "name": "sample.wav", "mimeType": "audio/wav", "content": _WAV},
+    {"type": "file", "name": "song.mp3", "mimeType": "audio/mpeg",
+     "content": b"ID3\x04" + bytes(6) + bytes.fromhex("fffb9000") + bytes(413)},
+    {"type": "file", "name": "recording.m4a", "mimeType": "audio/mp4",
+     "content": bytes.fromhex("00000008667479700000001c6d6f6f760000001468646c72") + bytes(8) + b"soun"},
+    {"type": "file", "name": "clip.webm", "mimeType": "audio/webm",
+     "content": bytes.fromhex("1a45dfa3847765626d18538067ff1654ae6b85ae83838102")},
+    {"type": "file", "name": "speech.ogg", "mimeType": "audio/ogg",
+     "content": b"OggS\0\x02" + bytes(20) + b"\x01\x08OpusHeadOggS" + bytes(23)},
+    {"type": "file", "name": "broken.wav", "mimeType": "audio/wav", "content": _WAV[:-2]},
+]
 _UPLOADS = [
     {"type": "image", "name": "pixel.png", "mimeType": "image/png", "content": _ATTACHMENT_PNG},
     {"type": "file", "name": "notes.md", "mimeType": "text/markdown", "content": "# Notes\nFixture file.\n"},
@@ -216,6 +231,10 @@ PROVIDER_SCENARIOS = [
      "dispatch": {"scheduledTaskId": "scheduled-task:fixture"}},
     {"name": "codex agent trigger", "instance": "codex", "model": "fixture", "scenario": "codex_turn.json",
      "dispatch": {"createdBy": "agent", "creationSource": "mcp"}},
+    {"name": "codex native audio", "instance": "codex", "model": "fixture", "scenario": "codex_audio.json",
+     "statusBeforeTurn": True, "uploads": _AUDIO},
+    {"name": "codex audio unsupported", "instance": "codex", "model": "text-only", "scenario": "codex_audio.json",
+     "statusBeforeTurn": True, "uploads": _AUDIO[:1]},
     # The message carries uploads: claimed for the thread, shown on it, and sent to the CLI.
     {"name": "codex attachments", "instance": "codex", "model": "fixture", "scenario": "codex_turn.json",
      "uploads": _UPLOADS},

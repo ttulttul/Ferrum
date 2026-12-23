@@ -1094,6 +1094,7 @@ pub(crate) fn provider_turn(
         report_startup_phase: matches!(driver, provider::CLAUDE_AGENT | provider::ANTIGRAVITY),
         restart_continuation: false,
         turn_trigger: None,
+        supports_audio_input: false,
         instance_id: instance_id.to_owned(),
         binary_path: text("binaryPath"),
         launch_args: split_args(&text("launchArgs")),
