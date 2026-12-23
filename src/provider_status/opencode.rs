@@ -1621,9 +1621,9 @@ async fn v2_usage(
     let mut windows = Vec::new();
     if let Some(go) = go {
         for (key, kind, label, duration) in [
-            ("rolling", "session", "Session", Some(300)),
-            ("weekly", "weekly", "Weekly", Some(10080)),
-            ("monthly", "monthly", "Monthly", None),
+            ("rolling", "session", "session", Some(300)),
+            ("weekly", "weekly", "weekly", Some(10080)),
+            ("monthly", "monthly", "monthly", None),
         ] {
             let meter = &go[key];
             let used = if meter["limited"] == true {
@@ -1631,7 +1631,7 @@ async fn v2_usage(
             } else {
                 super::clamp_percent(meter["percent"].as_f64().ok_or("decode")?)
             };
-            let mut window = json!({"id": format!("go_{key}"), "kind": kind, "label": format!("Go · {label}"),
+            let mut window = json!({"id": format!("go_{key}"), "kind": kind, "label": format!("Go {label}"),
                 "usedPercent": super::js_number(used),
                 "resetsAt": crate::auth_service::iso(meter["resetsAt"].as_f64().ok_or("decode")? as i64)});
             if let Some(duration) = duration {
@@ -1765,15 +1765,9 @@ fn go_limits(key: &str, response: &Response, checked_at: &str) -> Option<Value> 
     let body: Value = serde_json::from_str(&response.body).ok()?;
     let mut windows = Vec::new();
     for (key_name, id, kind, label, duration) in [
-        (
-            "rolling",
-            "go_rolling",
-            "session",
-            "Go · Session",
-            Some(300),
-        ),
-        ("weekly", "go_weekly", "weekly", "Go · Weekly", Some(10080)),
-        ("monthly", "go_monthly", "monthly", "Go · Monthly", None),
+        ("rolling", "go_rolling", "session", "Go session", Some(300)),
+        ("weekly", "go_weekly", "weekly", "Go weekly", Some(10080)),
+        ("monthly", "go_monthly", "monthly", "Go monthly", None),
     ] {
         let window = &body["usage"][key_name];
         let percent = window["percent"].as_f64().filter(|p| p.is_finite())?;

@@ -119,6 +119,7 @@ pub async fn session(
 ) {
     let ack_window = ack_window.clamp(1, MAX_SOCKET_ACK_WINDOW);
     let principal = Arc::new(principal);
+    let socket_id = uuid::Uuid::new_v4();
     state.auth.socket_presence(&principal.id, true);
     let invalidated = state.auth.invalidated(&principal);
     tokio::pin!(invalidated);
@@ -201,7 +202,7 @@ pub async fn session(
                         let direct_file_attachments = direct_file_attachments.clone();
                         calls.push(async move {
                             let reply = tokio::select! {
-                                reply = run_call(&state,(&principal,references,direct_file_attachments.as_ref()),&method,&request["payload"], &id, chunks, window) => reply,
+                                reply = run_call(&state,(&principal,references,direct_file_attachments.as_ref(),socket_id),&method,&request["payload"], &id, chunks, window) => reply,
                                 _ = rx => Reply::Failure(json!({"_tag":"Interrupt"})),
                             };
                             (key, id, reply)
@@ -219,6 +220,7 @@ pub async fn session(
             break;
         }
     }
+    state.background.remove_rpc_client(&socket_id.to_string());
     state.auth.socket_presence(&principal.id, false);
 }
 
@@ -313,14 +315,19 @@ fn on_demand_providers(providers: &Value, folder: Option<(&str, &str)>, params: 
 
 async fn run_call(
     state: &Arc<AppState>,
-    client: (&crate::auth_service::Session, bool, Option<&Value>),
+    client: (
+        &crate::auth_service::Session,
+        bool,
+        Option<&Value>,
+        uuid::Uuid,
+    ),
     method: &str,
     params: &Value,
     id: &Value,
     chunks: mpsc::Sender<(Value, Value)>,
     window: Arc<Semaphore>,
 ) -> Reply {
-    let (principal, references, direct_file_attachments) = client;
+    let (principal, references, direct_file_attachments, socket_id) = client;
     let decoded = match crate::dispatch::check(principal, method, params) {
         Ok(decoded) => decoded,
         Err(reply) => return reply,
@@ -329,7 +336,7 @@ async fn run_call(
     if method == "server.reportClientActivity" {
         state
             .background
-            .report_client_activity(&principal.id, params);
+            .report_client_activity(&socket_id.to_string(), params);
         return Reply::Success(Value::Null);
     }
     if method == "server.checkSecretSource" {

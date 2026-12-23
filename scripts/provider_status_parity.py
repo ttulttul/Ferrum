@@ -811,8 +811,8 @@ SCENARIOS += [
     {"name": "interval check runs for a low-power client when allowed", "instance": "fx",
      "settings": {**enabled("fx"), **every(3000, pauseWhenClientLowPower=False)},
      "fakes": {"fx": FX_INTERVAL_FAKE}, "interval": {"report": activity(lowPowerMode="true")}},
-    # A report outlives its socket until it expires, as the reference's leases do.
-    {"name": "interval check continues after the client disconnects", "instance": "fx",
+    # The socket finalizer releases its activity leases before their TTL.
+    {"name": "interval check stops after the client disconnects", "instance": "fx",
      "settings": FX_ON_INTERVAL, "fakes": {"fx": FX_INTERVAL_FAKE},
      "interval": {"report": activity(), "disconnect": True}},
     # The same client reporting again from another socket replaces its earlier report.
