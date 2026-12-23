@@ -38,6 +38,9 @@ def server_features(url, cookie, call, home):
     assert opened == (200, {"target": "app"}), opened
 
     config = call("server.getConfig", {})
+    checkout = {row["driver"]: row["investigatesCheckout"] for row in config["providers"]
+                if row["driver"] in ("codex", "claudeAgent", "pi")}
+    assert checkout == {"codex": True, "claudeAgent": True, "pi": False}, checkout
     assert config["pastedSecretFiles"] is True
     assert config["featureFlags"] == {"secretProviders": False}
     status, _, body = http(url, "GET", "/.well-known/t3/environment", headers=headers)
@@ -58,7 +61,7 @@ def server_features(url, cookie, call, home):
     assert paths[0] != paths[1]
     for file in paths:
         file.unlink()
-    return {key: capabilities[key] for key in ["windowsDrivePaths", "scheduledTaskSendMode"]}
+    return {"checkout": checkout, **{key: capabilities[key] for key in ["windowsDrivePaths", "scheduledTaskSendMode"]}}
 
 
 def widgets(url, cookie, call_tool):

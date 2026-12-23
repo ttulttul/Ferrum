@@ -1380,7 +1380,7 @@ pub(super) async fn check(
     if caps.account["apiProvider"] == "bedrock" {
         auth["type"] = json!("bedrock");
         auth["label"] = json!("Amazon Bedrock");
-    } else if let Some(origin) = endpoint {
+    } else if let Some(origin) = &endpoint {
         auth["type"] = json!("customEndpoint");
         auth["label"] = json!("Custom API endpoint");
         if let Some(origin) = origin {
@@ -1411,7 +1411,7 @@ pub(super) async fn check(
             usage["resetCredits"] = credits;
         }
     }
-    if incomplete {
+    if incomplete && endpoint.is_some() {
         base.extra.push(("modelsIncomplete", json!(true)));
     }
     Draft {
