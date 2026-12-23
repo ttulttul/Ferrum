@@ -15,6 +15,17 @@ pub(crate) use handoff::{handoff_request_cards, has_pending_runtime_request};
 mod secret_request;
 mod steer;
 
+pub(crate) async fn can_steer<H: CommandHost>(
+    state: &Arc<H>,
+    thread_id: &str,
+    command: &Value,
+) -> bool {
+    matches!(
+        steer::plan(state, thread_id, command).await,
+        Ok(steer::SteerPlan::Steer(_))
+    )
+}
+
 /// What command dispatch needs from the server beyond the control state.
 pub(crate) trait CommandHost:
     std::ops::Deref<Target = ControlState> + crate::workspace::MaybeSendSync + Sized

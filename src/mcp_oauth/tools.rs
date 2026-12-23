@@ -1303,6 +1303,7 @@ fn scheduled_task_summary(task: &Value) -> Value {
     let mut summary = json!({
         "scheduledTaskId": task["id"], "title": task["title"], "prompt": task["prompt"],
         "enabled": task["enabled"], "projectId": task["projectId"], "boundThreadId": task["threadId"],
+        "sendMode": if task["threadMode"] == "continue" && task["sendMode"] == "auto" {"auto"} else {"queue"},
         "freshSession": task["threadMode"] == "fresh_session", "schedule": task["schedule"],
         "nextRunAt": task["nextRunAt"], "lastRunStatus": task["lastRunStatus"]
     });
@@ -1481,6 +1482,9 @@ async fn create_scheduled_task<S: McpHost>(
         "createdBy": "agent",
         "creationSource": "mcp",
     });
+    if let Some(mode) = args.get("sendMode") {
+        input["sendMode"] = mode.clone();
+    }
     if let Some(key) = args["clientRequestId"].as_str() {
         input["commandId"] = json!(delegation::stable_command_id(caller, "schedule-task", key));
     }
@@ -1542,12 +1546,15 @@ async fn schedule_task<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Value)
         .then(|| caller.thread.as_ref().map(|thread| thread.id.clone()))
         .flatten();
     let next = scheduled_task_next_run(&schedule, now);
-    let task = json!({"id":id,"title":title,"prompt":prompt,"enabled":enabled,"schedule":schedule,"projectId":project,"threadId":thread_id,
+    let mut task = json!({"id":id,"title":title,"prompt":prompt,"enabled":enabled,"schedule":schedule,"projectId":project,"threadId":thread_id,
         "threadMode":if args["freshSession"] == true {"fresh_session"} else if thread_id.is_some() {"continue"} else {"new_thread"},
         "workspaceStrategy":{"type":"root"},"modelSelection":caller.thread.as_ref().map(|thread| json!({"instanceId":thread.provider_instance_id,"model":thread.model})).unwrap_or(json!({"instanceId":"codex","model":""})),
         "runtimeMode":caller.thread.as_ref().map(|thread| thread.runtime_mode.clone()).unwrap_or_else(|| "approval-required".into()),"interactionMode":"default",
         "createdBy":"agent","creationSource":"mcp","createdAt":crate::auth_service::iso(now),"updatedAt":crate::auth_service::iso(now),
         "nextRunAt":if enabled {next} else {None::<String>},"lastRunAt":null,"lastRunStatus":"never","lastRunError":null,"runCount":0});
+    if let Some(mode) = args.get("sendMode") {
+        task["sendMode"] = mode.clone();
+    }
     host.control_state()
         .scheduled_task_upsert(task.clone())
         .await

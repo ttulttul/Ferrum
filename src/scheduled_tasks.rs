@@ -677,6 +677,36 @@ async fn dispatch_to_thread(
     } else if thread_mode == "fresh_session" {
         dispatch["freshContext"] = Value::Bool(true);
     }
+    if active
+        && thread_mode == "continue"
+        && task["sendMode"] == "auto"
+        && !task["prompt"]
+            .as_str()
+            .unwrap_or_default()
+            .trim_start()
+            .starts_with('/')
+    {
+        let running = state
+            .store
+            .read()
+            .await
+            .threads
+            .get(&thread_id)
+            .and_then(|thread| {
+                thread
+                    .runs
+                    .iter()
+                    .find(|run| run.status == "running")
+                    .map(|run| run.wire_id())
+            });
+        if let Some(target) = running {
+            let mut steer = dispatch.clone();
+            steer["dispatchMode"] = json!({"type":"steer_active","targetRunId":target});
+            if orchestration::can_steer(&state, &thread_id, &steer).await {
+                dispatch = steer;
+            }
+        }
+    }
     orchestration::dispatch_orchestration_command(state, dispatch)
         .await
         .map_err(|error| dispatch_error(&error))?;
@@ -690,6 +720,7 @@ async fn record_provider_outcome(
     thread_id: String,
     message_id: String,
 ) {
+    let mut last_queued = None;
     for _ in 0..(24 * 60 * 60 * 20) {
         if state.stopping.load(std::sync::atomic::Ordering::SeqCst) {
             return;
@@ -717,6 +748,16 @@ async fn record_provider_outcome(
             tokio::time::sleep(RUN_OUTCOME_POLL).await;
             continue;
         };
+        let queued = status == "queued";
+        if last_queued != Some(queued) {
+            let mut database = state.scheduled_database.lock().await;
+            if let Ok(changed) = database.mark_queued(&task_id, &message_id, queued) {
+                last_queued = Some(queued);
+                if changed {
+                    let _ = state.scheduled_task_events.send(());
+                }
+            }
+        }
         if !matches!(
             status.as_str(),
             "completed" | "failed" | "cancelled" | "interrupted" | "rolled_back"

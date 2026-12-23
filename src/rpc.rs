@@ -3813,6 +3813,14 @@ pub(crate) async fn scheduled_task_upsert(state: &Arc<AppState>, params: &Value)
         .and_then(|v| v["createdAt"].as_str())
         .map(str::to_owned)
         .unwrap_or_else(|| crate::auth_service::iso(now));
+    let send_mode = match params.get("sendMode") {
+        Some(value) if value == "queue" || value == "auto" => value.clone(),
+        Some(_) => return scheduled_task_error("Invalid sendMode.", Some(&id)),
+        None => existing
+            .as_ref()
+            .map(|task| task["sendMode"].clone())
+            .unwrap_or(json!("queue")),
+    };
     let gate_script = match params.get("gateScript") {
         None => existing
             .as_ref()
@@ -3837,6 +3845,13 @@ pub(crate) async fn scheduled_task_upsert(state: &Arc<AppState>, params: &Value)
         "lastRunAt":existing.as_ref().map(|v| v["lastRunAt"].clone()).unwrap_or(Value::Null),"lastRunStatus":existing.as_ref().and_then(|v| v["lastRunStatus"].as_str()).unwrap_or("never"),
         "lastRunError":existing.as_ref().map(|v| v["lastRunError"].clone()).unwrap_or(Value::Null),"runCount":existing.as_ref().and_then(|v| v["runCount"].as_i64()).unwrap_or(0)
     });
+    task["sendMode"] = send_mode;
+    if existing
+        .as_ref()
+        .is_some_and(|task| task["lastRunQueued"] == true)
+    {
+        task["lastRunQueued"] = json!(true);
+    }
     if let Some(script) = gate_script {
         task["gateScript"] = json!(script);
     }
