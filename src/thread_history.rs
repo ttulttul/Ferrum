@@ -657,6 +657,22 @@ fn bounded_with_prompt(
     }
     let is_latest_todo = |plan: &Value| latest_todo.is_some() && plan["id"].as_str() == latest_todo;
     let mut control = projection.clone();
+    // Upstream omits default-valued fields on disk. Restore them on the
+    // outgoing projection without changing the stored provider records.
+    for thread in control["providerThreads"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(fields) = thread.as_object_mut() {
+            fields
+                .entry("pendingBackgroundTasks")
+                .or_insert_with(|| json!([]));
+            for key in ["contextUsage", "nativeMetadata", "goal"] {
+                fields.entry(key).or_insert(Value::Null);
+            }
+        }
+    }
     // The database window orders nodes by COALESCE(started_at, ''), node_id.
     // In-memory snapshots also need that tie-breaker for compact run IDs.
     if let Some(nodes) = control["nodes"].as_array_mut() {
