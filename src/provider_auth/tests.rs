@@ -378,7 +378,7 @@ async fn claude_signs_in_with_a_pasted_code_and_signs_out() {
         waiting["interaction"],
         json!({"type":"browser","id":flow_id,
                "url":"https://claude.ai/oauth/authorize?code=true&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback",
-               "requiresConsent":false,"acceptsCallback":true})
+               "requiresConsent":false,"acceptsCallback":true,"callbackKind":"code"})
     );
     assert_eq!(waiting["authorizationUrl"], waiting["interaction"]["url"]);
     // The CLI never opens a browser on this machine.
@@ -455,6 +455,7 @@ async fn claude_on_this_machine_uses_the_link_it_opened() {
         "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback"
     );
     assert_eq!(waiting["interaction"]["acceptsCallback"], false);
+    assert_eq!(waiting["interaction"]["callbackKind"], "code");
     let hidden = next_in(&mut other, "waiting").await;
     assert_wire_state(&hidden);
     assert_eq!(hidden["interaction"], Value::Null);

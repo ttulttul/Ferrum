@@ -372,7 +372,10 @@ pub(crate) fn historical_message(
 }
 
 /// `renderHistoricalMessage` from `handoffBudget.ts`.
-pub(crate) fn render_historical_message(message: &HistoricalMessage) -> String {
+fn render_historical_message(
+    message: &HistoricalMessage,
+    previous: Option<&HistoricalMessage>,
+) -> String {
     let run = message.run_id.as_deref().unwrap_or("imported");
     let provider_thread = message.provider_thread_id.as_deref().unwrap_or("none");
     let run_status = message
@@ -380,17 +383,22 @@ pub(crate) fn render_historical_message(message: &HistoricalMessage) -> String {
         .as_deref()
         .map(|status| format!("; run-status={status}"))
         .unwrap_or_default();
+    let source = if message.run_id.is_some()
+        && previous.is_some_and(|p| {
+            p.run_id == message.run_id
+                && p.thread_id == message.thread_id
+                && p.provider_thread_id == message.provider_thread_id
+        }) {
+        "same thread and run".to_owned()
+    } else {
+        format!(
+            "thread={}; run={run}; provider-thread={provider_thread}",
+            message.thread_id
+        )
+    };
     format!(
-        "[Historical {}; {}; thread={}; run={}; item={}; provider-thread={}; status={}{}]\n{}",
-        message.role,
-        message.kind,
-        message.thread_id,
-        run,
-        message.item_id,
-        provider_thread,
-        message.status,
-        run_status,
-        message.text
+        "[Historical {}; {}; {source}; item={}; status={}{run_status}]\n{}",
+        message.role, message.kind, message.item_id, message.status, message.text
     )
 }
 
@@ -402,13 +410,16 @@ fn history_response_items(messages: &[HistoricalMessage], context: &str) -> Valu
         "role": "user",
         "content": [{"type": "input_text", "text": context}],
     }));
-    for message in messages {
-        items.push(history_response_item(message));
+    for (i, message) in messages.iter().enumerate() {
+        items.push(history_response_item(message, messages[..i].last()));
     }
     Value::Array(items)
 }
 
-fn history_response_item(message: &HistoricalMessage) -> Value {
+fn history_response_item(
+    message: &HistoricalMessage,
+    previous: Option<&HistoricalMessage>,
+) -> Value {
     let content_type = if message.role == "user" {
         "input_text"
     } else {
@@ -419,7 +430,7 @@ fn history_response_item(message: &HistoricalMessage) -> Value {
         "role": message.role,
         "content": [{
             "type": content_type,
-            "text": render_historical_message(message),
+            "text": render_historical_message(message, previous),
         }],
     })
 }
@@ -428,8 +439,8 @@ fn history_response_item(message: &HistoricalMessage) -> Value {
 pub(crate) fn render_history(messages: &[HistoricalMessage], context: &str) -> String {
     let mut parts = Vec::with_capacity(1 + messages.len());
     parts.push(context.to_owned());
-    for message in messages {
-        parts.push(render_historical_message(message));
+    for (i, message) in messages.iter().enumerate() {
+        parts.push(render_historical_message(message, messages[..i].last()));
     }
     parts.join("\n\n")
 }
@@ -545,8 +556,8 @@ pub(crate) fn select_history(
         if selected.contains(&index) || message.text.encode_utf16().count() as isize > remaining {
             return;
         }
-        let cost = (json_byte_length(&history_response_item(message)) + 1)
-            .max(json_byte_length(&render_historical_message(message)) + 4);
+        let cost = (json_byte_length(&history_response_item(message, None)) + 1)
+            .max(json_byte_length(&render_historical_message(message, None)) + 4);
         if cost as isize > remaining {
             return;
         }
@@ -563,6 +574,7 @@ pub(crate) fn select_history(
     try_add(messages.iter().rposition(|m| m.kind == "assistant_message"));
     try_add(messages.iter().position(|m| m.kind == "user_message"));
     try_add(messages.iter().rposition(|m| !is_turn(m)));
+    try_add(messages.iter().rposition(|m| m.kind == "file_change"));
     for index in (0..messages.len()).rev() {
         if is_turn(&messages[index]) {
             try_add(Some(index));

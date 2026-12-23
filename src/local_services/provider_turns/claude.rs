@@ -58,7 +58,10 @@ pub(super) async fn run(
         // CLI holds its session even before saving it.
         if !sessions.holds(&id)
             && (sessions.is_missing(&id)
-                || transcript_state(&spec, &provider, &id).await == Transcript::Empty)
+                || matches!(
+                    transcript_state(&spec, &provider, &id).await,
+                    Transcript::Empty | Transcript::Missing
+                ))
         {
             resume = None;
             if let Some(prompt) = provider.recovery_prompt.clone() {
@@ -127,20 +130,21 @@ enum Transcript {
     /// Only transcripts holding no conversation (metadata), which can be
     /// neither resumed nor recreated.
     Empty,
-    /// No transcript, or one that could not be read: the CLI decides.
     Missing,
+    /// An I/O error leaves the resume decision to Claude.
+    Unreadable,
 }
 
 /// The transcript state of `session` under Claude Code's projects directory:
 /// `CLAUDE_CONFIG_DIR` (relative to the turn's folder) or `~/.claude`.
 async fn transcript_state(spec: &TurnSpec, provider: &ProviderTurn, session: &str) -> Transcript {
     let Some(projects) = projects_dir(spec, provider) else {
-        return Transcript::Missing;
+        return Transcript::Unreadable;
     };
     let file = format!("{session}.jsonl");
     tokio::task::spawn_blocking(move || transcript_in(&projects, &file))
         .await
-        .unwrap_or(Transcript::Missing)
+        .unwrap_or(Transcript::Unreadable)
 }
 
 /// Claude Code's projects directory: under `CLAUDE_CONFIG_DIR` (relative to the turn's folder)
@@ -163,14 +167,25 @@ fn projects_dir(spec: &TurnSpec, provider: &ProviderTurn) -> Option<std::path::P
 
 fn transcript_in(projects: &std::path::Path, file: &str) -> Transcript {
     use std::io::BufRead;
-    let Ok(entries) = std::fs::read_dir(projects) else {
-        return Transcript::Missing;
+    let entries = match std::fs::read_dir(projects) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Transcript::Missing,
+        Err(_) => return Transcript::Unreadable,
     };
     let (mut found, mut unreadable) = (false, false);
-    for entry in entries.flatten() {
-        let path = entry.path().join(file);
-        if !path.is_file() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            unreadable = true;
             continue;
+        };
+        let path = entry.path().join(file);
+        match path.try_exists() {
+            Ok(false) => continue,
+            Err(_) => {
+                unreadable = true;
+                continue;
+            }
+            Ok(true) => {}
         }
         let Ok(handle) = std::fs::File::open(&path) else {
             unreadable = true;
@@ -195,7 +210,9 @@ fn transcript_in(projects: &std::path::Path, file: &str) -> Transcript {
         }
         found = true;
     }
-    if found && !unreadable {
+    if unreadable {
+        Transcript::Unreadable
+    } else if found {
         Transcript::Empty
     } else {
         Transcript::Missing
@@ -1956,6 +1973,13 @@ fn settle_tool(mut item: ProviderItem, block: &Value, message: &Value) -> Provid
                     .insert("outputIndicatesFailure".into(), true.into());
             }
         }
+        "file_change" if !item.fields.contains_key("operation") => {
+            match message["tool_use_result"]["type"].as_str() {
+                Some("create") => item = item.with("operation", "create"),
+                Some("update") => item = item.with("operation", "edit"),
+                _ => {}
+            }
+        }
         "file_change" => {}
         _ => {
             // The reference keeps a lone result's structured
@@ -1988,15 +2012,26 @@ fn settle_tool(mut item: ProviderItem, block: &Value, message: &Value) -> Provid
 
 fn tool_item(id: &str, name: &str, input: &Value) -> ProviderItem {
     match name {
-        "Bash" => ProviderItem::new(id, "command_execution", "running")
-            .with("input", input["command"].as_str().unwrap_or_default()),
+        "Bash" => {
+            let mut item = ProviderItem::new(id, "command_execution", "running")
+                .with("input", input["command"].as_str().unwrap_or_default());
+            if let Some(description) = input["description"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+            {
+                item = item.with("description", description);
+            }
+            item
+        }
         "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
             let path = input["file_path"]
                 .as_str()
                 .or(input["notebook_path"].as_str())
                 .unwrap_or_default();
-            // The reference's Claude file changes name the file only.
             let mut item = ProviderItem::new(id, "file_change", "running").with("fileName", path);
+            if name != "Write" {
+                item = item.with("operation", "edit");
+            }
             if let Some(old) = input["old_string"].as_str() {
                 item = item.with("oldStr", old);
             }

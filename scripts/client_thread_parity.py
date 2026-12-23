@@ -857,17 +857,17 @@ PROVIDER_SCENARIOS = [
      "scenario": "claude_approval.json", "runtimeMode": "auto-accept-edits", "respond": {"decision": "cancel"}},
     # Server restarts: the reference's ProviderRuntimeRecoveryService and restart continuation.
     {"name": "claude restart mid-turn", "instance": "claudeAgent", "model": "claude-opus-5-5",
-     "scenario": "claude_restart.json", "restart": {"after": "running"}},
+     "scenario": "claude_restart.json", "restart": {"after": "running", "transcript": "conversation"}},
     {"name": "claude restart idle", "instance": "claudeAgent", "model": "claude-opus-5-5",
      "scenario": "claude_restart_idle.json", "restart": {"after": "settled"}},
     {"name": "claude restart continuation off", "instance": "claudeAgent", "model": "claude-opus-5-5",
      "scenario": "claude_restart.json",
      "restart": {"after": "running", "settings": {"continueThreadsAfterServerUpdate": False}}},
     {"name": "claude restart instance disabled", "instance": "claudeAgent", "model": "claude-opus-5-5",
-     "scenario": "claude_restart.json", "restart": {"after": "running", "settings": {
+     "scenario": "claude_restart.json", "restart": {"after": "running", "transcript": "conversation", "settings": {
          "providerInstances": {"claudeAgent": {"driver": "claudeAgent", "enabled": False}}}}},
     {"name": "claude restart cli missing", "instance": "claudeAgent", "model": "claude-opus-5-5",
-     "scenario": "claude_restart.json", "restart": {"after": "running", "removeCli": True}},
+     "scenario": "claude_restart.json", "restart": {"after": "running", "transcript": "conversation", "removeCli": True}},
     # The restarted server resumes the idle thread's session for a follow-up, and Claude Code no
     # longer has it: the reference starts a fresh session.
     {"name": "claude restart resume missing", "instance": "claudeAgent", "model": "claude-opus-5-5",
@@ -885,15 +885,18 @@ PROVIDER_SCENARIOS = [
      "restart": {"after": "settled", "followUp": "Now append a line"}},
     # The thread's saved session holds no conversation: the reference recovers its context in a
     # fresh session, with a summary of the thread (full_thread_summary).
+    {"name": "claude restart transcript missing", "instance": "claudeAgent", "model": "claude-opus-5-5",
+     "scenario": "claude_restart_resume_missing.json",
+     "restart": {"after": "settled", "followUp": "Now append a line"}, "comparePrompt": True},
     {"name": "claude restart transcript empty", "instance": "claudeAgent", "model": "claude-opus-5-5",
      "scenario": "claude_restart_resume_missing.json", "restart": {"after": "settled", "transcript": "empty",
                                                                      "followUp": "Now append a line"}},
     # A continuation that fails to start (no CLI) is tried again a minute later.
     {"name": "claude restart cli restored", "instance": "claudeAgent", "model": "claude-opus-5-5",
-     "scenario": "claude_restart.json", "restart": {"after": "running", "removeCli": True, "restoreCli": True}},
+     "scenario": "claude_restart.json", "restart": {"after": "running", "transcript": "conversation", "removeCli": True, "restoreCli": True}},
     # What a client watching the thread sees when the server stops mid-turn.
     {"name": "claude restart live", "instance": "claudeAgent", "model": "claude-opus-5-5",
-     "scenario": "claude_restart.json", "restart": {"after": "running", "live": True}},
+     "scenario": "claude_restart.json", "restart": {"after": "running", "transcript": "conversation", "live": True}},
     {"name": "codex restart live", "instance": "codex", "model": "fixture",
      "scenario": "codex_restart.json", "restart": {"after": "running", "live": True}},
     {"name": "codex restart mid-turn", "instance": "codex", "model": "fixture",
@@ -1245,6 +1248,8 @@ STABLE_FIELDS = {
     "messages": ["role", "text", "attachments", "streaming", "createdBy", "creationSource"],
     "turnItems:user_message": ["text", "textOmitted", "inputIntent", "attachments", "createdBy",
                                "creationSource", "status", "title"],
+    "visibleTurnItems.item:command_execution": ["description"],
+    "visibleTurnItems.item:file_change": ["operation"],
     "visibleTurnItems:user_message": ["position", "visibility"],
     "visibleTurnItems:error": ["position", "visibility"],
     "turnItems:error": ["status"],
@@ -2886,7 +2891,7 @@ def provider_turns(args, credentials):
                     outcomes[name]["allLaunches"] = launch_log.read_text().splitlines() if launch_log.exists() else []
                 outcomes[name]["cli"] = cli_approvals(log)
                 outcomes[name]["launch"] = cli_launch(log, temporary)
-                if scenario.get("uploads"):
+                if scenario.get("uploads") or scenario.get("comparePrompt"):
                     outcomes[name]["inputs"] = turn_inputs(log, temporary)
                 outcomes[name]["steers"] = turn_inputs(log, temporary, steers=True)
                 outcomes[name]["mcp"] = agent_mcp(log, temporary)

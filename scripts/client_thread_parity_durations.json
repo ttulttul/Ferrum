@@ -71,6 +71,7 @@
     "claude restart mid-turn": 29.5,
     "claude restart resume missing": 35.7,
     "claude restart resume missing retried": 37.3,
+    "claude restart transcript missing": 30.0,
     "claude restart transcript empty": 41.0,
     "claude runtime mode change mid-turn": 15.1,
     "claude second turn": 22.4,
