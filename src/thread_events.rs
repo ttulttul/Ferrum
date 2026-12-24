@@ -894,6 +894,25 @@ fn diff_with_command(
         .chain(["nodes", "messages", "turnItems"])
         .map(|name| changed(name).map(|records| (name, records)))
         .collect::<Option<_>>()?;
+    // A lost Codex stream fails the attempt but leaves the native turn
+    // running. The reference reports that unchanged turn after the session error.
+    if order == Order::End && collections["providerTurns"].is_empty() {
+        let failed = &collections["attempts"];
+        let repeated = after["providerTurns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|turn| {
+                turn["nativeTurnRef"]["driver"] == "codex"
+                    && turn["status"] == "running"
+                    && failed.iter().any(|(_, attempt)| {
+                        attempt["status"] == "failed" && turn["runAttemptId"] == attempt["id"]
+                    })
+            })
+            .map(|turn| (false, turn.clone()))
+            .collect();
+        collections.insert("providerTurns", repeated);
+    }
     // A turn starting on a session already open reports that session again
     // with its running transition, as the reference's turn start does.
     if order == Order::Start && collections["providerSessions"].is_empty() {

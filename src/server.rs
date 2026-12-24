@@ -564,6 +564,21 @@ impl crate::orchestration::CommandHost for AppState {
                 if let Ok(Some((turn, env))) = provider.as_mut() {
                     turn.restart_continuation = run.restart_continuation_of.is_some();
                     if turn.driver == crate::workspace::provider::CODEX {
+                        // Loading Claude's SDK for discovery sets its version in the
+                        // environment inherited by subsequent Codex app-servers.
+                        if self
+                            .provider_status
+                            .latest_row("claudeAgent")
+                            .is_some_and(|r| r["installed"] == true)
+                            && !env
+                                .iter()
+                                .any(|(name, _)| name == "CLAUDE_AGENT_SDK_VERSION")
+                        {
+                            env.push((
+                                "CLAUDE_AGENT_SDK_VERSION".into(),
+                                crate::provider_status::claude::SDK_VERSION.into(),
+                            ));
+                        }
                         let row = self.provider_status.latest_row(&turn.instance_id);
                         if let Some(model) = row
                             .as_ref()
