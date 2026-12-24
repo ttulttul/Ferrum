@@ -104,16 +104,24 @@ def _renumbered(steps, turn, keep):
 
 
 def _padded(steps, pad):
-    """`steps` with every Codex command's output `pad` bytes long, so each turn adds about that
+    """`steps` with Codex final answers and command output `pad` bytes long, so each turn adds about that
     much to its thread: a long thread in a few turns."""
     if not pad:
         return steps
     output = ("perf output line\n" * (pad // 17 + 1))[:pad]
 
+    # User input is limited to 120,000 characters. Grow the final reply instead,
+    # keeping its streamed text and both completion records in sync.
+    answer = ("perf reply " * (pad // 11 + 1))[:pad]
+    replies = set()
+
     def walk(value):
         if isinstance(value, dict):
             if value.get("type") == "commandExecution" and "aggregatedOutput" in value:
                 value["aggregatedOutput"] = output
+            if value.get("type") == "agentMessage" and value.get("phase") == "final_answer" and value.get("text"):
+                value["text"] = answer
+                replies.add(value["id"])
             for item in value.values():
                 walk(item)
         elif isinstance(value, list):
@@ -121,6 +129,12 @@ def _padded(steps, pad):
                 walk(item)
     steps = json.loads(json.dumps(steps))
     walk(steps)
+    for reply in replies:
+        deltas = [s["send"]["params"] for s in steps
+                  if s.get("send", {}).get("method") == "item/agentMessage/delta"
+                  and s["send"]["params"]["itemId"] == reply]
+        for i, delta in enumerate(deltas):
+            delta["delta"] = answer[i * pad // len(deltas):(i + 1) * pad // len(deltas)]
     return steps
 
 
@@ -438,7 +452,7 @@ def terminal_runs(value):
     return {run.get("id"): run.get("status") for run in runs if run.get("status") in TERMINAL_RUN}
 
 
-def run_turns(server, thread_id, turns, timeout=120, text="Run echo hi and write notes.txt", require=("completed",)):
+def run_turns(server, thread_id, turns, timeout=120):
     """Send `turns` messages to the thread one after another, each once the previous run settled;
     the seconds each took from dispatch to its run settling."""
     took = []
@@ -446,9 +460,12 @@ def run_turns(server, thread_id, turns, timeout=120, text="Run echo hi and write
         request = client.send("orchestration.subscribeThread", {"threadId": thread_id, **THREAD_INPUT})
         settled = {}
 
-        def read(until):
+        def read(until, dispatch=None):
             while True:
                 frame = client.frame(timeout)
+                if dispatch is not None and frame.get("requestId") == dispatch and frame.get("_tag") == "Exit":
+                    if frame["exit"]["_tag"] != "Success":
+                        raise RuntimeError(f"message.dispatch failed on {thread_id}: {json.dumps(frame['exit'])[:800]}")
                 if frame.get("requestId") != request:
                     continue
                 if frame.get("_tag") == "Exit":
@@ -465,15 +482,15 @@ def run_turns(server, thread_id, turns, timeout=120, text="Run echo hi and write
         for n in range(turns):
             before = set(settled)
             started = time.monotonic()
-            client.send("orchestration.dispatchCommand", {
+            dispatch = client.send("orchestration.dispatchCommand", {
                 "type": "message.dispatch", "commandId": f"{thread_id}-message-{n}-{uuid.uuid4()}",
                 "threadId": thread_id, "messageId": f"message:{uuid.uuid4()}",
-                "text": text, "attachments": [], "createdBy": "user",
+                "text": "Run echo hi and write notes.txt", "attachments": [], "createdBy": "user",
                 "creationSource": "web", "dispatchMode": {"type": "start_immediately"}})
-            read(lambda value: bool(set(settled) - before))
+            read(lambda value: bool(set(settled) - before), dispatch)
             took.append(time.monotonic() - started)
             new = {settled[run] for run in set(settled) - before}
-            if require and not new <= set(require):
+            if new != {"completed"}:
                 raise RuntimeError(f"turn {n} on {thread_id} ended {sorted(new)}; see {server.stderr.name}")
         client.ws.send(encode({"_tag": "Interrupt", "requestId": request}).decode())
     return took
@@ -541,7 +558,7 @@ class Bench:
     def open_long(self):
         """Peak memory, and GET / latency, while three clients open long threads at once.
 
-        Each side runs `--open-turns` Codex turns on each of `--open-threads` threads, each message
+        Each side runs `--open-turns` Codex turns on each of `--open-threads` threads, each final answer
         (and each command's output) `--open-pad-kb` KiB long, then restarts on that database. Three clients then each
         subscribe to every thread at once, as desktop windows opening them do, while a sampler
         reads the server's RSS and times GET / every 100 ms.
@@ -549,10 +566,7 @@ class Bench:
         result = {side: {"open_peak_rss_kb": [], "open_get_p99_ms": [], "open_get_max_ms": [], "open_s": []}
                   for side in SIDES}
         count, turns = self.args.open_threads, self.args.open_turns
-        # Each turn's message is long, so every thread grows whatever its provider replies; each
-        # command also prints as much where the fake replays it.
         pad = self.args.open_pad_kb * 1024
-        message = ("Please read this log and fix what fails.\n" * (pad // 41 + 1))[:pad]
         scenario = self.fake_bin / "perf_open_scenario.json"
         scenario.write_text(json.dumps(perf_scenario(turns, pad=pad)))
         for order in self.orders(self.args.open_runs):
@@ -580,8 +594,7 @@ class Bench:
 
                     def grow(thread):
                         try:
-                            # Only the messages matter here: a run may end however the fake ends it.
-                            run_turns(server, thread, turns, text=message, require=())
+                            run_turns(server, thread, turns)
                         except Exception as error:  # reported below
                             errors.append(error)
                     lanes = [threading.Thread(target=grow, args=(thread,)) for thread in threads]
@@ -1173,7 +1186,7 @@ def main():
     parser.add_argument("--open-runs", type=int, default=1, help="long-thread opening runs per server")
     parser.add_argument("--open-threads", type=int, default=8, help="long threads the clients open")
     parser.add_argument("--open-turns", type=int, default=8, help="turns that grow each long thread")
-    parser.add_argument("--open-pad-kb", type=int, default=1024, help="KiB each of those turns' command prints")
+    parser.add_argument("--open-pad-kb", type=int, default=1024, help="KiB per final answer and command output")
     parser.add_argument("--max-open-get-p99-ms", type=float, metavar="MS",
                         help="fail if Rust's GET / p99 while clients open long threads is over this")
     parser.add_argument("--max-open-rss-ratio", type=float, metavar="RATIO",
