@@ -977,9 +977,13 @@
       "stream": false,
       "auth": "session (orchestration:read)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
-      "clientHarness": [],
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
+      "validationOnly": false,
+      "clientHarness": [
+        "issues.summaries.absent"
+      ],
       "knownGaps": []
     },
     {
@@ -3080,9 +3084,13 @@
       "stream": false,
       "auth": "session (orchestration:read)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
-      "clientHarness": [],
+      "existingCoverage": [
+        "github_provider_parity.py"
+      ],
+      "validationOnly": false,
+      "clientHarness": [
+        "pullRequests.artifacts.absent"
+      ],
       "knownGaps": []
     },
     {
@@ -5297,9 +5305,13 @@
       "stream": false,
       "auth": "session (orchestration:read)",
       "usage": "client",
-      "existingCoverage": [],
-      "validationOnly": true,
-      "clientHarness": [],
+      "existingCoverage": [
+        "v0117_features_parity.py"
+      ],
+      "validationOnly": false,
+      "clientHarness": [
+        "sourceControl.publishHost.github"
+      ],
       "knownGaps": []
     },
     {

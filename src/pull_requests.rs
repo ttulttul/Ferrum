@@ -27,6 +27,7 @@ pub(crate) fn handles(method: &str) -> bool {
     matches!(
         op,
         "detail"
+            | "artifacts"
             | "runAction"
             | "filesViewed"
             | "setFilesViewed"
@@ -242,6 +243,12 @@ async fn bitbucket_read(
         .as_u64()
         .filter(|n| *n > 0)
         .ok_or_else(|| error(op, "A pull request number is required."))?;
+    if op == "artifacts" {
+        return Err(error(
+            op,
+            "This host does not support pull request artifacts.",
+        ));
+    }
     let repository = bitbucket_pr::Repository {
         service: &state.pull_requests,
         repository: named,
@@ -426,6 +433,9 @@ pub(crate) async fn read(state: &AppState, cli: &Path, op: &str, input: &Value) 
         .as_u64()
         .filter(|n| *n > 0)
         .ok_or_else(|| error(op, "A pull request number is required."))?;
+    if op == "artifacts" {
+        return artifacts(&gh, named, number, input).await;
+    }
     if op == "summary" && input["allowStale"] == false {
         return metadata(&gh, op, named, &p.id, number).await;
     }
@@ -1040,4 +1050,65 @@ fn review_decision(pr: &Value) -> Option<&'static str> {
         }
     }
     decision
+}
+
+// The list carries a revision, never the HTML itself. A later request must
+// still name the revision shown to the user before we send that document.
+async fn artifacts(gh: &Github<'_>, repo: &str, number: u64, input: &Value) -> Reply {
+    let page = input["page"]
+        .as_u64()
+        .filter(|p| *p > 0)
+        .ok_or_else(|| error("artifacts", "A page number is required."))?;
+    let mut path = format!("repos/{repo}/pulls/{number}/artifacts?per_page=5&page={page}");
+    if let Some(sha) = input["headSha"].as_str() {
+        path.push_str("&commit_oid=");
+        path.extend(url::form_urlencoded::byte_serialize(sha.trim().as_bytes()));
+    }
+    let bytes = gh
+        .request_options("GET", &path, "application/vnd.github+json", None, true)
+        .await
+        .map_err(|e| failure("artifacts", e.kind))?;
+    let invalid = || failure("artifacts", Failure::Invalid);
+    let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+    let (headers, body) = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))
+        .ok_or_else(invalid)?;
+    if body.len() > 64 * 1024 * 1024 {
+        return Err(invalid());
+    }
+    let next = headers.lines().any(|line| {
+        line.split_once(':')
+            .is_some_and(|(k, v)| k.eq_ignore_ascii_case("link") && v.contains("rel=\"next\""))
+    });
+    let rows: Vec<Value> = serde_json::from_str(body).map_err(|_| invalid())?;
+    let mut out = json!({"items":[],"hasNextPage":next});
+    if input.get("html").is_some() {
+        out["html"] = Value::Null;
+    }
+    let mut items = Vec::new();
+    for row in rows {
+        let body = row["body"].as_str().ok_or_else(invalid)?;
+        let number = row["number"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
+        let updated = row["updated_at"].as_str().ok_or_else(invalid)?;
+        let name = row["name"].as_str().ok_or_else(invalid)?;
+        let kind = row["type"].as_str().ok_or_else(invalid)?;
+        let html = kind == "embedded_html" && body.len() <= 2 * 1024 * 1024;
+        if let Some(request) = input.get("html") {
+            if html && request["number"] == number && request["updatedAt"] == updated {
+                out["html"] = json!(body);
+            }
+        } else {
+            let markdown =
+                (kind == "generic" && body.encode_utf16().count() <= 65536).then_some(body);
+            let mut item = json!({"number":number,"name":name,"author":row["updated_by_actor"]["login"],"commitSha":row["commit_oid"],"markdown":markdown});
+            item["htmlUpdatedAt"] = json!(html.then_some(updated));
+            items.push(item);
+        }
+    }
+    out["items"] = Value::Array(items);
+    Ok(out)
 }

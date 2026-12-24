@@ -421,26 +421,6 @@ async fn run_call(
         let operation = if method == "homeWidgets.delete" {
             "delete"
         } else {
-            for field in ["items", "counters"] {
-                let Some(edits) = params[field].as_array() else {
-                    return Reply::defect(format!("Expected an array\n  at [{field:?}]"));
-                };
-                for (i, edit) in edits.iter().enumerate() {
-                    if !edit["element"].is_i64()
-                        || if field == "items" {
-                            !edit["item"].is_i64()
-                                || !edit["text"].is_string()
-                                || !edit["done"].is_boolean()
-                        } else {
-                            !edit["label"].is_string() || !edit["value"].is_i64()
-                        }
-                    {
-                        return Reply::defect(format!(
-                            "Invalid widget edit\n  at [{field:?}][{i}]"
-                        ));
-                    }
-                }
-            }
             "edit"
         };
         return match state.widget_operation(operation, params, None).await {
@@ -1292,6 +1272,15 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                 Reply::Failure(json!({"_tag":"Fail","error":error}))
             }
         };
+    }
+    if method == "sourceControl.publishHost" {
+        let host = if params["provider"] == "gitlab" {
+            crate::source_control_lookup::publish_host(params["cwd"].as_str().unwrap_or_default())
+                .await
+        } else {
+            None
+        };
+        return Reply::Success(json!({"host":host}));
     }
     if method == "sourceControl.publishRepository" {
         let provider = params["provider"].as_str().unwrap_or_default();

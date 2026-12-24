@@ -139,6 +139,71 @@ async fn run(
     })
 }
 
+// A global glab login can belong to a different remote. Only advertise a
+// publish target when every remote and the single active host agree.
+pub(crate) async fn publish_host(cwd: &str) -> Option<String> {
+    let git = run(cwd, "git", &["remote", "-v"], None, &[]).await.ok()?;
+    if git.code != 0 {
+        return None;
+    }
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b))
+    };
+    if git.stdout.trim().is_empty() {
+        let config = run(cwd, "glab", &["config", "get", "host"], None, &[])
+            .await
+            .ok()?;
+        if config.code != 0 {
+            return None;
+        }
+        let host = config.stdout.trim();
+        return if host.is_empty() {
+            Some("gitlab.com".into())
+        } else {
+            valid(host).then(|| host.to_owned())
+        };
+    }
+    let mut hosts = std::collections::BTreeSet::new();
+    for line in git.stdout.lines() {
+        hosts.insert(
+            crate::repository_identity::parse_git_remote_host(line.split_whitespace().nth(1)?)?.0,
+        );
+    }
+    if hosts.len() != 1 {
+        return None;
+    }
+    let host = hosts.pop_first()?;
+    let status = tokio::time::timeout(
+        Duration::from_secs(5),
+        run(
+            cwd,
+            "glab",
+            &["auth", "status"],
+            None,
+            &[
+                ("GITLAB_TOKEN", ""),
+                ("GITLAB_ACCESS_TOKEN", ""),
+                ("OAUTH_TOKEN", ""),
+            ],
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if status.stdout.len() > 8000 || status.stderr.len() > 8000 {
+        return None;
+    }
+    let lines = status
+        .stdout
+        .lines()
+        .chain(status.stderr.lines())
+        .filter(|line| valid(line))
+        .collect::<Vec<_>>();
+    (lines.len() == 1 && lines[0].eq_ignore_ascii_case(&host)).then_some(host)
+}
+
 /// The clone URLs `provider` reports for `repository`, looked up from `cwd`.
 pub(crate) async fn lookup(
     settings: Option<&crate::settings::Settings>,

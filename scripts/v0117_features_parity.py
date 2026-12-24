@@ -148,6 +148,48 @@ def inspect(path, upgraded):
         return ledger, db.execute("SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY 1,2").fetchall()
 
 
+def gitlab_routes(command, home):
+    import os
+    home.mkdir(parents=True)
+    repo = home / "project"
+    subprocess.run(["git", "init", "-q", repo], check=True, env=server_env(home))
+    subprocess.run(["git", "-C", repo, "remote", "add", "origin",
+                    "https://gitlab.com/example/parity.git"], check=True, env=server_env(home))
+    cli = home / "glab"
+    cli.write_text("""#!/usr/bin/env python3
+import json, sys
+from urllib.parse import parse_qs, urlsplit
+args = sys.argv[1:]
+if args == ["auth", "status"]:
+    print("gitlab.com")
+    print("  ✓ Logged in to gitlab.com as fixture")
+elif args[0] == "api":
+    target = next(urlsplit(a) for a in args if "issues?" in a)
+    assert target.path == "projects/example%2Fparity/issues"
+    assert parse_qs(target.query) == {"scope":["all"], "per_page":["1"], "iids[]":["12"]}
+    print(json.dumps([dict(iid=n, title="fixture", web_url="https://gitlab.com/example/parity/-/issues/" + str(n),
+          created_at="2026-12-01T00:00:00.000Z", updated_at="2026-12-02T00:00:00.000Z",
+          author={"username":"tester"}, labels=["one"], state="closed") for n in (12, 13)]))
+else:
+    sys.exit(1)
+""")
+    cli.chmod(0o755)
+    with ExitStack() as stack:
+        url, cookie = managed_server(stack, shlex.split(command), home, secrets.token_urlsafe(32),
+                                     secrets.token_bytes(32), env={"PATH": str(home) + os.pathsep + os.environ["PATH"]})
+        seed(url, cookie, repo)
+        publish = dict(provider="gitlab", cwd=str(repo))
+        assert rpc(url, cookie, "sourceControl.publishHost", publish) == {"host": "gitlab.com"}
+        query = dict(projectId=PROJECT, scope="example/parity", tracker="gitlab", host="gitlab.com")
+        assert rpc(url, cookie, "issues.summaries", dict(query, keys=["invalid"])) == []
+        rows = rpc(url, cookie, "issues.summaries", dict(query, keys=["12", "invalid", "12"]))
+        assert [row["key"] for row in rows] == ["12"]
+        subprocess.run(["git", "-C", repo, "remote", "add", "other",
+                        "https://gitlab.example.org/example/parity.git"], check=True, env=server_env(home))
+        assert rpc(url, cookie, "sourceControl.publishHost", publish) == {"host": None}
+        return rows
+
+
 def account_routes(command, home):
     """A fake gh selects the login. Its API traffic goes to a Unix socket."""
     from github_provider_parity import PR, Provider, github_fixture
@@ -379,6 +421,9 @@ def main():
         legacy = root / "legacy.sqlite"
         subprocess.run(["node", str(Path(__file__).with_name("v0117_upgrade.mjs")), server, legacy],
                        env=server_env(root), check=True, stdout=subprocess.DEVNULL)
+        assert gitlab_routes(args.original_command, root / "original-gl") == gitlab_routes(
+            args.rust_command, root / "rust-gl")
+        print("GitLab publish target and batched issue summaries matched")
         assert account_routes(args.original_command, root / "original-gh") == account_routes(
             args.rust_command, root / "rust-gh")
         print("GitHub host, owner, repository and unavailable login fallback matched")

@@ -98,6 +98,12 @@ class Provider(BaseHTTPRequestHandler):
         if hasattr(self.server, "requests"):
             self.server.requests.append(f"GET {self.path}")
         path = urlsplit(self.path).path
+        if path == f"/repos/{REPO}/pulls/3/artifacts":
+            return self.reply(200, [
+                {"number": 1, "name": "report", "type": "embedded_html", "body": "<b>ok</b>",
+                 "updated_at": "v2", "updated_by_actor": {"login": "fixture"}, "commit_oid": None},
+                {"number": 2, "name": "results", "type": "generic", "body": "passed",
+                 "updated_at": "v1", "updated_by_actor": None, "commit_oid": "abc1234"}])
         if hasattr(self.server, "forge_calls"):
             self.server.forge_calls.append(("GET", self.path, None))
             if path == f"/repos/{REPO}":
@@ -420,6 +426,9 @@ def main():
             rpc("issues.setState", {**issue, "key": "13", "state": "Unknown"}),
             rpc("issues.setState", {**issue, "key": "12", "state": "Completed"}),
             rpc("issues.setState", {**issue, "key": "12", "state": "Unknown"}),
+            rpc("pullRequests.artifacts", {**ref, "page": 1}),
+            rpc("pullRequests.artifacts", {**ref, "page": 1, "html": {"number": 1, "updatedAt": "v2"}}),
+            rpc("pullRequests.artifacts", {**ref, "page": 1, "html": {"number": 1, "updatedAt": "old"}}),
             rpc("pullRequests.preview", ref),
             rpc("pullRequests.stack", ref),
             rpc("pullRequests.stack", {**ref,"number":99}),

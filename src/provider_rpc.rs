@@ -280,6 +280,18 @@ impl<'a> Github<'a> {
         accept: &str,
         body: Option<Value>,
     ) -> Result<Vec<u8>, RequestError> {
+        self.request_options(method, endpoint, accept, body, false)
+            .await
+    }
+
+    pub(super) async fn request_options(
+        &self,
+        method: &str,
+        endpoint: &str,
+        accept: &str,
+        body: Option<Value>,
+        include_headers: bool,
+    ) -> Result<Vec<u8>, RequestError> {
         if self.disabled {
             return Err(Failure::Auth.into());
         }
@@ -314,6 +326,9 @@ impl<'a> Github<'a> {
         if body.is_some() {
             command.args(["--input", "-"]).stdin(Stdio::piped());
         }
+        if include_headers {
+            command.arg("--include");
+        }
         command.arg("--").arg(endpoint);
         tokio::time::timeout(Duration::from_secs(60), async {
             let mut child = command.spawn().map_err(|e| {
@@ -333,6 +348,7 @@ impl<'a> Github<'a> {
             let stdout = child.stdout.take().ok_or(Failure::Refused)?;
             let stderr = child.stderr.take().ok_or(Failure::Refused)?;
             let max_bytes = match accept {
+                _ if include_headers => 64 * 1024 * 1024 + 65536,
                 "application/vnd.github.diff" => 32 * 1024 * 1024 + 1,
                 "application/vnd.github.raw+json" => 1024 * 1024 + 1,
                 _ => 8 * 1024 * 1024 + 1,

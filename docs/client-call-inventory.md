@@ -20,11 +20,11 @@ lists the `client_rpc_parity.py` cases that call it through the reference client
 
 | Kind | Calls | Used by the client | Mobile only | Server-only / unused | Existing parity | Client harness | Either |
 |---|---|---|---|---|---|---|---|
-| rpc | 246 | 244 | 0 | 2 | 162 | 81 | 185 |
+| rpc | 246 | 244 | 0 | 2 | 165 | 84 | 188 |
 | rpc-stream | 35 | 34 | 0 | 1 | 23 | 24 | 30 |
 | http | 70 | 54 | 1 | 15 | 42 | 15 | 42 |
 | http-raw | 7 | 7 | 0 | 0 | 7 | 3 | 7 |
-| **all** | 358 | 339 | 1 | 18 | 234 | 123 | 264 |
+| **all** | 358 | 339 | 1 | 18 | 237 | 126 | 267 |
 
 Newly covered by the client harness (no earlier parity script): 30. Calls with a known Rust gap (an expected failure in `scripts/client_rpc_parity_xfail.json`): 0.
 
@@ -73,7 +73,7 @@ model providers, T3 Connect relay, voice models, simulators, a browser), are des
 | `issues.list` | user action | `packages/client-runtime/src/state/issues.ts:428`<br>`packages/client-runtime/src/state/issues.ts:462` | IssueListInput | IssueListResult | session (orchestration:read) | client | github_provider_parity.py, linear_provider_parity.py, provider-parity.json | — |
 | `issues.react` | user action | `packages/client-runtime/src/state/issues.ts:525` | IssueReactionInput | Schema.Void | session (source-control:write) | client | github-voice-parity.json, linear_provider_parity.py | — |
 | `issues.setState` | user action | `packages/client-runtime/src/state/issues.ts:518` | IssueSetStateInput | Schema.Void | session (source-control:write) | client | github-voice-parity.json, github_provider_parity.py, linear_provider_parity.py | — |
-| `issues.summaries` | user action | `packages/client-runtime/src/state/issues.ts:330` | IssueSummariesInput | Schema.Array(IssueSummary) | session (orchestration:read) | client | validation only | — |
+| `issues.summaries` | user action | `packages/client-runtime/src/state/issues.ts:330` | IssueSummariesInput | Schema.Array(IssueSummary) | session (orchestration:read) | client | v0117_features_parity.py | 1 case(s) |
 | `issues.templates` | user action | `packages/client-runtime/src/state/issues.ts:487` | IssueScopeRef | IssueTemplateList | session (orchestration:read) | client | github-voice-parity.json, linear_provider_parity.py | — |
 | `issues.update` | user action | `packages/client-runtime/src/state/issues.ts:511` | IssueUpdateInput | Schema.Void | session (source-control:write) | client | github-voice-parity.json, linear_provider_parity.py | — |
 | `mcpApps.callTool` | user action | `packages/client-runtime/src/state/mcpApps.ts:13` | McpAppCallToolInput | McpAppCallToolResult | session (orchestration:operate) | client | validation only | — |
@@ -150,7 +150,7 @@ model providers, T3 Connect relay, voice models, simulators, a browser), are des
 | `provider.mcpSignIn.start` | user action | `packages/client-runtime/src/state/threadCommands.ts:329` | ProviderMcpSignInStartInput | ProviderMcpSignInStartResult | session (providers:manage) | client | validation only | — |
 | `provider.uploadFeedback` | user action | `packages/client-runtime/src/state/threadCommands.ts:322` | ProviderUploadFeedbackInput | ProviderUploadFeedbackResult | session (orchestration:operate) | client | rpc_edge_parity.py | — |
 | `pullRequests.activity` | user action | `packages/client-runtime/src/state/pullRequestRouting.ts:43`<br>`packages/client-runtime/src/state/pullRequests.ts:1573`<br>(+1) | PullRequestRef | PullRequestActivity | session (orchestration:read) | client | bitbucket_pull_request_parity.py | — |
-| `pullRequests.artifacts` | user action | `packages/client-runtime/src/state/pullRequestRouting.ts:44`<br>`packages/client-runtime/src/state/pullRequests.ts:2016`<br>(+1) | PullRequestArtifactsInput | PullRequestArtifacts | session (orchestration:read) | client | validation only | — |
+| `pullRequests.artifacts` | user action | `packages/client-runtime/src/state/pullRequestRouting.ts:44`<br>`packages/client-runtime/src/state/pullRequests.ts:2016`<br>(+1) | PullRequestArtifactsInput | PullRequestArtifacts | session (orchestration:read) | client | github_provider_parity.py | 1 case(s) |
 | `pullRequests.changeBreakdown` | user action | `packages/client-runtime/src/state/pullRequestRouting.ts:48`<br>`packages/client-runtime/src/state/pullRequests.ts:2081`<br>(+1) | PullRequestRef | PullRequestChangeBreakdown | session (orchestration:read) | client | bitbucket_pull_request_parity.py, github_provider_parity.py | — |
 | `pullRequests.checks` | user action | `packages/client-runtime/src/state/pullRequestRouting.ts:42`<br>`packages/client-runtime/src/state/pullRequests.ts:1896`<br>(+1) | PullRequestRef | Schema.NullOr(PullRequestChecks) | session (orchestration:read) | client | bitbucket_pull_request_parity.py | — |
 | `pullRequests.comment` | user action | `packages/client-runtime/src/state/pullRequestRouting.ts:58`<br>`packages/client-runtime/src/state/pullRequests.ts:2157`<br>(+1) | PullRequestCommentInput | Schema.Void | session (source-control:write) | client | bitbucket_pull_request_parity.py, github-voice-parity.json, github_provider_parity.py | — |
@@ -239,7 +239,7 @@ model providers, T3 Connect relay, voice models, simulators, a browser), are des
 | `sourceControl.appAccess` | user action | `packages/client-runtime/src/state/sourceControl.ts:26`<br>`packages/client-runtime/src/state/sourceControl.ts:31` | SourceControlAppAccessInput | SourceControlAppAccess | session (orchestration:read) | client | validation only | — |
 | `sourceControl.cloneRepository` | - | — | SourceControlCloneRepositoryInput | SourceControlCloneRepositoryResult | session (source-control:write) | server-only/unused | source_control_clone_parity.py, source_control_lookup_parity.py | — |
 | `sourceControl.lookupRepository` | user action | `packages/client-runtime/src/state/sourceControl.ts:43` | SourceControlRepositoryLookupInput | SourceControlRepositoryInfo | session (orchestration:read) | client | source_control_lookup_parity.py | — |
-| `sourceControl.publishHost` | user action | `packages/client-runtime/src/state/sourceControl.ts:48` | SourceControlPublishHostInput | SourceControlPublishHostResult | session (orchestration:read) | client | validation only | — |
+| `sourceControl.publishHost` | user action | `packages/client-runtime/src/state/sourceControl.ts:48` | SourceControlPublishHostInput | SourceControlPublishHostResult | session (orchestration:read) | client | v0117_features_parity.py | 1 case(s) |
 | `sourceControl.publishRepository` | user action | `packages/client-runtime/src/state/sourceControl.ts:102` | SourceControlPublishRepositoryInput | SourceControlPublishRepositoryResult | session (source-control:write) | client | validation only | — |
 | `sourceControl.signInCancel` | user action | `packages/client-runtime/src/state/sourceControl.ts:94` | SourceControlSignInInput | Schema.Void | session (settings:write) | client | validation only | — |
 | `sourceControl.signInStart` | user action | `packages/client-runtime/src/state/sourceControl.ts:86` | SourceControlSignInInput | SourceControlSignInPrompt | session (settings:write) | client | validation only | — |

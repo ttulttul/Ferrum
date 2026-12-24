@@ -24,6 +24,7 @@ impl IssueService {
     }
 }
 
+mod gitlab;
 mod jira;
 mod linear;
 mod planning;
@@ -64,6 +65,7 @@ pub(crate) async fn dispatch(
     match op {
         "detail" | "comments" | "templates" | "candidates" | "create" | "update" | "comment"
         | "setState" | "react" => Some(run(state, cli, op, input).await),
+        "summaries" => Some(summaries(state, input).await),
         "list" => Some(list(state, cli, input).await),
         _ => None,
     }
@@ -708,4 +710,20 @@ mod tests {
             vec!["offset-newest", "jira-newer", "gh-older", "unparseable"]
         );
     }
+}
+
+async fn summaries(state: &AppState, input: &Value) -> Reply {
+    let project = project(state, input).await.ok_or_else(unsupported)?;
+    if input["tracker"] == "gitlab" {
+        return gitlab::summaries(&project.path, input).await;
+    }
+    if (input["tracker"] == "github" && github_remote(&project).await.is_some())
+        || matches!(input["tracker"].as_str(), Some("linear" | "jira"))
+    {
+        return Err(error(
+            "summaries",
+            "This tracker does not support reading linked issues together.",
+        ));
+    }
+    Err(unsupported())
 }

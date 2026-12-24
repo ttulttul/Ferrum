@@ -185,7 +185,42 @@ pub(crate) fn check(
         {
             return Err(Reply::defect(format!("Missing key\n  at [{key:?}]")));
         }
+        if method == "issues.summaries"
+            && !params["keys"].as_array().is_some_and(|keys| {
+                (1..=64).contains(&keys.len())
+                    && keys
+                        .iter()
+                        .all(|key| trimmed_non_blank_defect(key, "keys", Some(128)).is_none())
+            })
+        {
+            return Err(Reply::defect("Expected 1 to 64 issue keys".into()));
+        }
+        if method == "homeWidgets.applyEdits" {
+            for field in ["items", "counters"] {
+                let Some(edits) = params[field].as_array() else {
+                    return Err(Reply::defect(format!(
+                        "Expected an array\n  at [{field:?}]"
+                    )));
+                };
+                for (i, edit) in edits.iter().enumerate() {
+                    if !edit["element"].is_i64()
+                        || if field == "items" {
+                            !edit["item"].is_i64()
+                                || !edit["text"].is_string()
+                                || !edit["done"].is_boolean()
+                        } else {
+                            !edit["label"].is_string() || !edit["value"].is_i64()
+                        }
+                    {
+                        return Err(Reply::defect(format!(
+                            "Invalid widget edit\n  at [{field:?}][{i}]"
+                        )));
+                    }
+                }
+            }
+        }
         let strings: &[(&str, Option<usize>)] = match method {
+            "sourceControl.publishHost" => &[("cwd", None), ("provider", None)],
             "secrets.storePasted" => &[("threadId", None), ("value", Some(4096))],
             "homeWidgets.delete" | "homeWidgets.applyEdits" => &[("id", None)],
             _ => &[],

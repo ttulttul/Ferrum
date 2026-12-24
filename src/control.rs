@@ -1510,6 +1510,30 @@ impl ControlPlane {
     /// The methods this host answers itself.
     fn host_call(&self, method: &str, params: &Value, references: bool) -> Option<Call> {
         Some(match method {
+            // Only a native MCP host can create widgets. The embedded host
+            // has an empty collection, so edits match no elements.
+            "homeWidgets.subscribe" => Call::Stream(vec![json!([{"widgets":[]}])]),
+            "homeWidgets.applyEdits" => Call::result(Ok(json!({"applied":0}))),
+            "homeWidgets.delete" => {
+                let id = params["id"].as_str().unwrap_or_default().trim();
+                Call::result(Err(json!({"_tag":"HomeWidgetError","widgetId":id,
+                    "message":format!("No Home Screen widget has id {id}.")})))
+            }
+            // Never persist pasted plaintext in a control-plane document or
+            // return a path on the host that the workspace cannot access.
+            "secrets.storePasted" => Call::result(Err(crate::secret_requests::error_json(
+                crate::secret_requests::Failure::StoreFailed,
+                None,
+                None,
+            ))),
+            // No forge credentials or issue trackers are registered on this host.
+            "sourceControl.publishHost" => Call::result(Ok(json!({"host":null}))),
+            "issues.summaries" => Call::result(Err(
+                json!({"_tag":"IssueUnavailableError","reason":"tracker-unsupported"}),
+            )),
+            "pullRequests.artifacts" => Call::result(Err(
+                json!({"_tag":"PullRequestUnavailableError","reason":"provider-unsupported"}),
+            )),
             "server.probe" => Call::Done(Reply::Success(
                 json!({"serverTime": auth_service::iso(auth_service::now())}),
             )),
