@@ -352,8 +352,7 @@ impl crate::mcp_oauth::McpHost for ControlPlane {
         environment_id: String,
         tool: String,
         arguments: Value,
-        limit: String,
-        sender: Option<String>,
+        headers: crate::mcp_oauth::PeerHeaders,
     ) -> Option<crate::mcp_oauth::HostFuture<Result<Value, (&'static str, String)>>> {
         let plane = self.clone();
         Some(Box::pin(async move {
@@ -364,8 +363,7 @@ impl crate::mcp_oauth::McpHost for ControlPlane {
                     &environment_id,
                     &tool,
                     arguments,
-                    &limit,
-                    sender.as_deref(),
+                    &headers,
                 )
                 .await
         }))

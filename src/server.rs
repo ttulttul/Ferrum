@@ -2166,6 +2166,9 @@ impl mcp_oauth::McpHost for AppState {
             async move { crate::delegated_worktree::check_base(&root, &title, &strategy).await },
         )
     }
+    fn default_worktree_base(self: &Arc<Self>, root: String) -> mcp_oauth::HostFuture<String> {
+        Box::pin(async move { crate::delegated_worktree::default_base(&root).await })
+    }
     fn checkout_branch(self: &Arc<Self>, root: String) -> mcp_oauth::HostFuture<Option<String>> {
         Box::pin(async move { crate::local_services::vcs::branch(&root).await })
     }
@@ -2270,8 +2273,7 @@ impl mcp_oauth::McpHost for AppState {
         environment_id: String,
         tool: String,
         arguments: serde_json::Value,
-        limit: String,
-        sender: Option<String>,
+        headers: crate::mcp_oauth::PeerHeaders,
     ) -> Option<mcp_oauth::HostFuture<Result<serde_json::Value, (&'static str, String)>>> {
         let state = self.clone();
         Some(Box::pin(async move {
@@ -2282,8 +2284,7 @@ impl mcp_oauth::McpHost for AppState {
                     &environment_id,
                     &tool,
                     arguments,
-                    &limit,
-                    sender.as_deref(),
+                    &headers,
                 )
                 .await
         }))

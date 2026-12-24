@@ -264,6 +264,12 @@ PROVIDER_SCENARIOS = [
     # task's result here.
     {"name": "claude delegate remote", "instance": "claudeAgent", "model": "claude-opus-5-5",
      "scenario": "claude_delegate_remote.json", "awaitStatus": True, "peer": {"finish_after": 1}},
+    {"name": "claude delegate remote worktree", "instance": "claudeAgent", "model": "claude-opus-5-5",
+     "scenario": "claude_delegate_remote.json", "awaitStatus": True, "remoteWorktree": True,
+     "peer": {"finish_after": 1}},
+    {"name": "claude delegate remote question", "instance": "claudeAgent", "model": "claude-opus-5-5",
+     "scenario": "claude_delegate_remote.json", "awaitStatus": True,
+     "peer": {"finish_after": 2, "question": True}},
     # A follow-up to a finished task in a linked environment (t3_thread_send there): it becomes a task
     # of its own, recorded with the run the send started there and followed through the link.
     {"name": "claude delegate remote followup", "instance": "claudeAgent", "model": "claude-opus-5-5",
@@ -2813,6 +2819,14 @@ def scenario_env(temporary, name, root, scenario, drivers):
            # "titleAfterTurn": the title CLI answers once the driver saw the turn settle.
            **({"FAKE_TITLE_GATE": str(log) + ".turn-settled"} if scenario.get("titleAfterTurn") else {}),
            "FAKE_PROVIDER_SCENARIO": str(FIXTURES / (scenario["scenario"] or "codex_turn.json"))}
+    if scenario.get("remoteWorktree"):
+        fixture = json.loads(Path(env["FAKE_PROVIDER_SCENARIO"]).read_text())
+        for step in fixture["variants"][0]["steps"]:
+            if step.get("mcp", {}).get("tool") == "delegate_task":
+                step["mcp"]["arguments"]["isolation"] = "worktree"
+        path = temporary / f"{name}-remote-worktree.json"
+        path.write_text(json.dumps(fixture))
+        env["FAKE_PROVIDER_SCENARIO"] = str(path)
     return env, fake_bin, log
 
 

@@ -653,6 +653,7 @@ pub(super) struct Caller {
     pub origin: Option<String>,
     /// The `t3-tool-exposure` mode sent on this `/mcp` request.
     pub tool_exposure: ToolExposureMode,
+    pub question_cursor: Option<String>,
 }
 
 /// The calling thread, as a provider session's tools see it.
@@ -735,6 +736,7 @@ impl Caller {
             plan_only: interaction,
             thread: None,
             origin: None,
+            question_cursor: None,
             tool_exposure: ToolExposureMode::Full,
         }
     }
@@ -2669,13 +2671,12 @@ async fn thread_launch<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value) ->
     // A new worktree of the project, from a base branch, tag or commit, on a
     // branch the launch names or a generated one. An omitted startFromOrigin
     // follows the new-worktree setting, as the composer's does.
-    let worktree = match strategy {
+    let mut worktree = match strategy {
         Some(s) if s["type"] == "worktree" && host.prepares_worktrees() => {
-            let base = s["baseRef"]
-                .as_str()
-                .map(str::trim)
-                .filter(|base| !base.is_empty())
-                .ok_or_else(invalid_arguments)?;
+            let base = arg_str(s, "baseRef")?.map(str::trim);
+            if base == Some("") {
+                return Err(invalid_arguments());
+            }
             let from_origin = match s.get("startFromOrigin").filter(|v| !v.is_null()) {
                 Some(value) => value.as_bool().ok_or_else(invalid_arguments)?,
                 None => host.settings()["newWorktreesStartFromOrigin"]
@@ -2807,7 +2808,10 @@ async fn thread_launch<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value) ->
         Some(_) => {}
         None => {
             // Refused before any thread exists (`checkWorktreeBase`).
-            if let Some(worktree) = &worktree {
+            if let Some(worktree) = &mut worktree {
+                if worktree["baseRef"].is_null() {
+                    worktree["baseRef"] = json!(host.default_worktree_base(root.clone()).await);
+                }
                 let title = project["title"].as_str().unwrap_or_default().to_owned();
                 host.check_worktree_base(root.clone(), title, worktree.clone())
                     .await
@@ -3293,6 +3297,7 @@ fn delegated_work_result(
     proj: &Value,
     anchor_run: &Value,
     scoped_to_run: bool,
+    question_runs: Option<&mut std::collections::HashSet<String>>,
     has_pending_continuation: impl FnOnce(&std::collections::HashSet<&str>) -> bool,
 ) -> Option<Value> {
     let all_runs = runs(proj);
@@ -3405,6 +3410,17 @@ fn delegated_work_result(
         })
         .collect();
 
+    if let Some(ids) = question_runs {
+        ids.extend(
+            kept_runs
+                .iter()
+                .filter(|r| {
+                    r["status"] != "queued"
+                        && !TERMINAL.contains(&r["status"].as_str().unwrap_or_default())
+                })
+                .filter_map(|r| r["id"].as_str().map(str::to_owned)),
+        );
+    }
     let held = |r: &&Value| r["status"].as_str() == Some("queued") && r["queueHeld"] == true;
     let active = work_runs.iter().any(|r| {
         let status = r["status"].as_str().unwrap_or("failed");
@@ -3517,6 +3533,40 @@ fn latest_restart_continuation(all_runs: &[Value], anchor: &Value) -> Value {
     current.clone()
 }
 
+// canonicalJsonDigest on an already sorted array of question IDs. The
+// reference folds the two bytes of each JS code unit in little-endian order.
+fn question_digest(ids: &[String]) -> String {
+    let hash = json!(ids)
+        .to_string()
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        });
+    format!("{hash:016x}")
+}
+
+fn blocking_questions(proj: &Value, run_ids: &std::collections::HashSet<String>) -> Vec<String> {
+    let mut ids: Vec<_> = proj["runtimeRequests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|q| {
+            q["kind"] == "user_input"
+                && q["status"] == "pending"
+                && q["responseCapability"]["type"] == "live"
+        })
+        .filter(|q| {
+            proj["nodes"].as_array().into_iter().flatten().any(|n| {
+                n["id"] == q["nodeId"] && n["runId"].as_str().is_some_and(|id| run_ids.contains(id))
+            })
+        })
+        .filter_map(|q| q["id"].as_str().map(str::to_owned))
+        .collect();
+    ids.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    ids
+}
+
 async fn thread_wait<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcome {
     let id = required(a, "threadId")?.to_owned();
     let until_output = arg_bool(a, "untilOutput")? == Some(true);
@@ -3587,37 +3637,53 @@ async fn thread_wait<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcom
                         )
                     });
                 let base_settled = base_terminal && !owes_output && !pending_restart;
+                let mut active = std::collections::HashSet::new();
+                if caller.question_cursor.is_some() && !base_terminal && status != "queued" {
+                    active.insert(run["id"].as_str().unwrap_or_default().to_owned());
+                }
                 let (settled, result_run) = if base_settled && until_delegated {
                     let never_started =
                         run["startedAt"].is_null() && run["ordinal"].as_u64() != Some(1);
                     if run_id.is_some() && never_started {
                         (true, Some(run.clone()))
                     } else {
-                        let rr = delegated_work_result(&proj, &anchor, run_id.is_some(), |ids| {
-                            crate::runtime_recovery::any_run_continuation_pending(
-                                thread, ids, &settings, &now_iso,
-                            )
-                        });
+                        let rr = delegated_work_result(
+                            &proj,
+                            &anchor,
+                            run_id.is_some(),
+                            caller.question_cursor.as_ref().map(|_| &mut active),
+                            |ids| {
+                                crate::runtime_recovery::any_run_continuation_pending(
+                                    thread, ids, &settings, &now_iso,
+                                )
+                            },
+                        );
                         (rr.is_some(), rr)
                     }
                 } else {
                     (base_settled, None)
                 };
-                (run, status, settled, result_run)
+                let questions = caller.question_cursor.as_ref().and_then(|cursor| {
+                    let ids = blocking_questions(&proj, &active);
+                    (question_digest(&ids) != *cursor).then_some(ids)
+                });
+                (run, status, settled, result_run, questions)
             })
         };
-        let Some((run, status, settled, result_run)) = evaluated else {
+        let Some((run, status, settled, result_run, questions)) = evaluated else {
             return Ok(json!({"threadId": id, "runId": null, "status": "idle", "timedOut": false}));
         };
         let now = crate::platform::now_ms();
-        if settled || now >= deadline {
+        if settled || questions.is_some() || now >= deadline {
             let mut answer = json!({
                 "threadId": id,
                 "runId": run["id"],
                 "status": status,
-                "timedOut": !settled,
+                "timedOut": !settled && questions.is_none(),
             });
-            if let Some(rr) = result_run {
+            if let Some(ids) = questions {
+                answer["pendingQuestionRequestIds"] = json!(ids);
+            } else if let Some(rr) = result_run {
                 answer["resultRun"] = json!({
                     "runId": rr["id"],
                     "status": rr["status"],
@@ -4031,8 +4097,11 @@ pub(super) async fn forward<S: McpHost>(
         name,
         request.clone(),
         &caller.request_namespace(),
-        &format!("{runtime}/{interaction}"),
-        sender,
+        super::PeerHeaders {
+            limit: format!("{runtime}/{interaction}"),
+            sender: sender.map(|(id, title)| sender_thread(host.environment_id(), id, title)),
+            question_cursor: None,
+        },
     )
     .await?;
     if !host.thread_groups_enabled() {
@@ -4058,16 +4127,14 @@ pub(super) async fn forward<S: McpHost>(
 }
 
 /// Sends `name` to the linked environment `target` as `namespace` (whose retry keys are scoped
-/// before they leave: two callers here reusing a key never collide there), limited to `limit`
-/// and sent for the thread `sender` (its id and title) when a thread asks.
+/// before they leave: two callers here reusing a key never collide there).
 pub(super) async fn forward_as<S: McpHost>(
     host: &Arc<S>,
     target: &str,
     name: &str,
     args: Value,
     namespace: &str,
-    limit: &str,
-    sender: Option<(&str, &str)>,
+    headers: super::PeerHeaders,
 ) -> Outcome {
     let mut args = args;
     if let Some(key) = args.get("clientRequestId").and_then(Value::as_str) {
@@ -4075,14 +4142,7 @@ pub(super) async fn forward_as<S: McpHost>(
             <sha2::Sha256 as sha2::Digest>::digest(format!("{namespace}\n{key}").as_bytes());
         args["clientRequestId"] = json!(format!("fwd:{}", hex::encode(digest)));
     }
-    let sender = sender.map(|(id, title)| sender_thread(host.environment_id(), id, title));
-    let Some(call) = host.forward_tool(
-        target.to_owned(),
-        name.to_owned(),
-        args,
-        limit.to_owned(),
-        sender,
-    ) else {
+    let Some(call) = host.forward_tool(target.to_owned(), name.to_owned(), args, headers) else {
         return Err(failure(
             "orchestration_error",
             "This environment cannot reach linked environments.",
@@ -4742,6 +4802,7 @@ mod lazy_list_tests {
             plan_only: false,
             thread: None,
             origin: None,
+            question_cursor: None,
             tool_exposure: ToolExposureMode::Full,
         }
     }
@@ -4902,6 +4963,7 @@ mod large_list_check {
             plan_only: false,
             thread: None,
             origin: None,
+            question_cursor: None,
             tool_exposure: ToolExposureMode::Full,
         };
         let before = rss_kb();
@@ -4928,6 +4990,23 @@ mod large_list_check {
     }
 
     #[test]
+    fn peer_question_cursor_tracks_only_active_live_requests() {
+        assert_eq!(question_digest(&[]), "ec35c3659743dc6b");
+        assert_eq!(
+            question_digest(&["a".into(), "🦀".into()]),
+            "66091adad69de927"
+        );
+        let projection = json!({"nodes":[{"id":"n","runId":"active"},{"id":"other","runId":"queued"}],
+            "runtimeRequests":[{"id":"b","nodeId":"n","status":"pending","kind":"user_input","responseCapability":{"type":"live"}},
+             {"id":"a","nodeId":"other","status":"pending","kind":"user_input","responseCapability":{"type":"live"}},
+             {"id":"c","nodeId":"n","status":"resolved","kind":"user_input","responseCapability":{"type":"live"}}]});
+        assert_eq!(
+            blocking_questions(&projection, &["active".to_owned()].into()),
+            vec!["b"]
+        );
+    }
+
+    #[test]
     fn delegated_work_result_ignores_unawaited_command_and_holds_on_awaited_or_subagent() {
         let anchor = json!({
             "id": "run:1",
@@ -4947,7 +5026,7 @@ mod large_list_check {
                 ]
             }]
         });
-        let settled = delegated_work_result(&proj_unawaited, &anchor, true, |_| false);
+        let settled = delegated_work_result(&proj_unawaited, &anchor, true, None, |_| false);
         assert_eq!(
             settled.as_ref().and_then(|r| r["id"].as_str()),
             Some("run:1"),
@@ -4965,7 +5044,7 @@ mod large_list_check {
             }]
         });
         assert!(
-            delegated_work_result(&proj_awaited, &anchor, true, |_| false).is_none(),
+            delegated_work_result(&proj_awaited, &anchor, true, None, |_| false).is_none(),
             "awaited command task must hold completion"
         );
 
@@ -4980,7 +5059,7 @@ mod large_list_check {
             }]
         });
         assert!(
-            delegated_work_result(&proj_subagent, &anchor, true, |_| false).is_none(),
+            delegated_work_result(&proj_subagent, &anchor, true, None, |_| false).is_none(),
             "background subagent task must hold completion"
         );
 
@@ -5003,7 +5082,7 @@ mod large_list_check {
             "subagents": [],
             "providerThreads": []
         });
-        let kept_only = delegated_work_result(&proj_dropped_later, &anchor, true, |ids| {
+        let kept_only = delegated_work_result(&proj_dropped_later, &anchor, true, None, |ids| {
             ids.contains("run:2")
         });
         assert_eq!(

@@ -403,7 +403,7 @@ pub(crate) async fn delivery_steer_target<H: CommandHost>(
     thread_id: &str,
     completion: &Value,
 ) -> Option<steer::Target> {
-    let running = {
+    {
         let store = state.store.read().await;
         let thread = store.threads.get(thread_id)?;
         let tasks = thread.stored_row()["subagents"].clone();
@@ -419,6 +419,17 @@ pub(crate) async fn delivery_steer_target<H: CommandHost>(
         if !always {
             return None;
         }
+    }
+    notification_steer_target(state, thread_id).await
+}
+
+async fn notification_steer_target<H: CommandHost>(
+    state: &Arc<H>,
+    thread_id: &str,
+) -> Option<steer::Target> {
+    let running = {
+        let store = state.store.read().await;
+        let thread = store.threads.get(thread_id)?;
         let run = thread.runs.iter().find(|run| run.status == "running")?;
         let ids = thread.provider_run_ids(run)?;
         let capabilities: Value =
@@ -2006,6 +2017,30 @@ async fn apply_command<H: CommandHost>(
                 Some(completion) => delivery_steer_target(&state, thread_id, completion).await,
                 None => None,
             };
+            // A linked task asking a question is still running. Deliver the
+            // notification without acknowledging a completion or waking twice.
+            let notice = &command["notification"];
+            if command["creationSource"] == "server"
+                && notice["source"]["kind"] == "delegated_task"
+                && notice["outcome"] == "updated"
+            {
+                if let Some(target) = notification_steer_target(&state, thread_id).await {
+                    let delivery = steer::Delivery {
+                        text: text.clone(),
+                        notification: notice.clone(),
+                        wire: json!({"createdBy":command["createdBy"],"creationSource":command["creationSource"],"notification":notice}),
+                    };
+                    return steer::steer_with(
+                        state.clone(),
+                        receipt,
+                        thread_id,
+                        command,
+                        target,
+                        Some(delivery),
+                    )
+                    .await;
+                }
+            }
             // A delegated task delivery says what each task found.
             let mut wire = None;
             let mut wake_started = None;

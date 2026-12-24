@@ -166,6 +166,9 @@ pub(super) async fn handle<S: McpHost>(
             let mut caller = super::tools::Caller::new(granted, limit);
             caller.origin = Some(issuer.clone());
             caller.tool_exposure = exposure;
+            if caller.granted.peer_link {
+                caller.question_cursor = h.get("t3-question-cursor").and_then(|value|value.to_str().ok()).map(str::to_owned);
+            }
             let (via_proxy, name, proxy_args_owned);
             let a: &Value = if outer_name == "tool_call" {
                 via_proxy = true;

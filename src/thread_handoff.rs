@@ -567,8 +567,11 @@ mod native {
                     environment_id,
                     "t3_project_list",
                     json!({ "limit": 100, "cursor": c }),
-                    &limit,
-                    Some(&sender),
+                    &crate::mcp_oauth::PeerHeaders {
+                        limit: limit.to_owned(),
+                        sender: Some(sender.to_owned()),
+                        question_cursor: None,
+                    },
                 )
                 .await
                 .map_err(|(_, message)| ThreadHandoffError::new("failed", message))?;
@@ -1057,8 +1060,11 @@ mod native {
                         "sizeBytes": packed.bundle_bytes,
                     }
                 }),
-                limit,
-                Some(sender),
+                &crate::mcp_oauth::PeerHeaders {
+                    limit: limit.to_owned(),
+                    sender: Some(sender.to_owned()),
+                    question_cursor: None,
+                },
             )
             .await
             .map_err(|(_, msg)| ThreadHandoffError::new("failed", msg))?;
@@ -1273,8 +1279,11 @@ mod native {
                     environment_id,
                     "t3_thread_import",
                     import_args.clone(),
-                    &limit,
-                    Some(&sender),
+                    &crate::mcp_oauth::PeerHeaders {
+                        limit: limit.to_owned(),
+                        sender: Some(sender.to_owned()),
+                        question_cursor: None,
+                    },
                 )
                 .await
             {
@@ -1292,8 +1301,11 @@ mod native {
                             environment_id,
                             "t3_thread_import",
                             import_args,
-                            &limit,
-                            Some(&sender),
+                            &crate::mcp_oauth::PeerHeaders {
+                                limit: limit.to_owned(),
+                                sender: Some(sender.to_owned()),
+                                question_cursor: None,
+                            },
                         )
                         .await
                         .map_err(|_| ThreadHandoffError::new("failed", message))
