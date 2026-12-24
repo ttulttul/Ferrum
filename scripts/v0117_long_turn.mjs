@@ -12,8 +12,12 @@ const insert = db.prepare(`INSERT INTO ${table}
 db.exec("BEGIN");
 for (let i = 1; i <= 510; i++) {
   const item = { ...JSON.parse(last.payload_json), id: `extra:${i}`, ordinal: last.ordinal + i };
-  insert.run(item.id, thread, last.run_id, last.node_id, item.ordinal, last.type,
-             last.status, last.updated_at, JSON.stringify(item));
+  if (i === 510) {
+    Object.assign(item, { type: "reasoning", text: "**Summary**\n" + "long text ".repeat(40),
+                          streaming: false, status: "completed" });
+  }
+  insert.run(item.id, thread, last.run_id, last.node_id, item.ordinal, item.type,
+             item.status, last.updated_at, JSON.stringify(item));
 }
 db.exec("COMMIT");
 db.close();

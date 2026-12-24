@@ -1604,6 +1604,9 @@ impl Thread {
             (bounded, cursor, more, None)
         };
         projection = bounded;
+        if options["acceptCompactItemBodies"] == true {
+            crate::thread_wire::compact_projection(&mut projection);
+        }
         if options["acceptDedupedBodies"] == true {
             dedupe_bodies(&mut projection);
         }

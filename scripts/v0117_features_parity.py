@@ -251,7 +251,7 @@ def run(command, home, legacy):
             dispatch = "orchestration.dispatchCommand"
             if not restart:
                 seed(url, cookie, workspace)
-                observations["linked snapshot"] = reconnect(url, link(url, cookie, "auto"), THREAD)
+                observations["linked snapshot"] = reconnect(url, link(url, cookie, "auto"), THREAD)["kind"]
                 tool, names = mcp_session(url, cookie)
                 enabled = sorted(n for n in names() if n.startswith("t3_widget_"))
                 assert enabled == ([] if legacy else ["t3_widget_delete", "t3_widget_list", "t3_widget_set"])
@@ -347,13 +347,22 @@ def gap_read(command, home, fixture):
         url, cookie = managed_server(stack, shlex.split(command), home,
                                      secrets.token_urlsafe(32), secrets.token_bytes(32))
         snapshot = subscribe(url, cookie, {"acceptHistoryGap": True}, THREAD)
+        linked = reconnect(url, link(url, cookie, "auto"), THREAD, compactItemBodies=1,
+                           compactTurnItems=1, textDeltas=1)
+        def last_reasoning(item):
+            return next(row["item"] for row in item["projection"]["visibleTurnItems"]
+                        if row["item"]["id"] == "extra:510")
+        full, preview = last_reasoning(snapshot), last_reasoning(linked)
+        assert len(full["text"]) > 240 and "textOmitted" not in full
+        assert preview["textOmitted"] and preview["text"].endswith("…")
+        assert linked["turnItemsOmitLocalVisible"]
         gap = snapshot["historyGapCursor"]
         rows = snapshot["projection"]["visibleTurnItems"]
         assert rows[0]["item"]["type"] == "user_message"
         assert "historyGapCursor" not in subscribe(url, cookie, {}, THREAD)
         page = history(url, cookie, THREAD, {"cursor": gap})
         assert page["status"] == 200 and page["body"]["items"]
-        return (parity_cursor(gap), snapshot["hasMoreHistory"],
+        return (parity_cursor(gap), preview["text"], snapshot["hasMoreHistory"],
             [r["sourceItemId"] for r in rows],
             [r["sourceItemId"] for r in page["body"]["items"]])
 
@@ -387,7 +396,7 @@ def main():
         expected = gap_read(args.original_command, root / "gap/reference", fixture)
         actual = gap_read(args.rust_command, root / "gap/rust", fixture)
         assert actual == expected, (expected[0], actual[0])
-        print("long turn: opt-in prompt, gap cursor and older page matched")
+        print("long turn: linked compact reasoning, reconnect, opt-in prompt, gap cursor and older page matched")
         assert_nothing_escaped()
 
 

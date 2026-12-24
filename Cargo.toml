@@ -85,6 +85,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 uuid = { version = "=1.11.0", features = ["serde", "v4"] }
 unicode-normalization = "0.1"
+unicode-segmentation = "1.12"
 ryu-js = "1.0.2"
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
 scraper = { version = "0.25", default-features = false, optional = true }

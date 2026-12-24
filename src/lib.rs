@@ -90,6 +90,7 @@ pub(crate) mod thread_handoff;
 mod thread_history;
 mod thread_launch;
 mod thread_projection;
+mod thread_wire;
 mod title_generation;
 mod tool_output_images;
 mod turn;
