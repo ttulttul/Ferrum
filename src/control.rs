@@ -1835,6 +1835,7 @@ impl ControlPlane {
             "environment": self.descriptor(),
             "auth": self.auth.descriptor(),
             "cwd": WORKSPACE_ROOT,
+            "homeDirectory": "/home/t3",
             "hostname": self.config.label,
             "keybindingsConfigPath": keybindings_path,
             "keybindings": keybindings,
@@ -2209,6 +2210,13 @@ mod tests {
             runtime: runtime.clone(),
             workspace: RemoteWorkspace::default(),
         }
+    }
+
+    #[test]
+    fn workspace_config_names_the_home_containing_its_state() {
+        let config = plane().config_snapshot(&Value::Null, false).unwrap();
+        assert_eq!(config["homeDirectory"], "/home/t3");
+        assert!(STATE_DIR.starts_with(config["homeDirectory"].as_str().unwrap()));
     }
 
     #[test]
