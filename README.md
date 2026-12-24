@@ -107,11 +107,11 @@ Parity is tested by running the original TypeScript server and the Rust server s
 
 | Area | Current status |
 | --- | --- |
-| CI parity suites | 74 suites across 13 shards on every code change (plus twice nightly); 6 more run on their own |
+| CI parity suites | 75 suites across 13 shards on every code change (plus twice nightly); 6 more run on their own |
 | Client RPC ([cases](scripts/client_rpc_cases.json)) | 260 client steps and 18 raw RPC comparisons; 0 expected failures ([xfail](scripts/client_rpc_parity_xfail.json)) |
-| Live provider turns | 251 provider scenarios; 97 checks expected to fail, 48 of them races ([xfail](scripts/client_thread_parity_xfail.json), [grouped](docs/expected-failures.md)) |
+| Live provider turns | 238 provider scenarios; 97 checks expected to fail, 48 of them races ([xfail](scripts/client_thread_parity_xfail.json), [grouped](docs/expected-failures.md)) |
 | Shared home / server switch | 0 expected failures ([xfail](scripts/shared_store_parity_xfail.json)) |
-| Provider status ([suite](scripts/provider_status_parity.py)) | 0 expected failures ([xfail](scripts/provider_status_parity_xfail.json)) |
+| Provider status ([suite](scripts/provider_status_parity.py)) | 235 scenarios; 0 expected failures ([xfail](scripts/provider_status_parity_xfail.json)) |
 | Other suites | 0 known differences |
 | Agent tools ([checklist](docs/agent-tools.md#checklist)) | 100 of 100 default tools served |
 
@@ -128,7 +128,7 @@ Ferrum is benchmarked against the pinned reference on the same machine with the 
 Based on `main` and the parity test suites:
 
 #### AI provider turns
-- **Codex & Claude Code:** Launching sessions, streaming responses, tool calls, approvals (`allow`, `allow for session`, `decline`, `approval-required`, `auto-accept-edits`), user-input questions, and text steering. Each thread keeps its Claude CLI running across turns, and an instance's Codex turns share one app-server. When Claude Code starts a turn on its own between turns, the thread gets a continuation run naming the finished background command or monitor output.
+- **Codex & Claude Code:** Launching sessions, streaming responses, tool calls, approvals (`allow`, `allow for session`, `decline`, `approval-required`, `auto-accept-edits`), user-input questions, and text steering. Codex reports the runtime modes allowed by managed sandbox settings and sends validated audio files to models that support them. After Codex rejects an overlong recording, the next turn restores context in a fresh session. Claude Code also recovers context when the saved transcript is missing. Each thread keeps its Claude CLI running across turns, and an instance's Codex turns share one app-server. When Claude Code starts a turn on its own between turns, the thread gets a continuation run naming the finished background command or monitor output.
 - **Grok:** ACP turns in a per-thread `grok agent stdio` process with streaming reasoning, replies, tool calls, Grok's runtime modes, steering, delegated tasks, and T3 tools via `acp-mcp-bridge`. Stop restarts the process and the next turn reloads the session.
 - **ACP Registry agents:** Generic ACP turns from a local command or registry distribution (downloaded binary, `npx`, or `uvx`), keeping the agent per thread with T3's MCP endpoint for terminal fallback. Stop sends `session/cancel` and keeps the agent running.
 - **Pi:** RPC mode in a per-thread process with the reference's extension written byte for byte (`--extension`), streaming thinking, replies, and tool calls, with approvals and steering. Stop aborts and stops the process; the next turn resumes Pi's session file.
