@@ -875,6 +875,8 @@ pub(crate) struct Recovery {
     /// The native session the turn asks to resume, which a fresh one
     /// replaces (empty for a fork).
     pub resumes: String,
+    /// The native thread would replay a rejected input even if resume succeeded.
+    pub rejected_history: bool,
 }
 
 impl Recovery {
@@ -882,6 +884,63 @@ impl Recovery {
     pub(crate) fn prompt(&self, user_text: &str) -> String {
         self.delivery.prompt(user_text)
     }
+}
+
+/// Only the last delivered run on this native thread can poison its history.
+/// A successful replacement, including one made for a legacy attempt without a
+/// native ID, must not cause another recovery.
+fn rejected_codex_history(projection: &Value, run: &Value, native: &str) -> Option<bool> {
+    let delivered: HashSet<_> = projection["providerTurns"]
+        .as_array()?
+        .iter()
+        .filter_map(|turn| turn["runAttemptId"].as_str())
+        .collect();
+    let ordinal = run["ordinal"].as_u64()?;
+    let previous = projection["runs"].as_array()?.iter().rev().find(|source| {
+        source["providerThreadId"] == run["providerThreadId"]
+            && source["ordinal"].as_u64().is_some_and(|o| o < ordinal)
+            && source["activeAttemptId"]
+                .as_str()
+                .is_some_and(|id| delivered.contains(id))
+    })?;
+    if !matches!(
+        previous["status"].as_str(),
+        Some("failed" | "interrupted" | "cancelled")
+    ) {
+        return Some(false);
+    }
+    let attempt = projection["attempts"]
+        .as_array()?
+        .iter()
+        .find(|row| row["id"] == previous["activeAttemptId"])?;
+    if let Some(id) = attempt["nativeThreadId"].as_str() {
+        if id != native {
+            return Some(false);
+        }
+    } else if projection["contextHandoffs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|handoff| {
+            handoff["toProviderThreadId"] == run["providerThreadId"]
+                && handoff["strategy"] == "full_thread_summary"
+                && handoff["delivery"]["nativeThreadId"] == native
+                && handoff["coveredRunOrdinals"]["to"].as_u64() >= previous["ordinal"].as_u64()
+        })
+    {
+        return Some(false);
+    }
+    Some(projection["turnItems"].as_array()?.iter().any(|item| {
+        let failure = &item["failure"];
+        item["type"] == "error"
+            && item["runId"] == previous["id"]
+            && item["nodeId"] == previous["rootNodeId"]
+            && (failure["code"] == "invalid_encrypted_content"
+                || (failure["code"] == "badRequest"
+                    && failure["message"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("The audio input is too long"))))
+    }))
 }
 
 /// Prepare the resume fallback of `run`, whose provider turn resumes a native
@@ -1032,6 +1091,12 @@ pub(crate) fn prepare_recovery(
         native_transfer: None,
         delivery,
         resumes: provider.resume.clone().unwrap_or_default(),
+        rejected_history: provider.driver == crate::workspace::provider::CODEX
+            && provider
+                .resume
+                .as_deref()
+                .and_then(|native| rejected_codex_history(&projection, run_row, native))
+                .unwrap_or(false),
     })
 }
 
@@ -1376,6 +1441,7 @@ pub(crate) fn prepare_merge_back(
         native_transfer: None,
         delivery: PreparedHandoff::empty(None),
         resumes: String::new(),
+        rejected_history: false,
     })
 }
 
@@ -1592,6 +1658,7 @@ pub(crate) fn prepare_provider_switch(
         native_transfer: None,
         delivery: PreparedHandoff::empty(None),
         resumes: String::new(),
+        rejected_history: false,
     })
 }
 
@@ -1739,6 +1806,7 @@ pub(crate) fn prepare_fork(
             native_transfer: Some(native),
             delivery,
             resumes: String::new(),
+            rejected_history: false,
         },
         source_native,
     ))
@@ -2418,6 +2486,44 @@ mod tests {
     };
     use crate::{ConversationMessage, RestartCut};
     use uuid::Uuid;
+
+    #[test]
+    fn rejected_audio_applies_only_to_the_failed_native_session() {
+        let run = json!({"ordinal":2,"providerThreadId":"pt"});
+        let mut projection = json!({
+            "runs":[{"id":"r","rootNodeId":"root","ordinal":1,"providerThreadId":"pt",
+                     "activeAttemptId":"a","status":"failed"}],
+            "providerTurns":[{"runAttemptId":"a"}],
+            "attempts":[{"id":"a","nativeThreadId":"original"}],
+            "turnItems":[{"runId":"r","nodeId":"root","type":"error",
+                "failure":{"code":"badRequest","message":"The audio input is too long"}}]
+        });
+        assert_eq!(
+            rejected_codex_history(&projection, &run, "original"),
+            Some(true)
+        );
+        assert_eq!(
+            rejected_codex_history(&projection, &run, "replacement"),
+            Some(false)
+        );
+        projection["turnItems"][0]["failure"]["message"] = json!("Other bad request");
+        assert_eq!(
+            rejected_codex_history(&projection, &run, "original"),
+            Some(false)
+        );
+        projection["turnItems"][0]["failure"]["code"] = json!("invalid_encrypted_content");
+        projection["attempts"][0]["nativeThreadId"] = Value::Null;
+        projection["contextHandoffs"] = json!([{"toProviderThreadId":"pt","strategy":"full_thread_summary",
+            "delivery":{"nativeThreadId":"replacement"},"coveredRunOrdinals":{"to":1}}]);
+        assert_eq!(
+            rejected_codex_history(&projection, &run, "original"),
+            Some(true)
+        );
+        assert_eq!(
+            rejected_codex_history(&projection, &run, "replacement"),
+            Some(false)
+        );
+    }
 
     #[test]
     fn retry_handoff_matches_reference_prompt_and_claude_budget_bytes() {

@@ -2,6 +2,7 @@
   "_comment": "Seconds each provider scenario of client_thread_parity.py took on both servers in CI on main (PARITY_REAL_TIME=1), the slower of the e4f8e8f and 672452d runs. scripts/thread_shard_durations.py regenerates it from parity runs; client_thread_parity.py balances its thread-I-N shards by it. The v0.1.17 Codex trigger and audio cases and Claude missing-transcript restart use estimates until the next main timing refresh.",
   "grok retired": 5.0,
   "seconds": {
+    "codex rejected audio recovery": 24.0,
     "codex audio unsupported": 16.0,
     "codex native audio": 16.0,
     "codex client claiming agent": 10.0,

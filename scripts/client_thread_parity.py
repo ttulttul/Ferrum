@@ -369,6 +369,10 @@ PROVIDER_SCENARIOS = [
     {"name": "claude delegate restart", "instance": "claudeAgent", "model": "claude-opus-5-5",
      "scenario": "claude_delegate_restart.json", "awaitStatus": True, "settleRuns": 2,
      "restart": {"after": "settled"}},
+    # Codex keeps a rejected recording in the native thread. The next request must
+    # start a fresh thread and recover its context before sending the follow-up.
+    {"name": "codex rejected audio recovery", "instance": "codex", "model": "fixture",
+     "scenario": "codex_rejected_audio.json", "followUp": "Try again without the audio", "comparePrompt": True},
     {"name": "codex failed turn", "instance": "codex", "model": "fixture", "scenario": "codex_failed.json"},
     # Codex retries a dropped stream (`error` with willRetry): a provider retry item shows,
     # then recovers when output resumes, or becomes the failure the turn ends with.
