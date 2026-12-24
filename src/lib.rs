@@ -143,6 +143,8 @@ mod static_http;
 #[cfg(feature = "native")]
 mod storage_cleanup;
 #[cfg(feature = "native")]
+pub mod terminal_browser;
+#[cfg(feature = "native")]
 mod thread_search;
 #[cfg(feature = "native")]
 mod vcs_broadcast;

@@ -1765,6 +1765,8 @@ where
             );
         }
     }
+    #[cfg(target_os = "linux")]
+    let _terminal_browser = crate::terminal_browser::listen(&state).ok();
     let stop_maintenance = tokio_util::sync::CancellationToken::new();
     let maintenance = tokio::spawn(crate::statev2::maintenance::run(
         state.paths.state_dir.clone(),

@@ -20,6 +20,29 @@ from secret_request_parity import first_chunk
 from v0116_features_parity import mcp_session, rpc_exit
 
 
+def terminal_browser(call, home):
+    # Exercise the PTY environment itself, including tools that explicitly clear BROWSER.
+    for i, env in enumerate(({}, {"BROWSER": ""}, {"BROWSER": "/fixture/custom"})):
+        key = dict(threadId=THREAD, terminalId=f"term-{i+1}")
+        call("terminal.open", dict(key, cwd=str(home), env=env))
+        try:
+            path = home / f"terminal-{i}"
+            command = """printf '%s|%s' "$T3CODE_THREAD_ID" "${BROWSER-unset}" """
+            call("terminal.write", dict(key, data=f"{command} > {shlex.quote(str(path))}\r"))
+            deadline = time.monotonic() + 10
+            while not path.exists() and time.monotonic() < deadline:
+                time.sleep(.05)
+            browser = str(home / "userdata/bin/t3-browser")
+            assert path.read_text() == THREAD + "|" + env.get("BROWSER", browser), path.read_text()
+        finally:
+            call("terminal.close", key)
+    url = "http://127.0.0.1:1/fixture?a=1&b=2"
+    done = subprocess.run([browser, url], capture_output=True, text=True, timeout=45,
+                          env=server_env(home, {"T3CODE_THREAD_ID": THREAD}))
+    assert done.returncode == 0 and "Opened in T3 Code's browser" in done.stderr, done.stderr[-350:]
+    assert url in done.stderr
+
+
 def server_features(url, cookie, call, home):
     headers = {"Cookie": cookie, "Content-Type": "application/json"}
     def preview(body, auth=True):
@@ -37,6 +60,7 @@ def server_features(url, cookie, call, home):
     opened = preview(open_tab)
     assert opened == (200, {"target": "app"}), opened
 
+    terminal_browser(call, home)
     config = call("server.getConfig", {})
     checkout = {row["driver"]: row["investigatesCheckout"] for row in config["providers"]
                 if row["driver"] in ("codex", "claudeAgent", "pi")}
