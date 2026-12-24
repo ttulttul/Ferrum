@@ -431,8 +431,8 @@ fn ordered(state: &Value) -> Value {
         "easHosts",
         "simlockHosts",
     ] {
-        if let Some(v) = state.get(k) {
-            ordered[k] = v.clone();
+        if state.get(k).is_some() || state["hostStatus"] != "disabled" {
+            ordered[k] = state[k].clone();
         }
     }
     ordered
@@ -768,11 +768,11 @@ async fn ensure_hub(runtime: &mut Option<HubRuntime>, dir: &Path) -> Result<HubE
             host_err("installing device support", None)
         }
     })?;
+    agent_device::ensure_directory(dir, &agent_device::state_dir(dir))
+        .await
+        .map_err(|_| host_err("preparing the device state directory", None))?;
     reap_stale_hub(dir).await;
     let state_file = hub_state_path(dir);
-    if let Some(parent) = state_file.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
         .map_err(|_| host_err("reserving a port for the device hub", None))?;
     let port = listener.local_addr().unwrap().port();
@@ -2829,6 +2829,7 @@ impl DeviceService {
             Some((lease, url)) => {
                 let config = agent_device::device_config_path(dir, &session_host, &session_device);
                 agent_device::write_config(
+                    dir,
                     &config,
                     &AgentEndpoint {
                         base_url: url.clone(),
@@ -2859,6 +2860,7 @@ impl DeviceService {
                 let session = eas_session.as_ref().unwrap();
                 let config = agent_device::device_config_path(dir, &session_host, &session_device);
                 agent_device::write_config(
+                    dir,
                     &config,
                     &AgentEndpoint {
                         base_url: session.agent_url.clone(),
@@ -2883,7 +2885,7 @@ impl DeviceService {
             }
             None => {
                 let config = agent_device::config_path(dir, &session_host);
-                agent_device::write_config(&config, &endpoint)
+                agent_device::write_config(dir, &config, &endpoint)
                     .await
                     .map_err(|_| op_err("configure agent", "settings_failed"))?;
                 let mut target_args = agent_device::target_args(
@@ -3411,6 +3413,7 @@ impl DeviceService {
                     // onReady: agents reach the host's daemon through this tunnel.
                     if let Some(endpoint) = &endpoint {
                         agent_device::write_config(
+                            dir,
                             &agent_device::config_path(dir, &config.id),
                             endpoint,
                         )
@@ -5149,6 +5152,7 @@ impl DeviceService {
             let config_path = lease_dir.join("agent-device.json");
             let token = self.simlock_token(&config).await?;
             agent_device::write_config(
+                dir,
                 &config_path,
                 &AgentEndpoint {
                     base_url: config.agent_device_url(),
