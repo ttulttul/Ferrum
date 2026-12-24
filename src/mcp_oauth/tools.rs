@@ -476,6 +476,18 @@ pub(super) fn listed<S: McpHost>(
         })
         .map(|(tool, _)| sendable(tool))
         .collect();
+    // The live server registers the HTML toolkit before send_to_user. The mocked
+    // registration used to export tool definitions completes in the other order.
+    if let (Some(send), Some(html)) = (
+        tools.iter().position(|t| t["name"] == "send_to_user"),
+        tools
+            .iter()
+            .rposition(|t| t["name"] == "html_preview" || t["name"] == "html_render"),
+    ) {
+        if send < html {
+            tools[send..=html].rotate_left(1);
+        }
+    }
     if session.is_some() {
         tools.push(sendable(&TOOL_SEARCH));
         if exposure == ToolExposureMode::DeferredProxy {

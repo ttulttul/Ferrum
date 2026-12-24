@@ -58,10 +58,11 @@ pub(super) async fn run(
         // CLI holds its session even before saving it.
         if !sessions.holds(&id)
             && (sessions.is_missing(&id)
-                || matches!(
-                    transcript_state(&spec, &provider, &id).await,
-                    Transcript::Empty | Transcript::Missing
-                ))
+                || !sessions.take_interrupted(&id)
+                    && matches!(
+                        transcript_state(&spec, &provider, &id).await,
+                        Transcript::Empty | Transcript::Missing
+                    ))
         {
             resume = None;
             if let Some(prompt) = provider.recovery_prompt.clone() {
@@ -683,6 +684,11 @@ impl<'a> Attempt<'a> {
         // thread's next turn; Stop closes it, as the reference's interrupt
         // does, and a CLI that stopped (or was stopped) is gone.
         let keep = matches!(&outcome, Outcome::Ended(end) if end.status != TurnStatus::Interrupted);
+        if !keep {
+            if let Some(id) = &attempt.session {
+                sessions.interrupted(id);
+            }
+        }
         let cli_gone = attempt.session.is_none() || !keep || !attempt.cli.alive();
         if cli_gone && attempt.report_startup {
             attempt.sink.send(ProviderEvent::SessionStartup {
