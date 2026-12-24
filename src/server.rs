@@ -802,7 +802,7 @@ impl crate::orchestration::CommandHost for AppState {
                         // it (`withMessageSenderNote`), ahead of its text.
                         let message = {
                             let store = self.store.read().await;
-                            crate::attachment_claims::run_message(&store, &run)
+                            store.run_message(&run)
                         };
                         if provider.driver == crate::workspace::provider::CODEX
                             && !provider.restart_continuation

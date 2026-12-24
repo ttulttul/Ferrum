@@ -617,6 +617,17 @@ pub struct Store {
     pub(crate) stored_source: Option<std::sync::Arc<dyn crate::stored_projection::Hydrate>>,
 }
 impl Store {
+    /// `run`'s message as the thread's projection shows it.
+    pub(crate) fn run_message(&self, run: &crate::Run) -> Option<serde_json::Value> {
+        let message_id = run.user_message_id.as_deref()?;
+        let thread = self.threads.get(&run.thread_id)?;
+        thread.projection()["messages"]
+            .as_array()?
+            .iter()
+            .find(|message| message["id"] == message_id)
+            .cloned()
+    }
+
     /// `threadWorkspaceRoot`: the directory a thread works in (its worktree,
     /// else its project's root), or `None` when the thread or project is gone.
     pub(crate) fn thread_workspace_root(&self, thread_id: &str) -> Option<String> {

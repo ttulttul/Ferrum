@@ -929,7 +929,8 @@ impl ControlPlane {
                     && !provider.restart_continuation
                 {
                     let store = self.store.read().await;
-                    provider.turn_trigger = crate::attachment_claims::run_message(&store, run)
+                    provider.turn_trigger = store
+                        .run_message(run)
                         .as_ref()
                         .and_then(crate::provider_state::codex_turn_trigger);
                 }
