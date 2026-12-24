@@ -56,6 +56,7 @@ pub struct PullRequestService {
     summaries: tokio::sync::Mutex<HeldSummaries>,
     diffs: diff_cache::DiffCache,
     activity: activity_cache::ActivityCache,
+    commit_reads: bitbucket_pr::CommitReads,
     node_ids: tokio::sync::Mutex<indexmap::IndexMap<(String, u64), String>>,
 }
 impl PullRequestService {
@@ -241,10 +242,8 @@ async fn bitbucket_read(
         .as_u64()
         .filter(|n| *n > 0)
         .ok_or_else(|| error(op, "A pull request number is required."))?;
-    if op == "rerunChecks" {
-        return Err(error(op, "This host cannot re-run checks."));
-    }
     let repository = bitbucket_pr::Repository {
+        service: &state.pull_requests,
         repository: named,
         host,
         project: p,

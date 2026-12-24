@@ -265,9 +265,6 @@ pub(super) async fn read(
     if let Some(sha) = trim(&pr["headRefOid"]) {
         result["headSha"] = json!(sha)
     }
-    if let Some(decision) = super::review_decision(pr) {
-        result["reviewDecision"] = json!(decision);
-    }
     let methods = super::merge_rules::for_pr(gh, named, op, &data).await?;
     let more = json!({"baseBranch":pr["baseRefName"],"createdAt":pr["createdAt"],"updatedAt":pr["updatedAt"],"observedAt":now,"mergedAt":trim(&pr["mergedAt"]),"closedAt":trim(&pr["closedAt"]),"reviewers":reviewers,"labels":labels,"checks":checks,"mergeCapabilities":methods});
     result
@@ -320,6 +317,9 @@ pub(super) async fn read(
     {
         result["mergeQueueRemoval"] =
             json!({"id":rem["id"],"removedAt":rem["createdAt"],"reason":trim(&rem["reason"])})
+    }
+    if let Some(decision) = super::review_decision(pr) {
+        result["reviewDecision"] = json!(decision);
     }
     if let Some(flag) = pr["maintainerCanModify"].as_bool() {
         result["maintainerCanModify"] = json!(flag)

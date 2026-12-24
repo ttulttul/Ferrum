@@ -228,16 +228,18 @@ impl Cache {
                 .map(|s| repository_key_from_remote(&s)),
             None => None,
         };
+        let worktree = branch
+            .strip_prefix("t3code/pr-")
+            .or_else(|| branch.strip_prefix("t3code-pr-"))
+            .and_then(|s| s.split_once(['/', '-']))
+            .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
         let tracks_fork_head = source
             .as_ref()
             .is_some_and(|s| !s.eq_ignore_ascii_case(&target))
-            && (remote.as_deref() != Some("origin")
-                || branch.starts_with("t3code/pr-")
-                || branch.starts_with("t3code-pr-"));
+            && (remote.as_deref() != Some("origin") || worktree);
         // An ordinary branch cut from another branch publishes under its own
         // name. Only PR worktrees and aliases can borrow an upstream head.
-        let alias = branch.starts_with("t3code/pr-")
-            || branch.starts_with("t3code-pr-")
+        let alias = worktree
             || (branch.ends_with(&format!("/{head}"))
                 && upstream.is_some_and(|u| u.ends_with(&format!("/{branch}"))));
         if head != branch

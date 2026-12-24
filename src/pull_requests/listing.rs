@@ -365,11 +365,14 @@ pub(super) async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
     } else {
         bitbucket::viewer_for(&bitbucket[0].1).await
     };
-    let requirement = if !bitbucket.is_empty()
-        && matches!(viewer, BitbucketViewer::Unauthenticated)
-        && matches!(crate::bitbucket_credential::current().await, Ok(None))
+    let unresolved;
+    let requirement = if !bitbucket.is_empty() && matches!(viewer, BitbucketViewer::Unauthenticated)
     {
-        "Bitbucket isn't connected. Add your Bitbucket token in Settings → Source control & issues."
+        match crate::bitbucket_credential::current().await{
+            Err(detail)=>{unresolved=detail;unresolved.as_str()},
+            Ok(None)=>"Bitbucket isn't connected. Add your Bitbucket token in Settings → Source control & issues.",
+            Ok(Some(_))=>BITBUCKET_UNAUTHENTICATED
+        }
     } else {
         BITBUCKET_UNAUTHENTICATED
     };

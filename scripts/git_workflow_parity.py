@@ -215,7 +215,7 @@ def observe(server, root, provider):
         git(repo, "switch", "-qc", "renamed")
         git(repo, "branch", "--set-upstream-to=origin/pull-three")
         status("a differently named upstream is the base", None)
-        git(repo, "switch", "-qc", "t3code/pr-3", "--track", "origin/pull-three")
+        git(repo, "switch", "-qc", "t3code/pr-3/pull-three", "--track", "origin/pull-three")
         status("PR worktree tracks its head", expected_pr)
         git(repo, "switch", "-qc", "unpublished")
         status("unpublished branch status", None)
