@@ -1,4 +1,18 @@
 use crate::{issues, AppState, Project};
+use std::sync::{Arc, OnceLock};
+
+/// The server's settings, once the server has started. Without them (the workspace
+/// daemon), only the environment variables are read.
+static SETTINGS: OnceLock<Arc<crate::settings::Settings>> = OnceLock::new();
+
+pub(crate) fn install_settings(settings: Arc<crate::settings::Settings>) {
+    let _ = SETTINGS.set(settings);
+}
+
+pub(crate) fn host_settings() -> Option<&'static crate::settings::Settings> {
+    SETTINGS.get().map(Arc::as_ref)
+}
+
 use serde_json::{json, Value};
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::io::AsyncWriteExt;

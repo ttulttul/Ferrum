@@ -364,7 +364,9 @@ impl Key {
     async fn github_rows(&self, open: bool) -> Result<Vec<Value>, ()> {
         let (hostname, repo) = self.target.split_once('/').ok_or(())?;
         let (owner, name) = repo.split_once('/').ok_or(())?;
-        let gh = Github::at_host(Path::new("gh"), &self.cwd, hostname);
+        let gh = Github::at_host(Path::new("gh"), &self.cwd, hostname)
+            .routed(crate::provider_rpc::host_settings(), repo)
+            .await;
         let owner_head = self
             .source
             .as_deref()

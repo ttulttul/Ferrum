@@ -605,7 +605,12 @@ async fn action(tools: &GitTools, input: &Value, paths: &[String], g: &mut Progr
     let mut branch_name = branch(cwd).await;
     let primary = primary(cwd).await;
     let repo = primary.as_ref().and_then(|(_, s)| s.as_deref());
-    let cli = Github::new(&tools.gh, cwd);
+    let cli = Github::new(&tools.gh, cwd)
+        .routed(
+            crate::provider_rpc::host_settings(),
+            repo.unwrap_or_default(),
+        )
+        .await;
     let term = if repo.is_some() {
         "PR"
     } else {
