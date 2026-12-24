@@ -198,8 +198,11 @@ def main():
                     ask(kind, "link", local, "peerLinks.link", link_input(peer.pairing_code()))
                     ask(kind, "list after linking", local, "peerLinks.list", {})
                     answers.setdefault("one token", {})[kind] = len(tokens(local_home))
+                    previous = link_token(local_home)
+                    assert previous and peer_accepts(peer.url, previous)
                     ask(kind, "link again replaces it", local, "peerLinks.link",
                         link_input(peer.pairing_code(), access="read-only"))
+                    answers.setdefault("old session revoked at peer", {})[kind] = not peer_accepts(peer.url, previous)
                     answers.setdefault("old token removed", {})[kind] = len(tokens(local_home))
                 made_by = kind
                 # The other server on the same home reads, then forgets, the link.

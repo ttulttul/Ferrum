@@ -228,6 +228,19 @@ pub(crate) async fn item(state: &AppState, input: &Value) -> Result<Value, ReadE
     read_json(state, input, ITEM_ROUTE, &[("item", item)]).await
 }
 
+/// Hash the actual SSE data, including the owner's serialization and wire options.
+pub(crate) fn snapshot_hash(data: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(data.as_bytes()))
+}
+
+pub(crate) const STREAM_OPTIONS: &[(&str, &str)] = &[
+    ("acceptCompactTurnItems", "compactTurnItems"),
+    ("acceptDedupedBodies", "dedupeBodies"),
+    ("acceptTextDeltas", "textDeltas"),
+    ("acceptCompactItemBodies", "compactItemBodies"),
+];
+
 /// `peerLinks.subscribeThread`: a snapshot of the thread, then its live items, each passed to
 /// `send` as it comes, until the client or the peer ends it. A stream the peer ends is an
 /// error, so the client asks again.
@@ -236,7 +249,17 @@ where
     F: Fn(Value) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let (label, response, _) = match open(state, input, STREAM_ROUTE, &[]).await {
+    let retained = input.get("ifSnapshotMatches");
+    let mut params = Vec::new();
+    if let Some(hash) = retained.and_then(Value::as_str) {
+        params.push(("ifSnapshotMatches", hash));
+    }
+    for &(field, query) in STREAM_OPTIONS {
+        if input[field] == true {
+            params.push((query, "1"));
+        }
+    }
+    let (label, response, _) = match open(state, input, STREAM_ROUTE, &params).await {
         Ok(opened) => opened,
         Err(error) => return error,
     };
@@ -263,7 +286,18 @@ where
                 continue;
             }
             // An item this version cannot read is skipped, as the owner's own client skips it.
-            match serde_json::from_str::<Value>(&data.join("\n")) {
+            let data = data.join("\n");
+            match serde_json::from_str::<Value>(&data) {
+                Ok(mut item) if item["kind"] == "snapshot" && retained.is_some() => {
+                    // Older owners ignore the conditional read. Avoid a second hop on a hit.
+                    let hash = snapshot_hash(&data);
+                    if retained.and_then(Value::as_str) == Some(hash.as_str()) {
+                        send(json!({"kind":"synchronized"})).await;
+                    } else {
+                        item["snapshotHash"] = json!(hash);
+                        send(item).await;
+                    }
+                }
                 Ok(item) if item["kind"].is_string() && item["kind"] != "unknown-event" => {
                     send(item).await
                 }

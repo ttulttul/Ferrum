@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from client_initial_sync_parity import PROJECT, THREAD, rpc, seed, socket as ws_socket
 from parity_harness import http, encode, recv_frame, managed_server, server_env, assert_nothing_escaped
 from long_thread_parity import subscribe, parity_cursor, history
+from peer_link_routes_parity import link, reconnect
 from secret_request_parity import first_chunk
 from v0116_features_parity import mcp_session, rpc_exit
 
@@ -250,6 +251,7 @@ def run(command, home, legacy):
             dispatch = "orchestration.dispatchCommand"
             if not restart:
                 seed(url, cookie, workspace)
+                observations["linked snapshot"] = reconnect(url, link(url, cookie, "auto"), THREAD)
                 tool, names = mcp_session(url, cookie)
                 enabled = sorted(n for n in names() if n.startswith("t3_widget_"))
                 assert enabled == ([] if legacy else ["t3_widget_delete", "t3_widget_list", "t3_widget_set"])
