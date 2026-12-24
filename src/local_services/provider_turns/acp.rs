@@ -1628,9 +1628,16 @@ fn process_environment(provider: &ProviderTurn) -> Vec<(String, String)> {
 
 /// What a launch is keyed by: a turn launched otherwise needs a new agent.
 fn launch_key(spec: &TurnSpec, provider: &ProviderTurn) -> String {
+    let flavor = Flavor::of(provider);
+    let mut args = flavor.args(provider);
+    // The generated log filename belongs to the process. A new filename on
+    // the next turn must not discard the running Antigravity session.
+    if flavor == Flavor::Antigravity && matches!(&args[..], [.., flag, _] if flag == "--log-file") {
+        args.pop();
+    }
     json!([
         provider.binary_path,
-        Flavor::of(provider).args(provider),
+        args,
         provider.home_path,
         spec.env,
         spec.cwd,
