@@ -16,6 +16,7 @@ mod diff_cache;
 mod discussion;
 mod files;
 mod listing;
+mod merge_rules;
 mod rerun;
 mod review;
 pub(crate) mod viewed_files;
@@ -339,7 +340,15 @@ pub(crate) async fn read(state: &AppState, cli: &Path, op: &str, input: &Value) 
         candidates.sort_by_key(|p| (p.created_at, p.id.clone()));
         for p in candidates {
             if github_remote(&p).await.is_some() {
-                return identity(&Github::new(cli, &p.path)).await;
+                return identity(
+                    &Github::new(cli, &p.path)
+                        .routed(
+                            Some(&state.settings),
+                            input["repository"].as_str().unwrap_or_default(),
+                        )
+                        .await,
+                )
+                .await;
             }
         }
         return Err(unavailable());
@@ -383,7 +392,9 @@ pub(crate) async fn read(state: &AppState, cli: &Path, op: &str, input: &Value) 
             },
         ));
     }
-    let mut gh = Github::new(cli, &p.path);
+    let mut gh = Github::new(cli, &p.path)
+        .routed(Some(&state.settings), named)
+        .await;
     if op == "routing" {
         let mut response = identity(&gh).await?;
         response["projectTitle"] = json!(p.name);
@@ -446,6 +457,35 @@ pub(crate) async fn read(state: &AppState, cli: &Path, op: &str, input: &Value) 
                 .await;
         }
         return Ok(result);
+    }
+    if op == "linkStack" {
+        let found = gh
+            .json(
+                "GET",
+                &format!("repos/{named}/stacks?pull_request={number}"),
+                None,
+            )
+            .await
+            .map_err(|f| failure(op, f))?;
+        let Some(stack) = found.as_array().and_then(|v| v.first()) else {
+            return Ok(Value::Null);
+        };
+        let n = stack["number"]
+            .as_u64()
+            .ok_or_else(|| failure(op, Failure::Invalid))?;
+        let numbers = stack["pull_requests"]
+            .as_array()
+            .ok_or_else(|| failure(op, Failure::Invalid))?
+            .iter()
+            .map(|r| {
+                r["number"]
+                    .as_u64()
+                    .ok_or_else(|| failure(op, Failure::Invalid))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(
+            json!({"number":n,"url":format!("https://github.com/{named}/stack/{n}"),"numbers":numbers}),
+        );
     }
     if op == "stack" {
         return discussion::stack(&gh, named, number).await;
@@ -956,26 +996,7 @@ async fn metadata(gh: &Github<'_>, op: &str, repo: &str, project: &str, number: 
             json!({"projectId":project,"repository":repo,"number":number,"title":title,"url":url,"author":author,"state":state,"isDraft":draft,"createdAt":required("createdAt")?}),
         );
     }
-    let mut decision = match pr["reviewDecision"].as_str() {
-        Some("APPROVED") => Some("approved"),
-        Some("CHANGES_REQUESTED") => Some("changes-requested"),
-        Some("REVIEW_REQUIRED") => Some("review-required"),
-        _ => None,
-    };
-    if !matches!(decision, Some("approved" | "changes-requested")) {
-        let reviews = pr["latestReviews"]["nodes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|r| r["isMinimized"] != true)
-            .filter_map(|r| r["state"].as_str())
-            .collect::<Vec<_>>();
-        if reviews.contains(&"CHANGES_REQUESTED") {
-            decision = Some("changes-requested")
-        } else if decision.is_none() && reviews.contains(&"APPROVED") {
-            decision = Some("approved")
-        }
-    }
+    let decision = review_decision(pr);
     let checks = match pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str() {
         Some("SUCCESS") => Some("passing"),
         Some("FAILURE" | "ERROR") => Some("failing"),
@@ -996,4 +1017,28 @@ async fn metadata(gh: &Github<'_>, op: &str, repo: &str, project: &str, number: 
         }
     }
     Ok(result)
+}
+
+fn review_decision(pr: &Value) -> Option<&'static str> {
+    let mut decision = match pr["reviewDecision"].as_str() {
+        Some("APPROVED") => Some("approved"),
+        Some("CHANGES_REQUESTED") => Some("changes-requested"),
+        Some("REVIEW_REQUIRED") => Some("review-required"),
+        _ => None,
+    };
+    if !matches!(decision, Some("approved" | "changes-requested")) {
+        let reviews = pr["latestReviews"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["isMinimized"] != true)
+            .filter_map(|r| r["state"].as_str())
+            .collect::<Vec<_>>();
+        if reviews.contains(&"CHANGES_REQUESTED") {
+            decision = Some("changes-requested")
+        } else if decision.is_none() && reviews.contains(&"APPROVED") {
+            decision = Some("approved")
+        }
+    }
+    decision
 }

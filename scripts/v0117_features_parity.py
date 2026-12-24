@@ -123,6 +123,63 @@ def inspect(path, upgraded):
         return ledger, db.execute("SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY 1,2").fetchall()
 
 
+def account_routes(command, home):
+    """A fake gh selects the login. Its API traffic goes to a Unix socket."""
+    from github_provider_parity import Provider, github_fixture
+    import os
+
+    class Accounts(Provider):
+        def do_GET(self):
+            if self.path == "/user":
+                login = self.headers.get("Authorization", "").split()[-1]
+                if login in ("host", "owner", "repo"):
+                    return self.reply(200, {"id": len(login) + ord(login[0]), "login": login})
+                return self.reply(401, {})
+            super().do_GET()
+
+    home.mkdir(parents=True)
+    checkout = home / "checkout"
+    subprocess.run(["git", "init", "-q", checkout], check=True, env=server_env(home))
+    subprocess.run(["git", "-C", checkout, "remote", "add", "origin",
+                    "https://github.com/example/parity.git"], check=True, env=server_env(home))
+    with ExitStack() as stack:
+        _, env = github_fixture(stack, home / "config", handler=Accounts)
+        del env["GH_TOKEN"]
+        cli = home / "gh"
+        cli.write_text("""#!/bin/sh
+if [ "$1 $2" = "auth token" ]; then
+    case "$6" in
+        host|owner|repo) echo "$6" ;;
+        *) exit 1 ;;
+    esac
+elif [ "$1" = api ] || [ "$1 $2 $3" = "config get http_unix_socket" ]; then
+    exec "$FIXTURE_GH" "$@"
+else
+    exit 1
+fi
+""")
+        cli.chmod(0o755)
+        env.update(PATH=str(home) + os.pathsep + os.environ["PATH"], FIXTURE_GH=shutil.which("gh"))
+        url, cookie = managed_server(stack, shlex.split(command), home, secrets.token_urlsafe(32),
+                                     secrets.token_bytes(32), env=env)
+        seed(url, cookie, checkout)
+        choice = dict(account="host", owners={"example": "owner"},
+                      repositories={"example/parity": "repo", "example/missing": "absent"})
+        rpc(url, cookie, "server.updateSettings", {"patch": {
+            "sourceControlHosts": {"github": {"hosts": {"github.com": choice}}}}})
+        rows = []
+        for repository, expected in [(None, "host"), ("Example/Parity", "repo"),
+                                     ("example/other", "owner"), ("example/missing", "owner"),
+                                     ("other/parity", "host")]:
+            query = {"host": "github.com"}
+            if repository:
+                query["repository"] = repository
+            row = rpc(url, cookie, "pullRequests.routingIdentity", query)
+            assert row["viewer"] == expected, (repository, row)
+            rows.append(row)
+        return rows
+
+
 def run(command, home, legacy):
     db = home / "userdata/statev2.sqlite"
     if legacy:
@@ -268,6 +325,9 @@ def main():
         legacy = root / "legacy.sqlite"
         subprocess.run(["node", str(Path(__file__).with_name("v0117_upgrade.mjs")), server, legacy],
                        env=server_env(root), check=True, stdout=subprocess.DEVNULL)
+        assert account_routes(args.original_command, root / "original-gh") == account_routes(
+            args.rust_command, root / "rust-gh")
+        print("GitHub host, owner, repository and unavailable login fallback matched")
         for label, source in [("fresh", None), ("upgraded", legacy)]:
             reference = run(args.original_command, root / label / "reference", source)
             rust = run(args.rust_command, root / label / "rust", source)

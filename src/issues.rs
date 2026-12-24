@@ -144,7 +144,9 @@ async fn run(state: &AppState, cli: &Path, op: &str, input: &Value) -> Reply {
             "A repository was named that GitHub cannot address.",
         ));
     }
-    let gh = Github::new(cli, &project.path);
+    let gh = Github::new(cli, &project.path)
+        .routed(Some(&state.settings), scope)
+        .await;
     let (owner, name) = scope.split_once('/').unwrap();
     let endpoint = format!("repos/{scope}/issues");
     let fail = |f| failed(op, f);
@@ -580,7 +582,9 @@ async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
         if input.get("cursors").is_some() && cursor.is_null() {
             continue;
         }
-        let gh = Github::new(cli, &p.path);
+        let gh = Github::new(cli, &p.path)
+            .routed(Some(&state.settings), &scope)
+            .await;
         let result=async {
             let mut query=format!("is:issue repo:{scope}");
             if let Some(s @ ("open"|"closed"))=input["state"].as_str(){query.push_str(&format!(" is:{s}"))}

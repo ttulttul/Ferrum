@@ -141,6 +141,7 @@ async fn run(
 
 /// The clone URLs `provider` reports for `repository`, looked up from `cwd`.
 pub(crate) async fn lookup(
+    settings: Option<&crate::settings::Settings>,
     provider: &str,
     repository: &str,
     cwd: &str,
@@ -151,7 +152,7 @@ pub(crate) async fn lookup(
             "_tag": "SourceControlRepositoryError", "provider": "unknown", "operation": "lookupRepository",
             "detail": "Choose a source control provider before continuing.",
         }))),
-        "github" => github(repository, cwd).await,
+        "github" => github(settings, repository, cwd).await,
         "gitlab" => gitlab(repository, cwd).await,
         "bitbucket" => bitbucket(repository).await,
         "azure-devops" => azure(repository, cwd).await,
@@ -255,7 +256,11 @@ fn github_failure(
     }
 }
 
-async fn github(repository: &str, cwd: &str) -> Result<Value, LookupFailure> {
+async fn github(
+    settings: Option<&crate::settings::Settings>,
+    repository: &str,
+    cwd: &str,
+) -> Result<Value, LookupFailure> {
     let default_host = std::env::var("GH_HOST")
         .map(|h| h.to_lowercase())
         .unwrap_or_else(|_| "github.com".into());
@@ -264,7 +269,9 @@ async fn github(repository: &str, cwd: &str) -> Result<Value, LookupFailure> {
     let (host, owner, name) = match github_selector(repository, &default_host) {
         Some(found) => found,
         None if !bare.is_empty() && !bare.contains('/') && !bare.contains(char::is_whitespace) => {
-            let mut gh = crate::provider_rpc::Github::at_host(cli, cwd, &default_host);
+            let mut gh = crate::provider_rpc::Github::at_host(cli, cwd, &default_host)
+                .routed(settings, "")
+                .await;
             gh.pin_credential()
                 .await
                 .map_err(|f| github_failure(f, &default_host, REPOSITORY_NOT_FOUND))?;
@@ -299,7 +306,9 @@ async fn github(repository: &str, cwd: &str) -> Result<Value, LookupFailure> {
             .user_facing(detail.into()));
         }
     };
-    let mut gh = crate::provider_rpc::Github::at_host(cli, cwd, &host);
+    let mut gh = crate::provider_rpc::Github::at_host(cli, cwd, &host)
+        .routed(settings, &format!("{owner}/{name}"))
+        .await;
     gh.pin_credential()
         .await
         .map_err(|f| github_failure(f, &host, REPOSITORY_NOT_FOUND))?;

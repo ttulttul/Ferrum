@@ -32,7 +32,7 @@ pub(super) async fn stats(state: &AppState, cli: &Path, input: &Value) -> Reply 
             continue;
         }
         let (owner, name) = repo.split_once('/').unwrap();
-        let Ok(raw)=Github::new(cli,&p.path).graphql("query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){additions deletions}}}",json!({"owner":owner,"name":name,"number":n})).await else {continue};
+        let Ok(raw)=Github::new(cli,&p.path).routed(Some(&state.settings),&repo).await.graphql("query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){additions deletions}}}",json!({"owner":owner,"name":name,"number":n})).await else {continue};
         let pr = &raw["repository"]["pullRequest"];
         if let (Some(add), Some(del)) = (pr["additions"].as_u64(), pr["deletions"].as_u64()) {
             result.push(json!({"projectId":p.id,"repository":repo,"number":n,"additions":add,"deletions":del}))
@@ -466,7 +466,12 @@ pub(super) async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
         "approve-workflows",
     ];
     let mut provider = json!({"host":"github.com","kind":"github","searchesOnHost":true,"actions":actions,"projectCount":repos.len(),"configured":true,"detail":null});
-    let identity = identity(&Github::new(cli, &first.path)).await;
+    let identity = identity(
+        &Github::new(cli, &first.path)
+            .routed(Some(&state.settings), "")
+            .await,
+    )
+    .await;
     let id = match identity {
         Ok(i) => i,
         Err(mut err) => {
@@ -517,7 +522,9 @@ pub(super) async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
             continue;
         }
         let limit = input["limit"].as_u64().unwrap_or(99).clamp(1, 500) as usize;
-        let gh = Github::new(cli, &p.path);
+        let gh = Github::new(cli, &p.path)
+            .routed(Some(&state.settings), &repo)
+            .await;
         let mut after = prev.and_then(|c| c.after.clone());
         let mut rows = Vec::new();
         let mut visited = HashSet::new();

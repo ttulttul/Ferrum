@@ -121,6 +121,7 @@ pub(crate) struct Github<'a> {
     pub cli: &'a Path,
     pub cwd: &'a str,
     token: Option<String>,
+    disabled: bool,
     host: &'a str,
 }
 
@@ -130,6 +131,7 @@ impl<'a> Github<'a> {
             cli,
             cwd,
             token: None,
+            disabled: false,
             host: "github.com",
         }
     }
@@ -143,9 +145,89 @@ impl<'a> Github<'a> {
         self.token.as_deref()
     }
 
+    /// Resolve a login once per operation. Later identity checks and writes must
+    /// use that same credential, even if the active gh login changes.
+    pub(crate) async fn routed(
+        mut self,
+        settings: Option<&crate::settings::Settings>,
+        repository: &str,
+    ) -> Self {
+        let Some(settings) = settings else {
+            return self;
+        };
+        let Ok(settings) = settings.internal() else {
+            self.disabled = true;
+            return self;
+        };
+        let github = &settings["sourceControlHosts"]["github"];
+        let choice = &github["hosts"][self.host];
+        if choice["enabled"] == false {
+            self.disabled = true;
+            return self;
+        }
+        if let Some(saved) = github["tokens"][self.host]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            self.token = Some(saved.to_owned());
+            return self;
+        }
+        if self.dot_com()
+            && ["GH_TOKEN", "GITHUB_TOKEN"]
+                .iter()
+                .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+        {
+            return self;
+        }
+        let key = repository.trim().to_ascii_lowercase();
+        let owner = key.split('/').next().unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        for login in [
+            &choice["repositories"][&key],
+            &choice["owners"][owner],
+            &choice["account"],
+        ]
+        .into_iter()
+        .filter_map(Value::as_str)
+        {
+            if seen.insert(login) && self.select(Some(login)).await.is_ok() {
+                break;
+            }
+        }
+        self
+    }
+
+    fn dot_com(&self) -> bool {
+        self.host == "github.com" || self.host.ends_with(".ghe.com")
+    }
+
     pub async fn pin_credential(&mut self) -> Result<(), Failure> {
-        let cmd = crate::login_shell::tokio_command(self.cli)
+        if self.disabled {
+            return Err(Failure::Auth);
+        }
+        if self.token.is_some() {
+            return Ok(());
+        }
+        self.select(None).await
+    }
+
+    async fn select(&mut self, login: Option<&str>) -> Result<(), Failure> {
+        let mut command = crate::login_shell::tokio_command(self.cli);
+        command
             .args(["auth", "token", "--hostname", self.host])
+            .env("GH_DEBUG", "");
+        if let Some(login) = login {
+            command.args(["--user", login]);
+        }
+        if !self.dot_com()
+            && !std::env::var("GH_HOST").is_ok_and(|host| host.eq_ignore_ascii_case(self.host))
+        {
+            command
+                .env_remove("GH_ENTERPRISE_TOKEN")
+                .env_remove("GITHUB_ENTERPRISE_TOKEN");
+        }
+        let cmd = command
             .env("GH_PROMPT_DISABLED", "1")
             .current_dir(self.cwd)
             .kill_on_drop(true)
@@ -184,8 +266,12 @@ impl<'a> Github<'a> {
         accept: &str,
         body: Option<Value>,
     ) -> Result<Vec<u8>, RequestError> {
+        if self.disabled {
+            return Err(Failure::Auth.into());
+        }
         let mut command = crate::login_shell::tokio_command(self.cli);
         command
+            .env("GH_DEBUG", "")
             .current_dir(self.cwd)
             .args([
                 "api",
@@ -202,7 +288,14 @@ impl<'a> Github<'a> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(token) = &self.token {
-            command.env("GH_TOKEN", token);
+            command.env(
+                if self.dot_com() {
+                    "GH_TOKEN"
+                } else {
+                    "GH_ENTERPRISE_TOKEN"
+                },
+                token,
+            );
         }
         if body.is_some() {
             command.args(["--input", "-"]).stdin(Stdio::piped());

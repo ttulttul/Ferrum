@@ -1261,7 +1261,13 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
     if method == "sourceControl.lookupRepository" {
         let provider = params["provider"].as_str().unwrap_or_default();
         let repository = params["repository"].as_str().unwrap_or_default();
-        return match crate::source_control_clone::lookup_repository(provider, repository).await {
+        return match crate::source_control_clone::lookup_repository(
+            &state.settings,
+            provider,
+            repository,
+        )
+        .await
+        {
             Ok(found) => Reply::Success(found),
             Err(error) => Reply::Failure(json!({"_tag":"Fail","error":error})),
         };
@@ -1274,6 +1280,7 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
     }
     if method == "sourceControl.cloneRepository" {
         return match crate::source_control_clone::clone_json(
+            &state.settings,
             params,
             Some(crate::source_control_clone::CLONE_TIMEOUT),
         )

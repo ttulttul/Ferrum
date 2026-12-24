@@ -234,9 +234,16 @@ impl Cache {
             && (remote.as_deref() != Some("origin")
                 || branch.starts_with("t3code/pr-")
                 || branch.starts_with("t3code-pr-"));
+        // An ordinary branch cut from another branch publishes under its own
+        // name. Only PR worktrees and aliases can borrow an upstream head.
+        let alias = branch.starts_with("t3code/pr-")
+            || branch.starts_with("t3code-pr-")
+            || (branch.ends_with(&format!("/{head}"))
+                && upstream.is_some_and(|u| u.ends_with(&format!("/{branch}"))));
         if head != branch
             && !tracks_fork_head
-            && (default.map_or(matches!(head.as_str(), "main" | "master"), |s| s == head)
+            && (!alias
+                || default.map_or(matches!(head.as_str(), "main" | "master"), |s| s == head)
                 || read_branch_base(cwd, branch).await.as_deref() == Some(head.as_str()))
         {
             let r = published

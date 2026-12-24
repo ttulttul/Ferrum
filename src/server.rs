@@ -2200,10 +2200,11 @@ impl mcp_oauth::McpHost for AppState {
         self: &Arc<Self>,
         input: serde_json::Value,
     ) -> mcp_oauth::HostFuture<Result<serde_json::Value, String>> {
+        let settings = self.settings.clone();
         Box::pin(async move {
             // Agents' MCP calls have their own long budget, and an aborted
             // call stops git, so the clone runs without a deadline.
-            crate::source_control_clone::clone_json(&input, None)
+            crate::source_control_clone::clone_json(&settings, &input, None)
                 .await
                 .map_err(|refusal| match refusal {
                     crate::source_control_clone::CloneRefusal::Defect(defect) => defect,
@@ -2372,9 +2373,20 @@ impl mcp_oauth::McpHost for AppState {
     ) -> mcp_oauth::HostFuture<Option<crate::provider_rpc::Reply>> {
         let state = self.clone();
         Box::pin(async move {
-            if method == "pullRequests.diff" {
+            if matches!(
+                method.as_str(),
+                "pullRequests.diff" | "pullRequests.linkStack"
+            ) {
                 let cli = state.issues.lock().await.gh.clone();
-                return Some(crate::pull_requests::read(&state, &cli, "diff", &params).await);
+                return Some(
+                    crate::pull_requests::read(
+                        &state,
+                        &cli,
+                        &method["pullRequests.".len()..],
+                        &params,
+                    )
+                    .await,
+                );
             }
             if method == "issues.projectScopes" {
                 return Some(crate::issues::project_scopes(&state).await);

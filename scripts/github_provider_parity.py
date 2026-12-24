@@ -316,6 +316,10 @@ class Provider(BaseHTTPRequestHandler):
             elif "pullRequest(number:" in query:
                 alias = re.search(r"(\w+)\s*:\s*repository\(", query)
                 result = {(alias.group(1) if alias else "repository"): self.server.repository}
+            elif "query PullRequestBaseMergeRules(" in query:
+                result = {"repository": {**self.server.repository, "ref": {
+                    "refUpdateRule": None, "rules": {"nodes": [], "pageInfo": {
+                        "hasNextPage": False, "endCursor": None}}}}}
             elif "defaultBranchRef" in query and "qualifiedName" in query:
                 result = {"node":{"__typename":"Repository","defaultBranchRef":{"name":"main"},
                                   "ref":{"target":{"__typename":"Commit","oid":self.server.ref_oid}} if self.server.ref_oid else None}}

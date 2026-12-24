@@ -1670,10 +1670,7 @@ impl DeviceService {
                 || state["onboardingCompleted"] != settings["deviceOnboardingCompleted"];
             if was_enabled != enabled {
                 state["hostStatus"] = json!(if enabled { "idle" } else { "disabled" });
-                state
-                    .as_object_mut()
-                    .unwrap()
-                    .shift_remove("hostStatusDetail");
+                state["hostStatusDetail"] = Value::Null;
                 state["hostStatuses"] = json!({});
             }
             state["agentAccessEnabled"] = settings["enableAgentDeviceAccess"].clone();

@@ -21,7 +21,7 @@ pub(super) const ACTIONS: [&str; 11] = [
     "approve-workflows",
 ];
 fn capabilities() -> Value {
-    json!({"diff":true,"comment":true,"actions":ACTIONS,"mergeMethods":["merge","squash","rebase"],"deleteBranch":true,"updateMethods":["merge","rebase"],"search":true,"reactions":true,"viewedFiles":"host","review":{"inlineComment":true,"rangeComment":true,"reply":true,"resolve":true,"verdicts":["comment","approve","request-changes"]},"reviewers":{"request":true,"listCandidates":true,"searchCandidates":true},"edit":{"changeRequest":true,"comment":true,"maintainerEdits":true},"stacks":true,"stackActions":true,"stackAutoMerge":true,"labels":true,"mentions":true,"referenceSigils":["#"],"checksAlwaysReport":true,"withheldFileDiff":true})
+    json!({"diff":true,"comment":true,"actions":ACTIONS,"mergeMethods":["merge","squash","rebase"],"deleteBranch":true,"updateMethods":["merge","rebase"],"search":true,"reactions":true,"viewedFiles":"host","review":{"inlineComment":true,"rangeComment":true,"reply":true,"resolve":true,"verdicts":["comment","approve","request-changes"]},"reviewers":{"request":true,"listCandidates":true,"searchCandidates":true},"edit":{"changeRequest":true,"comment":true,"maintainerEdits":true},"artifacts":true,"stacks":true,"stackActions":true,"stackAutoMerge":true,"labels":true,"mentions":true,"referenceSigils":["#"],"checksAlwaysReport":true,"withheldFileDiff":true})
 }
 fn trim(v: &Value) -> Option<&str> {
     v.as_str().map(str::trim).filter(|s| !s.is_empty())
@@ -164,7 +164,7 @@ pub(super) async fn read_core(
     number: u64,
 ) -> Result<(Value, Vec<Value>), Value> {
     let (owner, name) = named.split_once('/').unwrap();
-    let vars = json!({"owner":owner,"name":name,"number":number,"headRef":format!("refs/pull/{number}/head"),"required":true,"requestedReviewers":100,"mergeQueue":true});
+    let vars = json!({"owner":owner,"name":name,"number":number,"headRef":format!("refs/pull/{number}/head"),"required":true,"requestedReviewers":100,"mergeQueue":true,"branchRules":true,"detailedChecks":true});
     let data = gh
         .graphql(include_str!("PullRequestCore.graphql"), vars)
         .await
@@ -265,7 +265,11 @@ pub(super) async fn read(
     if let Some(sha) = trim(&pr["headRefOid"]) {
         result["headSha"] = json!(sha)
     }
-    let more = json!({"baseBranch":pr["baseRefName"],"createdAt":pr["createdAt"],"updatedAt":pr["updatedAt"],"observedAt":now,"mergedAt":trim(&pr["mergedAt"]),"closedAt":trim(&pr["closedAt"]),"reviewers":reviewers,"labels":labels,"checks":checks,"mergeCapabilities":{"merge":repo["mergeCommitAllowed"],"squash":repo["squashMergeAllowed"],"rebase":repo["rebaseMergeAllowed"]}});
+    if let Some(decision) = super::review_decision(pr) {
+        result["reviewDecision"] = json!(decision);
+    }
+    let methods = super::merge_rules::for_pr(gh, named, op, &data).await?;
+    let more = json!({"baseBranch":pr["baseRefName"],"createdAt":pr["createdAt"],"updatedAt":pr["updatedAt"],"observedAt":now,"mergedAt":trim(&pr["mergedAt"]),"closedAt":trim(&pr["closedAt"]),"reviewers":reviewers,"labels":labels,"checks":checks,"mergeCapabilities":methods});
     result
         .as_object_mut()
         .unwrap()
