@@ -149,10 +149,23 @@ def inspect(path, upgraded):
 
 def account_routes(command, home):
     """A fake gh selects the login. Its API traffic goes to a Unix socket."""
-    from github_provider_parity import Provider, github_fixture
+    from github_provider_parity import PR, Provider, github_fixture
     import os
 
     class Accounts(Provider):
+        def do_POST(self):
+            if self.path != "/graphql":
+                return self.reply(404, {})
+            login = self.headers.get("Authorization", "").split()[-1]
+            data = self.read_json()
+            if login != "repo":
+                return self.reply(401, {})
+            if "search(" in data["query"]:
+                item = dict(PR, repository={"nameWithOwner": "example/parity"})
+                return self.reply(200, {"data": {"search": {"nodes": [item],
+                    "pageInfo": {"hasNextPage": False, "endCursor": None}}}})
+            return self.reply(200, {"data": {"viewer": {"login": login}}})
+
         def do_GET(self):
             if self.path == "/user":
                 login = self.headers.get("Authorization", "").split()[-1]
@@ -201,6 +214,12 @@ fi
             row = rpc(url, cookie, "pullRequests.routingIdentity", query)
             assert row["viewer"] == expected, (repository, row)
             rows.append(row)
+        listing = rpc(url, cookie, "pullRequests.list", {"projectId": PROJECT, "state": "open"})
+        assert listing["viewers"] == {"github.com": "repo"}, listing["viewers"]
+        assert [item["viewer"] for item in listing["entries"]] == ["repo"]
+        for item in listing["entries"]:
+            item.pop("observedAt")
+        rows.append(listing)
         return rows
 
 

@@ -177,6 +177,11 @@ def main():
             for (label, a, ar, aw), (_, b, br, bw) in zip(*rows, strict=True):
                 requests_match = comparable(ar) == comparable(br) if github else bitbucket_requests(ar) == bitbucket_requests(br)
                 ok = a == b and aw == bw and requests_match
+                if not github:
+                    if label == "branch default":
+                        ok = ok and not ar and not br
+                    else:
+                        ok = ok and [r["method"] for r in ar[:2]] == ["GET", "GET"]
                 if label == "pipeline":
                     ok = ok and [r["method"] for r in ar].count("POST") == 1
                     ok = ok and [c["rerun"] for c in a["text"]["checks"]] == [True, True, False, False]

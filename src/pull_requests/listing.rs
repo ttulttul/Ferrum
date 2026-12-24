@@ -159,7 +159,7 @@ fn query(input: &Value, repo: &str, viewer: &str, cursor: Option<&Cursor>) -> St
 
 fn row(p: &Project, repo: &str, raw: &Value, viewer: &str, at: u64) -> Option<Value> {
     let n = raw["number"].as_u64()?;
-    let mut row = json!({});
+    let mut row = json!({"viewer":viewer});
     if !raw["stack"].is_null() && !raw["stackEntry"].is_null() {
         let s = &raw["stack"];
         row["stack"] = json!({"number":s["number"],"position":raw["stackEntry"]["position"],"size":s["size"],"base":s["baseRefName"]})
@@ -429,7 +429,7 @@ pub(super) async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
         }
         out["viewers"][bitbucket[0].1.as_str()] = json!(name);
     }
-    let Some((first, _)) = repos.first() else {
+    if repos.is_empty() {
         out["providers"] = json!(bitbucket_providers);
         out["errors"] = json!(bitbucket_errors);
         if matches!(viewer, BitbucketViewer::Known(_)) {
@@ -468,14 +468,30 @@ pub(super) async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
         "revert",
         "approve-workflows",
     ];
-    let mut provider = json!({"host":"github.com","kind":"github","searchesOnHost":true,"actions":actions,"projectCount":repos.len(),"configured":true,"detail":null});
-    let identity = identity(
-        &Github::new(cli, &first.path)
-            .routed(Some(&state.settings), "")
-            .await,
-    )
-    .await;
-    let id = match identity {
+    let mut provider = json!({"host":"github.com","kind":"github","searchesOnHost":true,"actions":actions,"projectCount":repos.len(),"projectIds":null,"configured":true,"detail":null});
+    // Resolve each selected account once and keep that credential for its search.
+    let mut clients = Vec::new();
+    for (project, repo) in &repos {
+        clients.push(
+            Github::new(cli, &project.path)
+                .routed(Some(&state.settings), repo)
+                .await,
+        );
+    }
+    let mut identities = std::collections::HashMap::new();
+    let mut first_identity = None;
+    for gh in &clients {
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            identities.entry(gh.pinned_token())
+        {
+            let result = identity(gh).await;
+            if first_identity.is_none() || first_identity.as_ref().is_some_and(Result::is_err) {
+                first_identity = Some(result.clone());
+            }
+            entry.insert(result);
+        }
+    }
+    let id = match first_identity.expect("nonempty repositories") {
         Ok(i) => i,
         Err(mut err) => {
             provider["configured"] = json!(false);
@@ -515,7 +531,7 @@ pub(super) async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
     extend(&mut out["errors"], &bitbucket_errors);
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
-    for (p, repo) in repos {
+    for ((p, repo), gh) in repos.iter().zip(&clients) {
         let key = format!("github.com {}", repo.to_lowercase());
         if !seen.insert(key.clone()) {
             continue;
@@ -525,9 +541,11 @@ pub(super) async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
             continue;
         }
         let limit = input["limit"].as_u64().unwrap_or(99).clamp(1, 500) as usize;
-        let gh = Github::new(cli, &p.path)
-            .routed(Some(&state.settings), &repo)
-            .await;
+        let Ok(account) = &identities[&gh.pinned_token()] else {
+            out["errors"].as_array_mut().unwrap().push(json!({"projectId":p.id,"projectTitle":p.name,"message":format!("{repo} could not be read.")}));
+            continue;
+        };
+        let viewer = account["viewer"].as_str().unwrap();
         let mut after = prev.and_then(|c| c.after.clone());
         let mut rows = Vec::new();
         let mut visited = HashSet::new();
@@ -535,7 +553,7 @@ pub(super) async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let search = query(input, &repo, viewer, prev);
+        let search = query(input, repo, viewer, prev);
         let more = loop {
             let args = json!({"q":search,"first":(limit-rows.len()).min(100),"after":after,"stacks":true,"stats":false});
             let page = match gh
@@ -555,7 +573,7 @@ pub(super) async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
                 }) {
                     continue;
                 }
-                if let Some(v) = row(&p, &repo, raw, viewer, at) {
+                if let Some(v) = row(p, repo, raw, viewer, at) {
                     rows.push(v)
                 }
             }
