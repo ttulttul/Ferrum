@@ -2149,6 +2149,63 @@ struct Pending {
     offered: Vec<&'static str>,
 }
 
+/// ACP may split an unnamed Markdown code block or inline span across a tool.
+fn inside_code(text: &str) -> bool {
+    let mut fence = None;
+    let mut ticks = 0;
+    for line in text.lines() {
+        let body = line.trim_start_matches(' ');
+        if line.len() - body.len() <= 3 {
+            if let Some(marker @ (b'~' | b'`')) = body.bytes().next() {
+                let width = body.bytes().take_while(|b| *b == marker).count();
+                let rest = &body[width..];
+                match fence {
+                    Some((ch, min))
+                        if marker == ch
+                            && width >= min
+                            && rest.trim_matches([' ', '\t']).is_empty() =>
+                    {
+                        fence = None;
+                        continue;
+                    }
+                    None if width >= 3 && (marker == b'~' || !rest.contains('`')) => {
+                        fence = Some((marker, width));
+                        ticks = 0;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if fence.is_some() {
+            continue;
+        }
+        if line.trim().is_empty() {
+            ticks = 0;
+            continue;
+        }
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' && ticks == 0 {
+                chars.next();
+            }
+            if ch != '`' {
+                continue;
+            }
+            let mut width = 1;
+            while chars.next_if_eq(&'`').is_some() {
+                width += 1;
+            }
+            if ticks == 0 {
+                ticks = width;
+            } else if ticks == width {
+                ticks = 0;
+            }
+        }
+    }
+    fence.is_some() || ticks != 0
+}
+
 /// First-person progress notes such as "Let me check" or "I'm running"
 /// (`looksLikeInterimNarration` in `orchestrationV2Timeline.ts`).
 fn looks_like_interim_narration(text: &str) -> bool {
@@ -3338,14 +3395,13 @@ impl<'a> Turn<'a> {
         };
         let id = id.to_owned();
         let first = !self.tools.contains_key(&id);
-        // A new tool call closes only the text that names no message
-        // (`closeTextStreamsForNewTool`); a named message stays open across it.
+        // Only an unnamed stream in the middle of code spans a tool call.
         if first {
-            for stream in STREAMS {
+            for stream in ["assistant", "reasoning"] {
                 if self
                     .segments
                     .get(stream)
-                    .is_some_and(|s| s.source.is_none())
+                    .is_some_and(|s| s.source.is_some() || !inside_code(&s.text))
                 {
                     self.close_stream(stream);
                 }
@@ -4321,6 +4377,16 @@ fn unified_diff(tool: &Tool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unnamed_text_only_continues_across_tools_inside_code() {
+        assert!(inside_code("  ~~~rust\nfn f() {}\n~~"));
+        assert!(!inside_code("```rust\na\n````"));
+        assert!(inside_code("a `` b `"));
+        assert!(!inside_code("a `` b ` c ``"));
+        assert!(!inside_code("a ` b\n\nplain"));
+        assert!(!inside_code(r"escaped \`"));
+    }
 
     #[test]
     fn operations_require_a_single_target_and_distinguish_empty_files() {

@@ -365,9 +365,17 @@ pub(super) async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
     } else {
         bitbucket::viewer_for(&bitbucket[0].1).await
     };
+    let requirement = if !bitbucket.is_empty()
+        && matches!(viewer, BitbucketViewer::Unauthenticated)
+        && matches!(crate::bitbucket_credential::current().await, Ok(None))
+    {
+        "Bitbucket isn't connected. Add your Bitbucket token in Settings → Source control & issues."
+    } else {
+        BITBUCKET_UNAUTHENTICATED
+    };
     let detail = match &viewer {
         BitbucketViewer::Known(_) => None,
-        BitbucketViewer::Unauthenticated => Some(BITBUCKET_UNAUTHENTICATED),
+        BitbucketViewer::Unauthenticated => Some(requirement),
         BitbucketViewer::Failed { detail, .. } => Some(detail.as_str()),
     };
     let (bitbucket_providers, mut bitbucket_errors) =
@@ -441,7 +449,7 @@ pub(super) async fn list(state: &AppState, cli: &Path, input: &Value) -> Reply {
                 error
             }
             _ => json!({"_tag":"PullRequestUnavailableError","reason":"cli-unauthenticated",
-                "provider":"bitbucket","requirement":BITBUCKET_UNAUTHENTICATED,"listResult":out}),
+                "provider":"bitbucket","requirement":requirement,"listResult":out}),
         });
     };
     let actions = [
