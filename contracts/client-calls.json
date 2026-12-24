@@ -3368,7 +3368,8 @@
         "bitbucket_pull_requests_parity.py",
         "bitbucket_settings_parity.py",
         "client_thread_parity.py",
-        "github-voice-parity.json"
+        "github-voice-parity.json",
+        "v0117_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [],
@@ -3582,7 +3583,8 @@
       "usage": "client",
       "existingCoverage": [
         "client_thread_parity.py",
-        "github-voice-parity.json"
+        "github-voice-parity.json",
+        "v0117_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [],
@@ -5158,6 +5160,7 @@
         "settings_syntax_parity.py",
         "storage_cleanup_parity.py",
         "v0116_features_parity.py",
+        "v0117_features_parity.py",
         "workers_peer_link_parity.py",
         "workflow_rpc_parity.py"
       ],
@@ -5812,7 +5815,8 @@
       "auth": "session (terminal:operate)",
       "usage": "client",
       "existingCoverage": [
-        "provider-parity.json"
+        "provider-parity.json",
+        "v0117_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [
@@ -5862,7 +5866,8 @@
       "usage": "client",
       "existingCoverage": [
         "host-parity.json",
-        "provider-parity.json"
+        "provider-parity.json",
+        "v0117_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [
@@ -5914,7 +5919,8 @@
       "existingCoverage": [
         "auth_parity.py",
         "host-parity.json",
-        "provider-parity.json"
+        "provider-parity.json",
+        "v0117_features_parity.py"
       ],
       "validationOnly": false,
       "clientHarness": [

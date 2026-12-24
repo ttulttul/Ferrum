@@ -108,8 +108,8 @@ Parity is tested by running the original TypeScript server and the Rust server s
 | Area | Current status |
 | --- | --- |
 | CI parity suites | 75 suites across 13 shards on every code change (plus twice nightly); 6 more run on their own |
-| Client RPC ([cases](scripts/client_rpc_cases.json)) | 260 client steps and 18 raw RPC comparisons; 0 expected failures ([xfail](scripts/client_rpc_parity_xfail.json)) |
-| Live provider turns | 238 provider scenarios; 97 checks expected to fail, 48 of them races ([xfail](scripts/client_thread_parity_xfail.json), [grouped](docs/expected-failures.md)) |
+| Client RPC ([cases](scripts/client_rpc_cases.json)) | 265 client steps and 18 raw RPC comparisons; 0 expected failures ([xfail](scripts/client_rpc_parity_xfail.json)) |
+| Live provider turns | 240 provider scenarios; 97 checks expected to fail, 48 of them races ([xfail](scripts/client_thread_parity_xfail.json), [grouped](docs/expected-failures.md)) |
 | Shared home / server switch | 0 expected failures ([xfail](scripts/shared_store_parity_xfail.json)) |
 | Provider status ([suite](scripts/provider_status_parity.py)) | 235 scenarios; 0 expected failures ([xfail](scripts/provider_status_parity_xfail.json)) |
 | Other suites | 0 known differences |
@@ -125,11 +125,11 @@ Ferrum is benchmarked against the pinned reference on the same machine with the 
 
 ### What works now
 
-Based on `main` and the parity test suites:
+The pinned release and the parity suites cover the following features.
 
 #### AI provider turns
 - **Codex & Claude Code:** Launching sessions, streaming responses, tool calls, approvals (`allow`, `allow for session`, `decline`, `approval-required`, `auto-accept-edits`), user-input questions, and text steering. Codex reports the runtime modes allowed by managed sandbox settings and sends validated audio files to models that support them. After Codex rejects an overlong recording, the next turn restores context in a fresh session. Claude Code also recovers context when the saved transcript is missing. Each thread keeps its Claude CLI running across turns, and an instance's Codex turns share one app-server. When Claude Code starts a turn on its own between turns, the thread gets a continuation run naming the finished background command or monitor output.
-- **Grok:** ACP turns in a per-thread `grok agent stdio` process with streaming reasoning, replies, tool calls, Grok's runtime modes, steering, delegated tasks, and T3 tools via `acp-mcp-bridge`. Stop restarts the process and the next turn reloads the session.
+- **Legacy Grok Build ACP:** Existing threads remain readable. Both servers reject new turns on these threads before launching a CLI.
 - **ACP Registry agents:** Generic ACP turns from a local command or registry distribution (downloaded binary, `npx`, or `uvx`), keeping the agent per thread with T3's MCP endpoint for terminal fallback. Stop sends `session/cancel` and keeps the agent running.
 - **Pi:** RPC mode in a per-thread process with the reference's extension written byte for byte (`--extension`), streaming thinking, replies, and tool calls, with approvals and steering. Stop aborts and stops the process; the next turn resumes Pi's session file.
 - **OpenCode (1.x & 2):** OpenCode 1.x runs a per-thread `opencode serve` (or configured server) with T3's MCP server and permission rules. OpenCode 2 shares one `opencode serve` per instance with status checks, writing per-thread MCP/instructions before each turn and using OpenCode 2's approvals, question forms, steering, and interrupt APIs.
@@ -153,7 +153,7 @@ Based on `main` and the parity test suites:
 #### Threads and history
 - **Restarted Claude turns:** If a resumed Claude turn fails, its retry can miss context from the failed attempt.
 - **Live provider updates:** A tool's node and turn item coalesce independently in the provider commit batch (upstream #39502). Batch boundaries can still hide intermediate command updates, including during automatic approvals. Short streaming replies, session status and request ordering account for other [live differences](scripts/client_thread_parity_xfail.json).
-- **Older databases:** Both servers share the current database format. If a home has only the older TypeScript database, start the matching TypeScript server once to upgrade it (see [`docs/shared-store.md`](docs/shared-store.md)).
+- **Older databases:** Both servers share migration 164. For a migration-135 home, stop both servers, back up the home and run the pinned TypeScript server once to upgrade it (see [`docs/shared-store.md`](docs/shared-store.md)).
 
 #### Agents and tools
 - **Home widgets:** The three optional widget tools require the upstream `home_widgets` feature flag and are outside the default tool list.
@@ -165,7 +165,6 @@ Based on `main` and the parity test suites:
 #### AI providers
 - **Cursor turns:** Cursor gets status checks, but cannot run agent turns yet.
 - **Provider updates:** A one-click update waits for local turns of the same driver. OpenCode servers with live session leases keep running until those sessions release them.
-- **Grok extras:** `ask_user_question`, plan-mode exit, background tasks/monitors, subagents, `$skill` mentions, context usage, session titles, and mid-turn restart parity are not ported yet.
 - **ACP Registry extras:** Per-agent adapter quirks (Copilot/Command Code MCP over HTTP, Devin client terminals, Claude ACP subagents/work state, Kimi prompt-outcome watch, GLM per-turn usage, Mistral Vibe extensions, Hermes post-settle continuation, Droid/omp/OpenCode elicitation forms), ACP protocol v2, URL sign-in, plan-mode session modes, custom models, pre-turn status probes, and remote-workspace installation are not ported yet.
 - **Pi extras:** Extension dialogs (select/input/editor) are cancelled rather than asked; notices, extension errors, provider retries, `/compact`, service tier, `$skill` chips, subagents, steering status, rollback, workspace handoff, and non-image attachment path text are not ported yet.
 - **OpenCode extras:** OpenCode 2 lacks subagents, background shells, image generation jobs, native goals, todo lists, `/compact`, native slash commands, `$skill` mentions, provider retry items, rollback/fork, external client prompts, delivered background reports, Code Mode pages, and event-stream reconnect recovery. OpenCode 1.x lacks subagents, background wakes, todo lists, `/compact` and context-overflow recovery, native slash commands, MCP tool presentation, rollback/fork, orphaned-server ledger, and agent feedback instructions.
