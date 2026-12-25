@@ -29,9 +29,17 @@ fn task_message_id(command_id: &str) -> String {
 fn task_turn_item_id(command_id: &str) -> String {
     join_id("turn-item", &["delegated-task", command_id])
 }
-/// A run's root node (`derive.rootNode`).
-pub(crate) fn root_node_id(run_id: &str) -> String {
-    crate::provider_projection::attempt_ids(run_id, 1).1
+/// A restored run may already be on a later attempt even when its in-memory
+/// restart counter is zero. Prefer the active root exposed to the caller.
+fn root_node_id(thread: &Thread, run: &Run, projected: &Value) -> String {
+    projected["rootNodeId"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            thread
+                .saved_or_new_attempt_ids(&run.wire_id(), run.steering_restarts + 1)
+                .1
+        })
 }
 
 /// `contextSourcePointForRun`: where in `projection`'s thread `run` left off.
@@ -223,9 +231,15 @@ pub(super) async fn request<H: CommandHost>(
         .runs
         .iter()
         .find(|run| run.wire_id() == parent_run_id && run.status == "running")
-        .cloned()
         .ok_or_else(|| anyhow::anyhow!(format!("Parent run {parent_run_id} is not active.")))?;
-    if parent_node_id != root_node_id(parent_run_id) {
+    let projection = parent.full_projection();
+    let projected_run = projection["runs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|run| run["id"] == parent_run_id)
+        .unwrap_or(&Value::Null);
+    if parent_node_id != root_node_id(&parent, parent_run, projected_run) {
         anyhow::bail!("Parent node {parent_node_id} is not part of active run {parent_run_id}.");
     }
     let settings = state.effective_settings().unwrap_or_default();
@@ -240,7 +254,6 @@ pub(super) async fn request<H: CommandHost>(
     let prompt = command["task"].as_str().unwrap_or_default();
     let ordinal = parent_row["subagents"].as_array().map_or(0, Vec::len) + 1;
     let title = subagent_thread_title(&parent.title, command["title"].as_str(), prompt, ordinal);
-    let projection = parent.full_projection();
     let provider_turn = projection["providerTurns"]
         .as_array()
         .into_iter()
@@ -248,13 +261,7 @@ pub(super) async fn request<H: CommandHost>(
         .rfind(|turn| turn["runId"] == parent_run_id)
         .map(|turn| turn["id"].clone())
         .unwrap_or(Value::Null);
-    let provider_thread = projection["runs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|run| run["id"] == parent_run_id)
-        .map(|run| run["providerThreadId"].clone())
-        .unwrap_or(Value::Null);
+    let provider_thread = projected_run["providerThreadId"].clone();
     // Where the card sits among its run's items, as a link card does.
     let after_items = parent
         .runs
@@ -455,7 +462,6 @@ pub(super) async fn request<H: CommandHost>(
         "updatedAt": at,
         "consumedAt": at,
     });
-    let _ = parent_run;
     state
         .commit(Event::ThreadPatched {
             thread_id: child_id,
@@ -3271,9 +3277,45 @@ mod tests {
             task_thread_id(command),
             "thread:delegated-task:command%3Amcp%3Ans%3Adelegate-task%3Akey"
         );
+    }
+
+    #[test]
+    fn delegation_derives_a_compact_root_for_a_new_run() {
+        let thread = Thread::from_stored(
+            json!({
+                "thread": {"id": "t"},
+                "runs": [{"id": "run:thread:t:ordinal:1", "status": "running"}]
+            }),
+            None,
+        );
         assert_eq!(
-            root_node_id("run:thread:t:ordinal:1"),
+            root_node_id(&thread, &thread.runs[0], &Value::Null),
             "node:run:FwuGoqhaLDv9g-jZsf9LMf"
+        );
+    }
+
+    #[test]
+    fn delegation_keeps_the_saved_legacy_root() {
+        let run = "run:thread:t:ordinal:1";
+        let root = "node:run:run%3Athread%3At%3Aordinal%3A1:root";
+        let attempt = "run-attempt:run:run%3Athread%3At%3Aordinal%3A1:attempt:1";
+        let thread = Thread::from_stored(
+            json!({
+                "thread": {"id": "t"},
+                "runs": [{"id": run, "status": "running", "activeAttemptId": attempt}],
+                "attempts": [{"id": attempt, "runId": run, "attemptOrdinal": 1, "rootNodeId": root}]
+            }),
+            None,
+        );
+        let projection = thread.full_projection();
+        let active = &thread.runs[0];
+        assert_eq!(root_node_id(&thread, active, &projection["runs"][0]), root);
+
+        // On restoration the projected run can point past the first attempt.
+        let second = "node:run:run%3Athread%3At%3Aordinal%3A1:attempt:2:root";
+        assert_eq!(
+            root_node_id(&thread, active, &json!({"rootNodeId": second})),
+            second
         );
     }
 

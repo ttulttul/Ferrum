@@ -4485,7 +4485,9 @@ mod stack_tests {
                 let run = &store.threads["thread:t"].runs[0];
                 (
                     run.id.to_string(),
-                    crate::orchestration::delegation::root_node_id(&run.wire_id()),
+                    store.threads["thread:t"]
+                        .saved_or_new_attempt_ids(&run.wire_id(), 1)
+                        .1,
                 )
             };
             command(json!({
