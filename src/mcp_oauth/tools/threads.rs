@@ -470,9 +470,8 @@ pub(super) async fn organize<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Val
             command["type"] = json!("thread.settle");
         }
         "snooze" => {
-            let Some(until) = snoozed_until else {
-                return Err(failure("invalid_request", "snooze requires snoozedUntil."));
-            };
+            // The contracts package uses this timestamp for an indefinite snooze.
+            let until = snoozed_until.unwrap_or("9999-12-31T23:59:59.000Z");
             command["type"] = json!("thread.snooze");
             command["snoozedUntil"] = json!(until);
         }

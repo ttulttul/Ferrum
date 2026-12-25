@@ -2778,6 +2778,7 @@ async fn apply_command<H: CommandHost>(
                     }
                     "thread.pin" => {
                         patch.insert("pinned".into(), true.into());
+                        patch.insert("snoozed_until".into(), Value::Null);
                         // Pinning wakes a snoozed thread, as unsnoozing does.
                         if !existing_row["snoozedUntil"].is_null() {
                             row["lastSnoozeWakeAt"] = at.clone();
@@ -2857,6 +2858,9 @@ async fn apply_command<H: CommandHost>(
                                 row["title"] = title.clone();
                                 row["titleRenamed"] = false.into();
                                 patch.insert("title".into(), title.clone());
+                            } else if existing_row["titleRenamed"] != true {
+                                // A settled seed can be replaced later, unlike a user title.
+                                row["titleRenamed"] = false.into();
                             }
                             if let Some(outcome) = command.get("outcome") {
                                 // `{...outcome, requestId, completedAt}`.
