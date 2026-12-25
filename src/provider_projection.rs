@@ -1505,6 +1505,10 @@ impl Thread {
                 if let Some(phase) = phase {
                     session["startupPhase"] = json!(phase);
                 }
+            } else if claude && last.is_none() && latest.is_some_and(|(_, record)| !record.resumed)
+            {
+                // The initial session is already launching before the first adapter update.
+                session["startupPhase"] = json!("launch");
             }
         }
         Some(session)

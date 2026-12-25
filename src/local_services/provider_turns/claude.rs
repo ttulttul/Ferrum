@@ -107,15 +107,6 @@ pub(super) async fn run(
             ))
         }
         Outcome::Ended(end) => sink.finish(end),
-        Outcome::SpawnFailed(end) => {
-            let exit = sink.terminate(end);
-            if provider.report_startup_phase {
-                sink.send(ProviderEvent::SessionStartup {
-                    phase: Some("launch".into()),
-                });
-            }
-            sink.exited(exit);
-        }
     }
 }
 
@@ -222,8 +213,6 @@ fn transcript_in(projects: &std::path::Path, file: &str) -> Transcript {
 
 enum Outcome {
     Ended(TurnEnd),
-    /// The CLI could not be spawned (missing binary): `reportStartupPhase("launch")` follows turn end.
-    SpawnFailed(TurnEnd),
     /// The CLI refused `--resume` before it started the turn.
     ConversationMissing,
 }
@@ -597,18 +586,26 @@ impl<'a> Attempt<'a> {
                 // The reference's SDK starts Claude Code through a shell, which
                 // reports a missing one as exit 127 (upstream #39299).
                 tracing::warn!(%binary, "Claude Code could not be started");
-                // The SDK still enters and leaves MCP registration after a rejected initialization.
-                if provider.report_startup_phase && provider.mcp.is_some() {
-                    sink.send(ProviderEvent::SessionStartup {
-                        phase: Some("mcp".into()),
-                    });
-                    sink.send(ProviderEvent::SessionStartup { phase: None });
+                // ClaudeAdapter reports the open phase around MCP registration even
+                // when initialization fails. Restore it before ending the turn.
+                if provider.report_startup_phase {
+                    let open = if resume.is_some() { "resume" } else { "launch" };
+                    let report = |phase: &str| {
+                        sink.send(ProviderEvent::SessionStartup {
+                            phase: Some(phase.into()),
+                        });
+                    };
+                    report(open);
+                    if provider.mcp.is_some() {
+                        report("mcp");
+                        report(open);
+                    }
                 }
                 let failure = ProviderFailure::new(
                     "transport_error",
                     "Claude Code process exited with code 127 before it started. Check the server logs for the provider's output, then retry the turn.",
                 );
-                return Outcome::SpawnFailed(TurnEnd::failed(failure, ThreadDisposition::Reusable));
+                return Outcome::Ended(TurnEnd::failed(failure, ThreadDisposition::Reusable));
             }
         };
         cli.subagents.begin_turn();
