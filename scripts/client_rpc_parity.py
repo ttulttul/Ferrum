@@ -345,7 +345,7 @@ def plan_modes(cases):
     return modes
 
 
-def raw_frames(url, cookie, variables, normalizer_args):
+def raw_frames(url, cookie, variables, normalizer_args, asset_key):
     """Replays RAW_REPLAYS with numeric ids, as the 0.1.10 client numbers its requests."""
     from websockets.sync.client import connect
     replies = []
@@ -354,11 +354,21 @@ def raw_frames(url, cookie, variables, normalizer_args):
         for index, (tag, payload) in enumerate(RAW_REPLAYS):
             payload = json.loads(json.dumps(payload).replace("$REPO", variables["REPO"])
                                  .replace("$HOME", variables["HOME"]))
+            before = time.time_ns() // 1_000_000
             ws.send(encode({"_tag": "Request", "id": index + 1, "tag": tag, "payload": payload,
                             "headers": []}).decode())
             try:
                 frame = json.loads(recv_frame(ws, timeout=15))
-                for reason in frame.get("exit", {}).get("cause", []) if isinstance(frame.get("exit"), dict) else []:
+                # Verify the signed upload and compare claims even when the random
+                # signature has too few digits for the generic token normalizer.
+                reply = frame.get("exit")
+                if tag == "attachments.createUploadUrl" and isinstance(reply, dict) and reply.get("_tag") == "Success":
+                    value = reply["value"]
+                    parts = value["relativeUrl"].split("/")
+                    if len(parts) != 5 or parts[:4] != ["", "api", "attachments", "upload"]:
+                        raise ValueError("invalid upload route")
+                    reply["value"] = inspect_grant(value, asset_key, before, time.time_ns() // 1_000_000)
+                for reason in reply.get("cause", []) if isinstance(reply, dict) else []:
                     reason.pop("fiberId", None)
                 replies.append((f"raw.{tag}#{index + 1}", Normalizer(*normalizer_args)(frame)))
             except TimeoutError:
@@ -391,6 +401,20 @@ def main():
         # Both servers and the fixture see the same Git configuration, written here, and a PATH
         # without relay tooling, so the host's setup cannot decide a comparison.
         isolation = {**isolated_git_env(root / "git"), "PATH": path_without(RELAY_TOOLS, root / "bin")}
+        # Exercise Azure discovery even on hosts without az. Its --version
+        # command checks for updates and reports a different first line.
+        az = root / "az"
+        az.write_text("""#!/bin/sh
+case "$*" in
+  "version --output yaml") echo 'azure-cli: 2.80.0'; echo 'azure-cli-core: 2.80.0' ;;
+  "--version") echo 'azure-cli 2.80.0' ;;
+  "account show --query user.name -o tsv") echo 'dev@example.test' ;;
+  *) exit 1 ;;
+esac
+""")
+        az.chmod(0o755)
+        isolation["PATH"] = str(root) + os.pathsep + isolation["PATH"]
+
         def run(name, command):
             # Each server has its own home, port and driver, so both run side by side.
             home = root / name
@@ -411,7 +435,7 @@ def main():
                                  for step in result["steps"]}
                 # The plan revokes every other client, the launch cookie included, so sign in again.
                 frames[name] = raw_frames(url, session_cookie(url, credential), variables,
-                                          (variables, environment_id))
+                                          (variables, environment_id), asset_key)
             print(f"{name}: {len(result['steps'])} client steps in {result.get('totalMs')} ms", flush=True)
 
         run_concurrently([lambda: run("original", args.original_command), lambda: run("rust", args.rust_command)],
@@ -444,6 +468,16 @@ def main():
                 print(f"  original {json.dumps(original)[:1500]}\n  rust     {json.dumps(rust)[:1500]}")
         else:
             problems.append(name)
+            if "discoverSourceControl" in name:
+                def providers(result):
+                    result = result.get("exit", result) if isinstance(result, dict) else {}
+                    value = result.get("value") if isinstance(result, dict) else None
+                    rows = value.get("sourceControlProviders") if isinstance(value, dict) else None
+                    return rows if isinstance(rows, list) else []
+                for left, right in zip(providers(original), providers(rust)):
+                    if isinstance(left, dict) and isinstance(right, dict) and left != right:
+                        fields = sorted(k for k in left.keys() | right.keys() if left.get(k) != right.get(k))
+                        print(f"Discovery mismatch for {left.get('kind')}: {fields}")
             print(f"FAIL  {name}\n  original {json.dumps(original)[:3000]}\n  rust     {json.dumps(rust)[:3000]}")
     stale = sorted(set(xfail) - {name for name, _, _ in checks})
     for name in stale:

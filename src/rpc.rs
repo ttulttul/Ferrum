@@ -2534,8 +2534,14 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             let found = std::env::split_paths(&path)
                 .any(|dir| crate::npm_release::is_executable(&dir.join(executable)));
             let mut detail = json!({"_tag":"None"});
+            let version_args: &[&str] = match executable {
+                // Match Azure discovery without triggering the CLI update check.
+                "az" => &["version", "--output", "yaml"],
+                "gt" => &["version"],
+                _ => &["--version"],
+            };
             let version = found.then(|| crate::login_shell::command(executable)
-                .arg(if executable == "gt" {"version"} else {"--version"}).current_dir(&cwd).output()).and_then(|result| match result {
+                .args(version_args).current_dir(&cwd).output()).and_then(|result| match result {
                 Ok(output) if output.status.success() => {
                     Some([output.stdout, output.stderr].iter().find_map(|bytes| {
                         std::str::from_utf8(bytes).ok()?.lines().map(str::trim)

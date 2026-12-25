@@ -1584,6 +1584,33 @@ def steer_cancellation_race(reference, rust):
     return False
 
 
+def missing_claude_race(reference, rust):
+    """Check the uncollapsed events so losing a repeated ready update still fails."""
+    def events(side):
+        result = []
+        for item in side.get("items", []):
+            if not item.get("dispatched"):
+                continue
+            event = item.get("event") or {}
+            payload = event.get("payload") or {}
+            result.append((event.get("type", item["kind"]), payload.get("status"), payload.get("type")))
+        return result
+
+    ready = ("provider-session.updated", "ready", None)
+    failure = [("run-attempt.updated", "failed", None), ("turn-item.updated", "failed", "error"),
+               ("run.updated", "failed", None), ("node.updated", "failed", None),
+               ("provider-thread.updated", "idle", None)]
+    before, after = events(reference), events(rust)
+    checkpoint = ("checkpoint.captured", "ready", None)
+    early = [ready] * 3 + failure + [checkpoint]
+    late = [ready] * 2 + failure + [ready, checkpoint]
+    for start in range(len(before) - len(early) + 1):
+        end = start + len(early)
+        if before[start:end] == early:
+            return after == before[:start] + late + before[end:]
+    return False
+
+
 def live_content(live):
     """What streamed in after the dispatch, record by record: a provider session's or thread's
     statuses in order, repeats collapsed, and the status any other record ends in. A record is named by its event type, its kind (a turn item's type) and the
@@ -2650,6 +2677,8 @@ def compare_turn(original, rust, scenario=None):
             check = "live"
             if scenario == "claude steer then stop" and steer_cancellation_race(*summaries):
                 check = "live steer cancellation order"
+            elif scenario == "claude missing" and missing_claude_race(*live):
+                check = "live failure session order"
             problems[check] = [f"original {summaries[0]}", f"rust     {summaries[1]}"]
         # Each record's own transitions, whatever order the servers' batches put them in.
         contents = [live_content(side) for side in live]
