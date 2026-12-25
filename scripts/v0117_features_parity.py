@@ -29,7 +29,9 @@ def terminal_browser(call, home):
         try:
             path = home / f"terminal-{i}"
             command = """printf '%s|%s' "$T3CODE_THREAD_ID" "${BROWSER-unset}" """
-            call("terminal.write", dict(key, data=f"{command} > {shlex.quote(str(path))}\r"))
+            # Publish complete output. Redirection creates an empty file before printf runs.
+            target = shlex.quote(str(path))
+            call("terminal.write", dict(key, data=f"{command} > {target}.tmp && mv {target}.tmp {target}\r"))
             deadline = time.monotonic() + 10
             while not path.exists() and time.monotonic() < deadline:
                 time.sleep(.05)
@@ -306,6 +308,8 @@ def run(command, home, legacy):
                 assert [s["name"] for s in observations["gateway"]["servers"]] == ["owned"]
                 observations["gateway errors"] = [
                     rpc_exit(url, cookie, "mcpGateway.signIn.start", dict(server="global", projectId=PROJECT)),
+                    rpc_exit(url, cookie, "mcpGateway.signIn.complete", dict(
+                        server="global", projectId=PROJECT, callbackUrl="http://127.0.0.1:1/fixture")),
                     rpc_exit(url, cookie, "mcpGateway.signOut", dict(server="global", removingFrom=PROJECT)),
                     rpc_exit(url, cookie, "mcpGateway.signOut", dict(server="owned", projectId=PROJECT, removingFrom=None)),
                 ]
@@ -393,6 +397,10 @@ def run(command, home, legacy):
                              dict(threadId="unknown", target=dict(type="scratch")))
             assert error["_tag"] == "Failure"
             observations["missing"] = error
+            if restart:
+                call("threads.moveWorkspace", dict(threadId="thread:fork", target=dict(type="scratch")))
+                observations["scratch"] = call("threadHandoff.options", dict(threadId="thread:fork"))
+                assert observations["scratch"] == {"options": [], "scratch": True}
         observations["schema"] = inspect(db, legacy is not None)
         if not restart and not legacy:
             with closing(sqlite3.connect(db)) as conn:

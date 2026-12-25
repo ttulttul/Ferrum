@@ -20,11 +20,11 @@ lists the `client_rpc_parity.py` cases that call it through the reference client
 
 | Kind | Calls | Used by the client | Mobile only | Server-only / unused | Existing parity | Client harness | Either |
 |---|---|---|---|---|---|---|---|
-| rpc | 246 | 244 | 0 | 2 | 169 | 84 | 192 |
+| rpc | 246 | 244 | 0 | 2 | 170 | 84 | 193 |
 | rpc-stream | 35 | 34 | 0 | 1 | 23 | 24 | 30 |
 | http | 70 | 54 | 1 | 15 | 42 | 15 | 42 |
 | http-raw | 7 | 7 | 0 | 0 | 7 | 3 | 7 |
-| **all** | 358 | 339 | 1 | 18 | 241 | 126 | 271 |
+| **all** | 358 | 339 | 1 | 18 | 242 | 126 | 272 |
 
 Newly covered by the client harness (no earlier parity script): 30. Calls with a known Rust gap (an expected failure in `scripts/client_rpc_parity_xfail.json`): 0.
 
@@ -82,7 +82,7 @@ model providers, T3 Connect relay, voice models, simulators, a browser), are des
 | `mcpApps.updateModelContext` | user action | `packages/client-runtime/src/state/mcpApps.ts:30` | McpAppUpdateModelContextInput | void | session (orchestration:operate) | client | rpc_edge_parity.py | — |
 | `mcpGateway.serverIcons` | user action | `packages/client-runtime/src/state/server.ts:1547` | Struct{} | McpServerIcons | session (orchestration:read) | client | validation only | — |
 | `mcpGateway.servers` | user action | `packages/client-runtime/src/state/server.ts:1535` | McpGatewayServersInput | McpGatewayServers | session (orchestration:read) | client | v0117_features_parity.py | — |
-| `mcpGateway.signIn.complete` | user action | `packages/client-runtime/src/state/server.ts:1561` | McpGatewaySignInCompleteInput | ProviderMcpSignInCompleteResult | session (providers:manage) | client | validation only | — |
+| `mcpGateway.signIn.complete` | user action | `packages/client-runtime/src/state/server.ts:1561` | McpGatewaySignInCompleteInput | ProviderMcpSignInCompleteResult | session (providers:manage) | client | v0117_features_parity.py | — |
 | `mcpGateway.signIn.start` | user action | `packages/client-runtime/src/state/server.ts:1557` | McpGatewayServerInput | McpGatewaySignInStartResult | session (providers:manage) | client | v0117_features_parity.py | — |
 | `mcpGateway.signOut` | user action | `packages/client-runtime/src/state/server.ts:1566` | McpGatewaySignOutInput | Schema.Void | session (providers:manage) | client | v0117_features_parity.py | — |
 | `orchestration.dispatchCommand` | user action | `packages/client-runtime/src/operations/commands.ts:369`<br>`packages/client-runtime/src/operations/commands.ts:372`<br>(+1) | OrchestrationV2RpcSchemas.dispatchCommand.input | OrchestrationV2RpcSchemas.dispatchCommand.output | session (orchestration:operate) | client | attachment_flows_parity.py, attachment_tools_parity.py, checkpoint_rewind_parity.py, checkpoint_rollback_parity.py, ci_rerun_parity.py, client_initial_sync_parity.py, client_thread_parity.py, device_tools_parity.py, feedback_parity.py, forge_write_parity.py, html_render_parity.py, link_request_parity.py, long_thread_parity.py, managed_policy_parity.py, mcp_parity.py, orchestration_parity.py, parity-fixtures.json, peer_forwarding_parity.py, peer_link_routes_parity.py, preview_provider_parity.py, preview_session_parity.py, run_output_parity.py, scheduled_run_now_parity.py, secret_request_parity.py, shared_store_parity.py, storage_cleanup_parity.py, swap_back_kill_parity.py, thread_activity_parity.py, thread_blocked_wait_parity.py, thread_launch_parity.py, thread_launch_shutdown_parity.py, thread_queue_ops_parity.py, thread_queue_parity.py, thread_send_modes_parity.py, v0116_features_parity.py, v0117_features_parity.py, workers_initial_sync_parity.py | 17 case(s) |
