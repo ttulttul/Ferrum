@@ -874,7 +874,7 @@ impl<'a> Turn<'a> {
             native_turn_ref: Some(native_ref(&self.native)),
             conversation_head: None,
             status: TurnStatus::Running,
-            model: None,
+            model: host.model.clone(),
             session: Some(Box::new(SessionReport {
                 status: SessionStatus::Running,
                 model: host.model.clone(),
@@ -1759,6 +1759,7 @@ fn tool_presentation(identity: &str, item: &Value, status: &str) -> ProviderItem
             .or_else(|| raw_args.map(str::to_owned))
             .unwrap_or_default();
         let mut out = ProviderItem::new(identity, "command_execution", status)
+            .command_description(string_arg(&["description"]).as_deref())
             .titled(title)
             .with("input", input)
             .with("output", output);

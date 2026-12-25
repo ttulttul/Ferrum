@@ -419,7 +419,24 @@ for line in sys.stdin:
         assert_eq!(launch.program, fixture.agy.display().to_string());
         assert_eq!(launch.args[0], "acp");
         assert!(!launch.args.iter().any(|arg| arg == "--login"));
-        assert_eq!(launch.args[launch.args.len() - 1], "antigravity-acp");
+        let tail = &launch.args[launch.args.len() - 4..];
+        assert_eq!(
+            &tail[..3],
+            &["--app-data-dir", "antigravity-acp", "--log-file"]
+        );
+        let path = std::path::Path::new(&tail[3]);
+        assert_eq!(
+            path.parent().unwrap(),
+            std::path::Path::new(&launch.env["GEMINI_HOME"]).join("antigravity-acp/log")
+        );
+        let file = path.file_name().unwrap().to_str().unwrap();
+        uuid::Uuid::parse_str(
+            file.strip_prefix("acp-server-t3-")
+                .unwrap()
+                .strip_suffix(".log")
+                .unwrap(),
+        )
+        .unwrap();
         assert!(launch.env.contains_key("SSH_CONNECTION"));
         assert!(launch.env.contains_key("GEMINI_HOME"));
         assert!(fixture.log_entries().is_empty());

@@ -263,6 +263,7 @@ struct Snapshot {
     rate_limits: Option<Result<Value, String>>,
     version: Option<String>,
     models: Option<Vec<Value>>,
+    runtime_modes: Vec<&'static str>,
     service_tier: Option<String>,
     daybreak_enabled: Option<bool>,
     cyber_unavailable: bool,
@@ -279,6 +280,7 @@ fn reasoning_label(effort: &str) -> String {
         "xhigh" => "Extra High",
         "max" => "Max",
         "ultra" => "Ultra",
+        "persistent" => "Persistent",
         other => other,
     }
     .to_owned()
@@ -954,8 +956,31 @@ async fn probe(
             (config.map(|c| c["config"].clone()), native, rate_limits)
         }
     };
-    let (skills, models, (config, native_usage, rate_limits)) =
-        tokio::join!(skills, models, config);
+    let requirements = async {
+        let reply = session
+            .lock()
+            .await
+            .send("configRequirements/read", Value::Null)
+            .await
+            .ok()?;
+        by_deadline(wait_reply(&session, reply), deadline, Some(CONFIG_TIMEOUT))
+            .await?
+            .ok()
+    };
+    let (skills, models, (config, native_usage, rate_limits), requirements) =
+        tokio::join!(skills, models, config, requirements);
+    let allowed = requirements
+        .as_ref()
+        .and_then(|r| r["requirements"]["allowedSandboxModes"].as_array());
+    let runtime_modes = [
+        ("approval-required", "read-only"),
+        ("auto-accept-edits", "workspace-write"),
+        ("auto", "workspace-write"),
+        ("full-access", "danger-full-access"),
+    ]
+    .into_iter()
+    .filter_map(|(mode, sandbox)| allowed?.iter().any(|s| s == sandbox).then_some(mode))
+    .collect();
     if let Ok(session) = Arc::try_unwrap(session) {
         session.into_inner().stop().await;
     }
@@ -966,6 +991,7 @@ async fn probe(
         )
     });
     Ok(Snapshot {
+        runtime_modes,
         endpoint: config.as_ref().and_then(custom_endpoint),
         native_usage,
         rate_limits,
@@ -1444,6 +1470,11 @@ pub(super) async fn check(config: &Value, env: &ProcessEnv, manifest: &Value) ->
         usage_limits: Some(usage),
         ..Default::default()
     };
+    if !snapshot.runtime_modes.is_empty() {
+        draft
+            .extra
+            .push(("supportedRuntimeModes", json!(snapshot.runtime_modes)));
+    }
     apply_catalog(&mut draft, manifest);
     draft
 }

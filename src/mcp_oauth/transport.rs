@@ -129,7 +129,7 @@ pub(super) async fn handle<S: McpHost>(
             return rpc_error(id, -32603, "The session could not be opened.");
         };
         let mut r = body(
-            json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-06-18","capabilities":{"logging":{},"tools":{"listChanged":true},"completions":{}},"serverInfo":{"name":"T3 Code","version":"0.1.16"}}}),
+            json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-06-18","capabilities":{"logging":{},"tools":{"listChanged":true},"completions":{}},"serverInfo":{"name":"T3 Code","version":"0.1.17"}}}),
         );
         r.headers_mut()
             .insert("mcp-session-id", HeaderValue::from_str(&sid).unwrap());
@@ -166,6 +166,9 @@ pub(super) async fn handle<S: McpHost>(
             let mut caller = super::tools::Caller::new(granted, limit);
             caller.origin = Some(issuer.clone());
             caller.tool_exposure = exposure;
+            if caller.granted.peer_link {
+                caller.question_cursor = h.get("t3-question-cursor").and_then(|value|value.to_str().ok()).map(str::to_owned);
+            }
             let (via_proxy, name, proxy_args_owned);
             let a: &Value = if outer_name == "tool_call" {
                 via_proxy = true;

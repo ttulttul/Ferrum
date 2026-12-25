@@ -119,6 +119,7 @@ pub async fn session(
 ) {
     let ack_window = ack_window.clamp(1, MAX_SOCKET_ACK_WINDOW);
     let principal = Arc::new(principal);
+    let socket_id = uuid::Uuid::new_v4();
     state.auth.socket_presence(&principal.id, true);
     let invalidated = state.auth.invalidated(&principal);
     tokio::pin!(invalidated);
@@ -201,7 +202,7 @@ pub async fn session(
                         let direct_file_attachments = direct_file_attachments.clone();
                         calls.push(async move {
                             let reply = tokio::select! {
-                                reply = run_call(&state,(&principal,references,direct_file_attachments.as_ref()),&method,&request["payload"], &id, chunks, window) => reply,
+                                reply = run_call(&state,(&principal,references,direct_file_attachments.as_ref(),socket_id),&method,&request["payload"], &id, chunks, window) => reply,
                                 _ = rx => Reply::Failure(json!({"_tag":"Interrupt"})),
                             };
                             (key, id, reply)
@@ -219,6 +220,7 @@ pub async fn session(
             break;
         }
     }
+    state.background.remove_rpc_client(&socket_id.to_string());
     state.auth.socket_presence(&principal.id, false);
 }
 
@@ -313,14 +315,19 @@ fn on_demand_providers(providers: &Value, folder: Option<(&str, &str)>, params: 
 
 async fn run_call(
     state: &Arc<AppState>,
-    client: (&crate::auth_service::Session, bool, Option<&Value>),
+    client: (
+        &crate::auth_service::Session,
+        bool,
+        Option<&Value>,
+        uuid::Uuid,
+    ),
     method: &str,
     params: &Value,
     id: &Value,
     chunks: mpsc::Sender<(Value, Value)>,
     window: Arc<Semaphore>,
 ) -> Reply {
-    let (principal, references, direct_file_attachments) = client;
+    let (principal, references, direct_file_attachments, socket_id) = client;
     let decoded = match crate::dispatch::check(principal, method, params) {
         Ok(decoded) => decoded,
         Err(reply) => return reply,
@@ -329,7 +336,7 @@ async fn run_call(
     if method == "server.reportClientActivity" {
         state
             .background
-            .report_client_activity(&principal.id, params);
+            .report_client_activity(&socket_id.to_string(), params);
         return Reply::Success(Value::Null);
     }
     if method == "server.checkSecretSource" {
@@ -391,6 +398,50 @@ async fn run_call(
     }
     if let Some(reply) = crate::provider_install::rpc(state, method, params, &send).await {
         return reply;
+    }
+
+    if method == "homeWidgets.subscribe" {
+        let mut changes = state.widget_changes.subscribe();
+        loop {
+            let result = state
+                .scheduled_database
+                .lock()
+                .await
+                .widgets("list", params, None);
+            match result {
+                Ok(list) => send(json!([list])).await,
+                Err(error) => return Reply::Failure(json!({"_tag":"Fail","error":error})),
+            }
+            if changes.changed().await.is_err() {
+                return Reply::Success(Value::Null);
+            }
+        }
+    }
+    if matches!(method, "homeWidgets.delete" | "homeWidgets.applyEdits") {
+        let operation = if method == "homeWidgets.delete" {
+            "delete"
+        } else {
+            "edit"
+        };
+        return match state.widget_operation(operation, params, None).await {
+            Ok(value) => Reply::Success(value),
+            Err(error) => Reply::Failure(json!({"_tag":"Fail","error":error})),
+        };
+    }
+    if method == "secrets.storePasted" {
+        let value = crate::settings::schema::trim(params["value"].as_str().unwrap_or_default());
+        let store = crate::secret_requests::Store::new(state.paths.secrets.clone());
+        return match store.save_pasted(
+            params["threadId"].as_str().unwrap().trim(),
+            "composer",
+            &uuid::Uuid::new_v4().to_string(),
+            value,
+        ) {
+            Ok(file) => Reply::Success(json!({"file":file})),
+            Err(e) => Reply::Failure(
+                json!({"_tag":"Fail","error":crate::secret_requests::error_json(e,None,None)}),
+            ),
+        };
     }
     if method == "subscribeHtmlPreviewTheme" {
         let (thread_id, theme) = match crate::thread_handoff::validate_preview_theme_payload(params)
@@ -943,13 +994,62 @@ async fn add_task_folder_repository(state: &AppState, params: &Value) -> Reply {
 /// other path, which Git removes as a single worktree.
 async fn remove_task_folder(state: &AppState, params: &Value) -> Option<Reply> {
     let path = params["path"].as_str()?;
-    let folder = crate::task_folders::find_containing(&state.local.data_dir, path)?;
-    let target = crate::local_services::vcs::lexical_path(std::path::Path::new(path));
-    if target != std::path::Path::new(&folder.root)
-        && target != std::path::Path::new(&folder.project_path)
-    {
-        return None;
+    use std::path::Path;
+    let target =
+        crate::local_services::vcs::lexical_path(&Path::new(params["cwd"].as_str()?).join(path));
+    let folder = crate::task_folders::find_containing(&state.local.data_dir, target.to_str()?)
+        .filter(|folder| {
+            target == Path::new(&folder.root) || target == Path::new(&folder.project_path)
+        });
+    // A forced removal still has to protect nested projects and archived threads.
+    let root = folder
+        .as_ref()
+        .map_or(target.as_path(), |f| Path::new(&f.root));
+    let mut removed = vec![root.to_owned()];
+    if let Some(folder) = &folder {
+        removed.extend(
+            folder
+                .repositories
+                .iter()
+                .map(|repo| repo.worktree_path.clone().into()),
+        );
     }
+    let removed: Vec<_> = removed
+        .into_iter()
+        .flat_map(|p| std::fs::canonicalize(&p).into_iter().chain([p]))
+        .collect();
+    let inside = |path: &str| {
+        let path = crate::local_services::vcs::lexical_path(Path::new(path));
+        std::fs::canonicalize(&path)
+            .into_iter()
+            .chain([path])
+            .any(|p| removed.iter().any(|root| p.starts_with(root)))
+    };
+    let refused = |detail: String| {
+        Some(Reply::Failure(json!({"_tag":"Fail","error":{
+          "_tag":"GitCommandError","operation":"TaskFolders.remove","command":"git worktree remove","cwd":params["cwd"],"detail":detail
+        }})))
+    };
+    {
+        let store = state.store.read().await;
+        for project in store.project_rows.values() {
+            if project["deletedAt"].is_null()
+                && project["workspaceRoot"].as_str().is_some_and(inside)
+            {
+                return refused(format!(
+                    "The worktree is still used by the project \"{}\".",
+                    project["title"].as_str().unwrap_or_default()
+                ));
+            }
+        }
+        if store.threads.values().any(|thread| {
+            thread.row["deletedAt"].is_null()
+                && thread.row["worktreePath"].as_str().is_some_and(inside)
+        }) {
+            return refused("The worktree is still used by a thread.".to_owned());
+        }
+    }
+    let folder = folder?;
     let removal = crate::task_folders::remove(
         &folder,
         params["force"] == true,
@@ -1141,7 +1241,13 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
     if method == "sourceControl.lookupRepository" {
         let provider = params["provider"].as_str().unwrap_or_default();
         let repository = params["repository"].as_str().unwrap_or_default();
-        return match crate::source_control_clone::lookup_repository(provider, repository).await {
+        return match crate::source_control_clone::lookup_repository(
+            &state.settings,
+            provider,
+            repository,
+        )
+        .await
+        {
             Ok(found) => Reply::Success(found),
             Err(error) => Reply::Failure(json!({"_tag":"Fail","error":error})),
         };
@@ -1154,6 +1260,7 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
     }
     if method == "sourceControl.cloneRepository" {
         return match crate::source_control_clone::clone_json(
+            &state.settings,
             params,
             Some(crate::source_control_clone::CLONE_TIMEOUT),
         )
@@ -1165,6 +1272,15 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                 Reply::Failure(json!({"_tag":"Fail","error":error}))
             }
         };
+    }
+    if method == "sourceControl.publishHost" {
+        let host = if params["provider"] == "gitlab" {
+            crate::source_control_lookup::publish_host(params["cwd"].as_str().unwrap_or_default())
+                .await
+        } else {
+            None
+        };
+        return Reply::Success(json!({"host":host}));
     }
     if method == "sourceControl.publishRepository" {
         let provider = params["provider"].as_str().unwrap_or_default();
@@ -2418,8 +2534,14 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             let found = std::env::split_paths(&path)
                 .any(|dir| crate::npm_release::is_executable(&dir.join(executable)));
             let mut detail = json!({"_tag":"None"});
+            let args: &[&str] = match executable {
+                "gt" => &["version"],
+                // Like the reference, use the local YAML report. --version also checks for updates.
+                "az" => &["version", "--output", "yaml"],
+                _ => &["--version"],
+            };
             let version = found.then(|| crate::login_shell::command(executable)
-                .arg(if executable == "gt" {"version"} else {"--version"}).current_dir(&cwd).output()).and_then(|result| match result {
+                .args(args).current_dir(&cwd).output()).and_then(|result| match result {
                 Ok(output) if output.status.success() => {
                     Some([output.stdout, output.stderr].iter().find_map(|bytes| {
                         std::str::from_utf8(bytes).ok()?.lines().map(str::trim)
@@ -2476,6 +2598,10 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
                 // A CLI provider whose version probe failed reports unknown sign-in with its install hint.
                 (_, Some(_), false) => auth("unknown", None, None, install),
                 ("azure-devops", Some(executable), true) => azure_devops_auth(executable, &cwd),
+                ("github", _, _) if version.as_deref().and_then(|line|{
+                    let mut parts=line.strip_prefix("gh version ")?.split('.');
+                    Some((parts.next()?.parse::<u32>().ok()?,parts.next()?.parse::<u32>().ok()?))
+                }).is_some_and(|v|v<(2,81))=>auth("unknown",None,None,"GitHub CLI is too old to report sign-in status. Update `gh` to 2.81.0 or newer (for example `brew upgrade gh`) and rescan."),
                 ("github", _, _) => {
                     let mut auth = auth("unauthenticated", None, host, auth_detail);
                     auth["accounts"] = json!([]);
@@ -2490,11 +2616,13 @@ async fn dispatch_method(state: &Arc<AppState>, method: &str, params: &Value) ->
             }
             row
         };
+        const TANSTACK_INSTALL:&str="Install the TanStack Source CLI with `curl -fsSL https://source.tanstack.com/install | sh`, then run `src auth login --web --hostname source.tanstack.com`, save a token in Settings, or set SRC_TOKEN on the server.";
         let providers = vec![
             provider("github", "GitHub", Some("gh"), "Install the GitHub command-line tool (`gh`) via https://cli.github.com/ or your package manager (for example `brew install gh`).", "Run `gh auth login` to authenticate GitHub CLI with an active account.", None),
             provider("cursor-origin", "Cursor Origin", Some("origin"), "Install the Origin CLI with `curl -fsSL https://downloads.cursor.com/origin/install.sh | sh`, then run `origin auth login`.", "Install the Origin CLI with `curl -fsSL https://downloads.cursor.com/origin/install.sh | sh`, then run `origin auth login`.", None),
             provider("gitlab", "GitLab", Some("glab"), "Install the GitLab command-line tool (`glab`) from https://gitlab.com/gitlab-org/cli or your package manager (for example `brew install glab`).", "Install the GitLab command-line tool (`glab`) from https://gitlab.com/gitlab-org/cli or your package manager (for example `brew install glab`).", None),
             provider("gitcafe", "GitCafe", Some("cafe"), "Install the GitCafe CLI with `bun install -g @gitcafe/cli`, then run `cafe auth login --host https://git.cafe/api`, save a token in Settings, or set CAFE_TOKEN on the server.", "Install the GitCafe CLI with `bun install -g @gitcafe/cli`, then run `cafe auth login --host https://git.cafe/api`, save a token in Settings, or set CAFE_TOKEN on the server.", None),
+            provider("tanstack-source", "TanStack Source", Some("src"), TANSTACK_INSTALL, TANSTACK_INSTALL, None),
             provider("forgejo", "Forgejo / Gitea", Some("gt"), "Install `fj` 0.6 or later from https://codeberg.org/forgejo-contrib/forgejo-cli and run `fj --host <server-url> auth add-token`, or install `gt` 2.0 or later from https://gitea.com/gitea/cli and run `gt auth login --host <server-url>` for each Forgejo or Gitea server.", "Install `fj` 0.6 or later from https://codeberg.org/forgejo-contrib/forgejo-cli and run `fj --host <server-url> auth add-token`, or install `gt` 2.0 or later from https://gitea.com/gitea/cli and run `gt auth login --host <server-url>` for each Forgejo or Gitea server.", None),
             provider("bitbucket", "Bitbucket", None, "Add a Bitbucket token in Settings → Source control & issues.", "Add a Bitbucket token in Settings → Source control & issues, or set the T3CODE_BITBUCKET_* environment variables on the server.", Some("bitbucket.org")),
             provider("azure-devops", "Azure DevOps", Some("az"), "Install the Azure command-line tools (`az`), then enable Azure DevOps support with `az extension add --name azure-devops`.", "Install the Azure command-line tools (`az`), then enable Azure DevOps support with `az extension add --name azure-devops`.", None),
@@ -3813,6 +3941,14 @@ pub(crate) async fn scheduled_task_upsert(state: &Arc<AppState>, params: &Value)
         .and_then(|v| v["createdAt"].as_str())
         .map(str::to_owned)
         .unwrap_or_else(|| crate::auth_service::iso(now));
+    let send_mode = match params.get("sendMode") {
+        Some(value) if value == "queue" || value == "auto" => value.clone(),
+        Some(_) => return scheduled_task_error("Invalid sendMode.", Some(&id)),
+        None => existing
+            .as_ref()
+            .map(|task| task["sendMode"].clone())
+            .unwrap_or(json!("queue")),
+    };
     let gate_script = match params.get("gateScript") {
         None => existing
             .as_ref()
@@ -3837,6 +3973,19 @@ pub(crate) async fn scheduled_task_upsert(state: &Arc<AppState>, params: &Value)
         "lastRunAt":existing.as_ref().map(|v| v["lastRunAt"].clone()).unwrap_or(Value::Null),"lastRunStatus":existing.as_ref().and_then(|v| v["lastRunStatus"].as_str()).unwrap_or("never"),
         "lastRunError":existing.as_ref().map(|v| v["lastRunError"].clone()).unwrap_or(Value::Null),"runCount":existing.as_ref().and_then(|v| v["runCount"].as_i64()).unwrap_or(0)
     });
+    task["sendMode"] = send_mode;
+    if existing
+        .as_ref()
+        .is_some_and(|task| task["lastRunInProgress"] == true)
+    {
+        task["lastRunInProgress"] = json!(true);
+    }
+    if existing
+        .as_ref()
+        .is_some_and(|task| task["lastRunQueued"] == true)
+    {
+        task["lastRunQueued"] = json!(true);
+    }
     if let Some(script) = gate_script {
         task["gateScript"] = json!(script);
     }
@@ -4336,7 +4485,9 @@ mod stack_tests {
                 let run = &store.threads["thread:t"].runs[0];
                 (
                     run.id.to_string(),
-                    crate::orchestration::delegation::root_node_id(&run.wire_id()),
+                    store.threads["thread:t"]
+                        .saved_or_new_attempt_ids(&run.wire_id(), 1)
+                        .1,
                 )
             };
             command(json!({

@@ -273,11 +273,10 @@ impl PeerMcpClient {
         environment_id: &str,
         tool: &str,
         arguments: Value,
-        limit: &str,
-        sender: Option<&str>,
+        context: &crate::mcp_oauth::PeerHeaders,
     ) -> Result<Value, Failure> {
         let ended = self
-            .attempt(links, environment_id, tool, arguments, limit, sender)
+            .attempt(links, environment_id, tool, arguments, context)
             .await;
         match ended {
             Ok(value) => {
@@ -310,9 +309,9 @@ impl PeerMcpClient {
         environment_id: &str,
         tool: &str,
         arguments: Value,
-        limit: &str,
-        sender: Option<&str>,
+        context: &crate::mcp_oauth::PeerHeaders,
     ) -> Result<Value, Ended> {
+        let limit = context.limit.as_str();
         let resolved = links.resolve(environment_id).await.map_err(|e| {
             if e.reason == "unreachable" {
                 Ended::Unreachable(e.message)
@@ -332,12 +331,15 @@ impl PeerMcpClient {
             let resolved = &resolved;
             async move {
                 let mut headers = vec![
-                    (MODE_LIMIT_HEADER, limit),
+                    (MODE_LIMIT_HEADER, context.limit.as_str()),
                     ("mcp-session-id", session.as_str()),
                     ("mcp-protocol-version", PROTOCOL_VERSION),
                 ];
                 // So a message sent there names the thread that sent it.
-                if let Some(sender) = sender {
+                if let Some(cursor) = context.question_cursor.as_deref() {
+                    headers.push(("t3-question-cursor", cursor));
+                }
+                if let Some(sender) = context.sender.as_deref() {
                     headers.insert(1, (SENDER_THREAD_HEADER, sender));
                 }
                 Self::post(

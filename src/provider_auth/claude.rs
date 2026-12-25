@@ -313,6 +313,7 @@ impl ClaudeAuth {
                 "requiresConsent":false,
                 // The localhost link needs no code. claude.ai's code page shows one to paste back.
                 "acceptsCallback":!use_opened_url,
+                "callbackKind":"code",
             }),
             None,
             complete,

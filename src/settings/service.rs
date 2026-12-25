@@ -200,11 +200,10 @@ impl Settings {
         let normalized = schema::normalize_runtime(settings).map_err(io::Error::other)?;
         let stripped = strip(&normalized, Some(&self.defaults), &schema::defaults())
             .unwrap_or_else(|| json!({}));
-        let mut disk = schema::encode_disk(sparse_order(
+        let disk = schema::encode_disk(sparse_order(
             self.policy.keep_stored(&stripped, &normalized, raw),
             &normalized,
         ));
-        preserve_mcp_tools_fields(&mut disk, raw);
         let mut bytes = Vec::new();
         crate::wire_json::pretty(&mut bytes, &disk)?;
         bytes.push(b'\n');
@@ -745,65 +744,6 @@ fn extract_mcp_tools_settings(raw: &Value) -> Value {
         "disabledSkills": disabled_skills,
         "projectSettingsOverrides": Value::Object(projects),
     })
-}
-
-fn preserve_mcp_tools_fields(disk: &mut Value, raw: &Value) {
-    let (Some(disk_obj), Some(raw_obj)) = (disk.as_object_mut(), raw.as_object()) else {
-        return;
-    };
-    if raw_obj.get("mcpGatewayEnabled") == Some(&Value::Bool(true)) {
-        disk_obj.insert("mcpGatewayEnabled".into(), Value::Bool(true));
-    }
-    if let Some(servers) = raw_obj
-        .get("mcpServers")
-        .and_then(Value::as_object)
-        .filter(|m| !m.is_empty())
-    {
-        disk_obj.insert("mcpServers".into(), Value::Object(servers.clone()));
-    }
-    if let Some(skills) = raw_obj
-        .get("disabledSkills")
-        .and_then(Value::as_array)
-        .filter(|a| !a.is_empty())
-    {
-        disk_obj.insert("disabledSkills".into(), Value::Array(skills.clone()));
-    }
-    if let Some(raw_projects) = raw_obj
-        .get("projectSettingsOverrides")
-        .and_then(Value::as_object)
-    {
-        for (pid, entry) in raw_projects {
-            let Some(entry_obj) = entry.as_object() else {
-                continue;
-            };
-            let has_servers = entry_obj
-                .get("mcpServers")
-                .and_then(Value::as_object)
-                .is_some_and(|m| !m.is_empty());
-            let has_skills = entry_obj
-                .get("disabledSkills")
-                .and_then(Value::as_object)
-                .is_some_and(|m| !m.is_empty());
-            if !has_servers && !has_skills {
-                continue;
-            }
-            let projects = disk_obj
-                .entry("projectSettingsOverrides")
-                .or_insert_with(|| json!({}));
-            if let Some(projects_obj) = projects.as_object_mut() {
-                let proj = projects_obj.entry(pid.clone()).or_insert_with(|| json!({}));
-                if let Some(proj_obj) = proj.as_object_mut() {
-                    if has_servers {
-                        proj_obj.insert("mcpServers".into(), entry_obj["mcpServers"].clone());
-                    }
-                    if has_skills {
-                        proj_obj
-                            .insert("disabledSkills".into(), entry_obj["disabledSkills"].clone());
-                    }
-                }
-            }
-        }
-    }
 }
 
 fn apply_mcp_tools_to_raw(raw: &mut Value, disk_tools: &Value, project_id: Option<&str>) {

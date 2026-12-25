@@ -20,7 +20,7 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 /// The server version the reference reports to Codex.
-const SERVER_VERSION: &str = "0.1.16";
+const SERVER_VERSION: &str = "0.1.17";
 
 /// How long an interrupted turn may take to report that it stopped.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
@@ -718,11 +718,17 @@ impl Session {
             if !text.is_empty() {
                 input.push(json!({"type": "text", "text": text}));
             }
-            for attachment in provider
-                .attachments
-                .iter()
-                .filter(|a| attachment_prompt::is_native_image(a))
-            {
+            let mut audio_bytes = 0u64;
+            for attachment in &provider.attachments {
+                if !attachment_prompt::is_native_image(attachment) {
+                    if provider.supports_audio_input {
+                        if let Some(size) = super::codex_audio::audio_size(attachment) {
+                            audio_bytes = audio_bytes.saturating_add(size);
+                            input.push(json!({"type":"localAudio", "path":attachment["path"]}));
+                        }
+                    }
+                    continue;
+                }
                 match attachment_prompt::image_base64(attachment) {
                     Ok(data) => input.push(json!({
                         "type": "image",
@@ -735,6 +741,9 @@ impl Session {
                         ))
                     }
                 }
+            }
+            if audio_bytes > super::codex_audio::BUDGET {
+                input.retain(|item| item["type"] != "localAudio");
             }
         }
         let mut turn_params = json!({
@@ -768,6 +777,9 @@ impl Session {
                 provider.reasoning_effort.as_deref(),
                 mcp.device_tools,
             );
+        }
+        if let Some(trigger) = &provider.turn_trigger {
+            turn_params["turnTrigger"] = json!(trigger);
         }
         let started = self.request("turn/start", turn_params).await?;
         if let Some(id) = started["turn"]["id"].as_str() {
@@ -2112,6 +2124,9 @@ fn thread_params(spec: &TurnSpec, provider: &ProviderTurn) -> Value {
         "mcp_optional_startup_grace_ms": 10_000,
         "features.concurrent_reasoning_summaries": true,
     });
+    if let Some(effort) = &provider.reasoning_effort {
+        config["model_reasoning_effort"] = json!(effort);
+    }
     if !provider.app_thread_id.is_empty() {
         config["shell_environment_policy.set.T3CODE_THREAD_ID"] = json!(provider.app_thread_id);
     }

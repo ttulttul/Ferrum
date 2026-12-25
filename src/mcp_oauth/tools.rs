@@ -12,6 +12,7 @@ mod agent_tools;
 mod arguments;
 mod attachments;
 mod delegation;
+mod widgets;
 pub(crate) use delegation::resume_remote_followers;
 mod devices;
 #[allow(unused_imports)]
@@ -63,6 +64,9 @@ const CHECKED: &[(&str, &[(&str, &str)])] = &[
     ("t3_background_wait", &[]),
     ("tool_search", &[]),
     // Scheduled tasks (batch 6).
+    ("t3_widget_set", &[]),
+    ("t3_widget_list", &[]),
+    ("t3_widget_delete", &[]),
     ("list_scheduled_tasks", &[]),
     ("schedule_task", &[]),
     ("delete_scheduled_task", &[]),
@@ -174,6 +178,9 @@ const SERVED: &[&str] = &[
     "send_to_user",
     "t3_background_wait",
     // Scheduled tasks (batch 6).
+    "t3_widget_set",
+    "t3_widget_list",
+    "t3_widget_delete",
     "list_scheduled_tasks",
     "schedule_task",
     "delete_scheduled_task",
@@ -405,6 +412,7 @@ pub(super) async fn thread_has_forge<S: McpHost>(host: &S, granted: &McpAccess) 
 /// never hides a tool here.
 fn visible_to<S: McpHost>(host: &S, granted: &McpAccess, listed: &str) -> bool {
     match listed {
+        "hiddenWhileHomeWidgetsOff" => crate::feature_flags::home_widgets(),
         LINKS_ONLY => host.linked_environments_enabled(),
         "hiddenWhileThreadGroupsOff" => host.thread_groups_enabled(),
         "linkedCallersOnly" => granted.peer_link,
@@ -468,6 +476,18 @@ pub(super) fn listed<S: McpHost>(
         })
         .map(|(tool, _)| sendable(tool))
         .collect();
+    // The live server registers the HTML toolkit before send_to_user. The mocked
+    // registration used to export tool definitions completes in the other order.
+    if let (Some(send), Some(html)) = (
+        tools.iter().position(|t| t["name"] == "send_to_user"),
+        tools
+            .iter()
+            .rposition(|t| t["name"] == "html_preview" || t["name"] == "html_render"),
+    ) {
+        if send < html {
+            tools[send..=html].rotate_left(1);
+        }
+    }
     if session.is_some() {
         tools.push(sendable(&TOOL_SEARCH));
         if exposure == ToolExposureMode::DeferredProxy {
@@ -512,6 +532,7 @@ pub(super) fn callable<S: McpHost>(host: &S, caller: &Caller, name: &str) -> Res
                     | "hiddenFromThreads"
                     | "linkedCallersOnly"
                     | "hiddenWhileLinksOff"
+                    | "hiddenWhileHomeWidgetsOff"
                     | "hiddenWhileThreadGroupsOff"
             )
             && !visible_to(host, &caller.granted, listed)
@@ -632,6 +653,7 @@ pub(super) struct Caller {
     pub origin: Option<String>,
     /// The `t3-tool-exposure` mode sent on this `/mcp` request.
     pub tool_exposure: ToolExposureMode,
+    pub question_cursor: Option<String>,
 }
 
 /// The calling thread, as a provider session's tools see it.
@@ -714,6 +736,7 @@ impl Caller {
             plan_only: interaction,
             thread: None,
             origin: None,
+            question_cursor: None,
             tool_exposure: ToolExposureMode::Full,
         }
     }
@@ -1194,6 +1217,21 @@ async fn call_tool<S: McpHost>(
         "send_to_user" => session::send_to_user(&**host, caller, args).await,
         "t3_background_wait" => session::background_wait(&**host, caller, args).await,
 
+        "t3_widget_set" | "t3_widget_list" | "t3_widget_delete" => {
+            let op = name.trim_start_matches("t3_widget_");
+            if op != "list" {
+                threads::writing_caller(&**host, caller).await?;
+                assert_not_linked(caller, "change this environment's Home Screen widgets")?;
+            }
+            let args = widgets::decode(name, args)?;
+            host.home_widget(
+                op.to_owned(),
+                args,
+                caller.thread.as_ref().map(|t| t.id.clone()),
+            )
+            .await
+            .map_err(|message| failure("invalid_request", message))
+        }
         "list_scheduled_tasks" => list_scheduled_tasks(&**host, caller, args).await,
         "schedule_task" => schedule_task(host, caller, args).await,
         "delete_scheduled_task" => delete_scheduled_task(&**host, caller, args).await,
@@ -1299,13 +1337,28 @@ async fn list_scheduled_tasks<S: McpHost>(host: &S, caller: &Caller, args: &Valu
     Ok(json!({"tasks": summaries}))
 }
 
+fn scheduled_run_status(task: &Value) -> Value {
+    if task["lastRunStatus"] == "succeeded"
+        && (task["lastRunQueued"] == true || task["lastRunInProgress"] == true)
+    {
+        json!("running")
+    } else {
+        task["lastRunStatus"].clone()
+    }
+}
+
 fn scheduled_task_summary(task: &Value) -> Value {
     let mut summary = json!({
         "scheduledTaskId": task["id"], "title": task["title"], "prompt": task["prompt"],
         "enabled": task["enabled"], "projectId": task["projectId"], "boundThreadId": task["threadId"],
-        "freshSession": task["threadMode"] == "fresh_session", "schedule": task["schedule"],
-        "nextRunAt": task["nextRunAt"], "lastRunStatus": task["lastRunStatus"]
+        "freshSession": task["threadMode"] == "fresh_session",
+        "sendMode": if task["threadMode"] == "continue" && task["sendMode"] == "auto" {"auto"} else {"queue"},
+        "schedule": task["schedule"],
+        "nextRunAt": task["nextRunAt"], "lastRunStatus": scheduled_run_status(task)
     });
+    if task["lastRunQueued"] == true {
+        summary["lastRunQueued"] = json!(true);
+    }
     if let Some(has_secret) = task["webhook"]["hasSecret"].as_bool() {
         summary["webhookSignature"] = json!(if has_secret { "set" } else { "none" });
     }
@@ -1481,6 +1534,9 @@ async fn create_scheduled_task<S: McpHost>(
         "createdBy": "agent",
         "creationSource": "mcp",
     });
+    if let Some(mode) = args.get("sendMode") {
+        input["sendMode"] = mode.clone();
+    }
     if let Some(key) = args["clientRequestId"].as_str() {
         input["commandId"] = json!(delegation::stable_command_id(caller, "schedule-task", key));
     }
@@ -1542,12 +1598,15 @@ async fn schedule_task<S: McpHost>(host: &Arc<S>, caller: &Caller, args: &Value)
         .then(|| caller.thread.as_ref().map(|thread| thread.id.clone()))
         .flatten();
     let next = scheduled_task_next_run(&schedule, now);
-    let task = json!({"id":id,"title":title,"prompt":prompt,"enabled":enabled,"schedule":schedule,"projectId":project,"threadId":thread_id,
+    let mut task = json!({"id":id,"title":title,"prompt":prompt,"enabled":enabled,"schedule":schedule,"projectId":project,"threadId":thread_id,
         "threadMode":if args["freshSession"] == true {"fresh_session"} else if thread_id.is_some() {"continue"} else {"new_thread"},
         "workspaceStrategy":{"type":"root"},"modelSelection":caller.thread.as_ref().map(|thread| json!({"instanceId":thread.provider_instance_id,"model":thread.model})).unwrap_or(json!({"instanceId":"codex","model":""})),
         "runtimeMode":caller.thread.as_ref().map(|thread| thread.runtime_mode.clone()).unwrap_or_else(|| "approval-required".into()),"interactionMode":"default",
         "createdBy":"agent","creationSource":"mcp","createdAt":crate::auth_service::iso(now),"updatedAt":crate::auth_service::iso(now),
         "nextRunAt":if enabled {next} else {None::<String>},"lastRunAt":null,"lastRunStatus":"never","lastRunError":null,"runCount":0});
+    if let Some(mode) = args.get("sendMode") {
+        task["sendMode"] = mode.clone();
+    }
     host.control_state()
         .scheduled_task_upsert(task.clone())
         .await
@@ -1599,12 +1658,15 @@ async fn run_scheduled_task_now<S: McpHost>(
     let mut result = json!({
         "taskId":id,
         "threadId":task["threadId"],
-        "lastRunStatus":task["lastRunStatus"],
+        "lastRunStatus":scheduled_run_status(&task),
         "lastRunError":task["lastRunError"],
         "runCount":task["runCount"],
         "nextRunAt":task["nextRunAt"]
     });
     if let Some(thread_id) = task["threadId"].as_str() {
+        if task["lastRunQueued"] == true {
+            result["lastRunQueued"] = json!(true);
+        }
         // The reference links the task's thread without a title.
         result["link"] = thread_link(&**host, caller, thread_id, "").into();
     }
@@ -1729,6 +1791,34 @@ fn environment_read<S: McpHost>(host: &S) -> Value {
     })
 }
 
+// HostResources.diskLevel applies a 25% recovery margin to each threshold.
+#[cfg(any(test, all(feature = "native", target_os = "linux")))]
+fn disk_pressure(previous: &str, free: u64, total: u64) -> &'static str {
+    let below = |gib: u64, share: f64, recovering: bool| {
+        let limit = ((gib << 30) as f64).min(total as f64 * share);
+        (free as f64) < limit * if recovering { 1.25 } else { 1.0 }
+    };
+    if below(5, 0.05, previous == "severe") {
+        "severe"
+    } else if below(20, 0.15, previous != "none") {
+        "elevated"
+    } else {
+        "none"
+    }
+}
+
+#[test]
+fn disk_pressure_tracks_relative_and_absolute_thresholds() {
+    let gib = 1 << 30;
+    assert_eq!(disk_pressure("none", gib, 16 * gib), "elevated");
+    assert_eq!(disk_pressure("none", 4 * gib, 500 * gib), "severe");
+    assert_eq!(disk_pressure("severe", 6 * gib, 500 * gib), "severe");
+    assert_eq!(disk_pressure("none", 5 * gib, 500 * gib), "elevated");
+    assert_eq!(disk_pressure("none", 20 * gib, 500 * gib), "none");
+    assert_eq!(disk_pressure("elevated", 24 * gib, 500 * gib), "elevated");
+    assert_eq!(disk_pressure("elevated", 25 * gib, 500 * gib), "none");
+}
+
 fn environment_machine() -> Value {
     fn gigabytes(bytes: u64) -> Value {
         let tenths = ((bytes as f64 / 1e9) * 10.0).round();
@@ -1745,7 +1835,7 @@ fn environment_machine() -> Value {
     let cpu_count = 1usize;
 
     #[cfg(all(feature = "native", target_os = "linux"))]
-    let (memory_total_bytes, memory_available_bytes, disk_free_bytes) = {
+    let (memory_total_bytes, memory_available_bytes, disk_free_bytes, disk_level) = {
         let mut total = 0u64;
         let mut available = 0u64;
         if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
@@ -1764,6 +1854,8 @@ fn environment_machine() -> Value {
         let disk_path = std::env::var_os("HOME")
             .and_then(|v| std::ffi::CString::new(v.into_encoded_bytes()).ok())
             .unwrap_or_else(|| std::ffi::CString::new("/").expect("slash has no nul"));
+        static LEVEL: std::sync::Mutex<&str> = std::sync::Mutex::new("none");
+        let mut level = LEVEL.lock().unwrap_or_else(|e| e.into_inner());
         let disk_free = unsafe {
             let mut stat: libc::statvfs = std::mem::zeroed();
             if libc::statvfs(disk_path.as_ptr(), &mut stat) == 0 {
@@ -1772,16 +1864,26 @@ fn environment_machine() -> Value {
                 } else {
                     stat.f_bsize as u64
                 };
-                Some((stat.f_bavail as u64).saturating_mul(block_size))
+                let free = (stat.f_bavail as u64).saturating_mul(block_size);
+                *level = disk_pressure(
+                    *level,
+                    free,
+                    (stat.f_blocks as u64).saturating_mul(block_size),
+                );
+                Some(free)
             } else {
                 None
             }
         };
-        (total, available, disk_free)
+        (total, available, disk_free, *level)
     };
     #[cfg(not(all(feature = "native", target_os = "linux")))]
-    let (memory_total_bytes, memory_available_bytes, disk_free_bytes): (u64, u64, Option<u64>) =
-        (0, 0, None);
+    let (memory_total_bytes, memory_available_bytes, disk_free_bytes, disk_level): (
+        u64,
+        u64,
+        Option<u64>,
+        &str,
+    ) = (0, 0, None, "none");
 
     #[cfg(all(feature = "native", target_os = "linux"))]
     let cpu_used_percent: Value = {
@@ -1832,7 +1934,7 @@ fn environment_machine() -> Value {
             "memory": "none",
             "cpu": "none",
             "io": "none",
-            "disk": "none",
+            "disk": disk_level,
         },
         "cpuCount": cpu_count,
         "cpuUsedPercent": cpu_used_percent,
@@ -2569,13 +2671,12 @@ async fn thread_launch<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value) ->
     // A new worktree of the project, from a base branch, tag or commit, on a
     // branch the launch names or a generated one. An omitted startFromOrigin
     // follows the new-worktree setting, as the composer's does.
-    let worktree = match strategy {
+    let mut worktree = match strategy {
         Some(s) if s["type"] == "worktree" && host.prepares_worktrees() => {
-            let base = s["baseRef"]
-                .as_str()
-                .map(str::trim)
-                .filter(|base| !base.is_empty())
-                .ok_or_else(invalid_arguments)?;
+            let base = arg_str(s, "baseRef")?.map(str::trim);
+            if base == Some("") {
+                return Err(invalid_arguments());
+            }
             let from_origin = match s.get("startFromOrigin").filter(|v| !v.is_null()) {
                 Some(value) => value.as_bool().ok_or_else(invalid_arguments)?,
                 None => host.settings()["newWorktreesStartFromOrigin"]
@@ -2707,7 +2808,10 @@ async fn thread_launch<S: McpHost>(host: &Arc<S>, caller: &Caller, a: &Value) ->
         Some(_) => {}
         None => {
             // Refused before any thread exists (`checkWorktreeBase`).
-            if let Some(worktree) = &worktree {
+            if let Some(worktree) = &mut worktree {
+                if worktree["baseRef"].is_null() {
+                    worktree["baseRef"] = json!(host.default_worktree_base(root.clone()).await);
+                }
                 let title = project["title"].as_str().unwrap_or_default().to_owned();
                 host.check_worktree_base(root.clone(), title, worktree.clone())
                     .await
@@ -3193,6 +3297,7 @@ fn delegated_work_result(
     proj: &Value,
     anchor_run: &Value,
     scoped_to_run: bool,
+    question_runs: Option<&mut std::collections::HashSet<String>>,
     has_pending_continuation: impl FnOnce(&std::collections::HashSet<&str>) -> bool,
 ) -> Option<Value> {
     let all_runs = runs(proj);
@@ -3305,6 +3410,17 @@ fn delegated_work_result(
         })
         .collect();
 
+    if let Some(ids) = question_runs {
+        ids.extend(
+            kept_runs
+                .iter()
+                .filter(|r| {
+                    r["status"] != "queued"
+                        && !TERMINAL.contains(&r["status"].as_str().unwrap_or_default())
+                })
+                .filter_map(|r| r["id"].as_str().map(str::to_owned)),
+        );
+    }
     let held = |r: &&Value| r["status"].as_str() == Some("queued") && r["queueHeld"] == true;
     let active = work_runs.iter().any(|r| {
         let status = r["status"].as_str().unwrap_or("failed");
@@ -3417,6 +3533,40 @@ fn latest_restart_continuation(all_runs: &[Value], anchor: &Value) -> Value {
     current.clone()
 }
 
+// canonicalJsonDigest on an already sorted array of question IDs. The
+// reference folds the two bytes of each JS code unit in little-endian order.
+fn question_digest(ids: &[String]) -> String {
+    let hash = json!(ids)
+        .to_string()
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        });
+    format!("{hash:016x}")
+}
+
+fn blocking_questions(proj: &Value, run_ids: &std::collections::HashSet<String>) -> Vec<String> {
+    let mut ids: Vec<_> = proj["runtimeRequests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|q| {
+            q["kind"] == "user_input"
+                && q["status"] == "pending"
+                && q["responseCapability"]["type"] == "live"
+        })
+        .filter(|q| {
+            proj["nodes"].as_array().into_iter().flatten().any(|n| {
+                n["id"] == q["nodeId"] && n["runId"].as_str().is_some_and(|id| run_ids.contains(id))
+            })
+        })
+        .filter_map(|q| q["id"].as_str().map(str::to_owned))
+        .collect();
+    ids.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    ids
+}
+
 async fn thread_wait<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcome {
     let id = required(a, "threadId")?.to_owned();
     let until_output = arg_bool(a, "untilOutput")? == Some(true);
@@ -3487,37 +3637,53 @@ async fn thread_wait<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcom
                         )
                     });
                 let base_settled = base_terminal && !owes_output && !pending_restart;
+                let mut active = std::collections::HashSet::new();
+                if caller.question_cursor.is_some() && !base_terminal && status != "queued" {
+                    active.insert(run["id"].as_str().unwrap_or_default().to_owned());
+                }
                 let (settled, result_run) = if base_settled && until_delegated {
                     let never_started =
                         run["startedAt"].is_null() && run["ordinal"].as_u64() != Some(1);
                     if run_id.is_some() && never_started {
                         (true, Some(run.clone()))
                     } else {
-                        let rr = delegated_work_result(&proj, &anchor, run_id.is_some(), |ids| {
-                            crate::runtime_recovery::any_run_continuation_pending(
-                                thread, ids, &settings, &now_iso,
-                            )
-                        });
+                        let rr = delegated_work_result(
+                            &proj,
+                            &anchor,
+                            run_id.is_some(),
+                            caller.question_cursor.as_ref().map(|_| &mut active),
+                            |ids| {
+                                crate::runtime_recovery::any_run_continuation_pending(
+                                    thread, ids, &settings, &now_iso,
+                                )
+                            },
+                        );
                         (rr.is_some(), rr)
                     }
                 } else {
                     (base_settled, None)
                 };
-                (run, status, settled, result_run)
+                let questions = caller.question_cursor.as_ref().and_then(|cursor| {
+                    let ids = blocking_questions(&proj, &active);
+                    (question_digest(&ids) != *cursor).then_some(ids)
+                });
+                (run, status, settled, result_run, questions)
             })
         };
-        let Some((run, status, settled, result_run)) = evaluated else {
+        let Some((run, status, settled, result_run, questions)) = evaluated else {
             return Ok(json!({"threadId": id, "runId": null, "status": "idle", "timedOut": false}));
         };
         let now = crate::platform::now_ms();
-        if settled || now >= deadline {
+        if settled || questions.is_some() || now >= deadline {
             let mut answer = json!({
                 "threadId": id,
                 "runId": run["id"],
                 "status": status,
-                "timedOut": !settled,
+                "timedOut": !settled && questions.is_none(),
             });
-            if let Some(rr) = result_run {
+            if let Some(ids) = questions {
+                answer["pendingQuestionRequestIds"] = json!(ids);
+            } else if let Some(rr) = result_run {
                 answer["resultRun"] = json!({
                     "runId": rr["id"],
                     "status": rr["status"],
@@ -3931,8 +4097,11 @@ pub(super) async fn forward<S: McpHost>(
         name,
         request.clone(),
         &caller.request_namespace(),
-        &format!("{runtime}/{interaction}"),
-        sender,
+        super::PeerHeaders {
+            limit: format!("{runtime}/{interaction}"),
+            sender: sender.map(|(id, title)| sender_thread(host.environment_id(), id, title)),
+            question_cursor: None,
+        },
     )
     .await?;
     if !host.thread_groups_enabled() {
@@ -3958,16 +4127,14 @@ pub(super) async fn forward<S: McpHost>(
 }
 
 /// Sends `name` to the linked environment `target` as `namespace` (whose retry keys are scoped
-/// before they leave: two callers here reusing a key never collide there), limited to `limit`
-/// and sent for the thread `sender` (its id and title) when a thread asks.
+/// before they leave: two callers here reusing a key never collide there).
 pub(super) async fn forward_as<S: McpHost>(
     host: &Arc<S>,
     target: &str,
     name: &str,
     args: Value,
     namespace: &str,
-    limit: &str,
-    sender: Option<(&str, &str)>,
+    headers: super::PeerHeaders,
 ) -> Outcome {
     let mut args = args;
     if let Some(key) = args.get("clientRequestId").and_then(Value::as_str) {
@@ -3975,14 +4142,7 @@ pub(super) async fn forward_as<S: McpHost>(
             <sha2::Sha256 as sha2::Digest>::digest(format!("{namespace}\n{key}").as_bytes());
         args["clientRequestId"] = json!(format!("fwd:{}", hex::encode(digest)));
     }
-    let sender = sender.map(|(id, title)| sender_thread(host.environment_id(), id, title));
-    let Some(call) = host.forward_tool(
-        target.to_owned(),
-        name.to_owned(),
-        args,
-        limit.to_owned(),
-        sender,
-    ) else {
+    let Some(call) = host.forward_tool(target.to_owned(), name.to_owned(), args, headers) else {
         return Err(failure(
             "orchestration_error",
             "This environment cannot reach linked environments.",
@@ -4450,6 +4610,7 @@ mod sender_tests {
                             | "hiddenFromThreads"
                             | "hiddenWithoutBackgroundWait"
                             | "hiddenWhileFeedbackOff"
+                            | "hiddenWhileHomeWidgetsOff"
                             | "hiddenWhileThreadGroupsOff",
                     )
                 ),
@@ -4641,6 +4802,7 @@ mod lazy_list_tests {
             plan_only: false,
             thread: None,
             origin: None,
+            question_cursor: None,
             tool_exposure: ToolExposureMode::Full,
         }
     }
@@ -4801,6 +4963,7 @@ mod large_list_check {
             plan_only: false,
             thread: None,
             origin: None,
+            question_cursor: None,
             tool_exposure: ToolExposureMode::Full,
         };
         let before = rss_kb();
@@ -4827,6 +4990,23 @@ mod large_list_check {
     }
 
     #[test]
+    fn peer_question_cursor_tracks_only_active_live_requests() {
+        assert_eq!(question_digest(&[]), "ec35c3659743dc6b");
+        assert_eq!(
+            question_digest(&["a".into(), "🦀".into()]),
+            "66091adad69de927"
+        );
+        let projection = json!({"nodes":[{"id":"n","runId":"active"},{"id":"other","runId":"queued"}],
+            "runtimeRequests":[{"id":"b","nodeId":"n","status":"pending","kind":"user_input","responseCapability":{"type":"live"}},
+             {"id":"a","nodeId":"other","status":"pending","kind":"user_input","responseCapability":{"type":"live"}},
+             {"id":"c","nodeId":"n","status":"resolved","kind":"user_input","responseCapability":{"type":"live"}}]});
+        assert_eq!(
+            blocking_questions(&projection, &["active".to_owned()].into()),
+            vec!["b"]
+        );
+    }
+
+    #[test]
     fn delegated_work_result_ignores_unawaited_command_and_holds_on_awaited_or_subagent() {
         let anchor = json!({
             "id": "run:1",
@@ -4846,7 +5026,7 @@ mod large_list_check {
                 ]
             }]
         });
-        let settled = delegated_work_result(&proj_unawaited, &anchor, true, |_| false);
+        let settled = delegated_work_result(&proj_unawaited, &anchor, true, None, |_| false);
         assert_eq!(
             settled.as_ref().and_then(|r| r["id"].as_str()),
             Some("run:1"),
@@ -4864,7 +5044,7 @@ mod large_list_check {
             }]
         });
         assert!(
-            delegated_work_result(&proj_awaited, &anchor, true, |_| false).is_none(),
+            delegated_work_result(&proj_awaited, &anchor, true, None, |_| false).is_none(),
             "awaited command task must hold completion"
         );
 
@@ -4879,7 +5059,7 @@ mod large_list_check {
             }]
         });
         assert!(
-            delegated_work_result(&proj_subagent, &anchor, true, |_| false).is_none(),
+            delegated_work_result(&proj_subagent, &anchor, true, None, |_| false).is_none(),
             "background subagent task must hold completion"
         );
 
@@ -4902,7 +5082,7 @@ mod large_list_check {
             "subagents": [],
             "providerThreads": []
         });
-        let kept_only = delegated_work_result(&proj_dropped_later, &anchor, true, |ids| {
+        let kept_only = delegated_work_result(&proj_dropped_later, &anchor, true, None, |ids| {
             ids.contains("run:2")
         });
         assert_eq!(

@@ -28,6 +28,7 @@ pub struct AppState {
     /// The event log, store, auth and state documents; AppState dereferences
     /// to it.
     pub control: crate::control_state::ControlState,
+    pub(crate) widget_changes: tokio::sync::watch::Sender<()>,
     pub(crate) scheduled_database: Arc<Mutex<crate::statev2::scheduled_tasks::Database>>,
     pub(crate) config_started_at: String,
     /// What `server.getConfig` looked up on the host (editors, remote open
@@ -98,6 +99,24 @@ pub struct AppState {
     /// Set once the server stops serving its clients: their RPC sockets
     /// close.
     pub(crate) closing: tokio::sync::watch::Sender<bool>,
+}
+impl AppState {
+    pub(crate) async fn widget_operation(
+        &self,
+        operation: &str,
+        args: &serde_json::Value,
+        thread: Option<&str>,
+    ) -> Result<serde_json::Value, serde_json::Value> {
+        let result = self
+            .scheduled_database
+            .lock()
+            .await
+            .widgets(operation, args, thread)?;
+        if operation != "list" && result["applied"] != 0 {
+            self.widget_changes.send_replace(());
+        }
+        Ok(result)
+    }
 }
 impl AppState {
     /// Do not check the provider CLIs (`claude`, `codex`) on PATH, for a
@@ -400,7 +419,7 @@ impl AppState {
         if let Err(error) = control.adopt_continuations().await {
             tracing::warn!(%error, "could not take over restart continuations from the outbox");
         }
-        crate::bitbucket_credential::install(settings.clone());
+        crate::provider_rpc::install_settings(settings.clone());
         let local = Arc::new(crate::workspace::LocalWorkspace::new(
             dir.clone(),
             settings.clone(),
@@ -412,6 +431,7 @@ impl AppState {
         local.share_opencode_servers(provider_status.opencode().clone());
         Ok(Arc::new(Self {
             control,
+            widget_changes: tokio::sync::watch::Sender::new(()),
             scheduled_database,
             config_started_at: auth_service::iso(auth_service::now()),
             config_discovery: Default::default(),
@@ -543,6 +563,40 @@ impl crate::orchestration::CommandHost for AppState {
                 let mut provider = provider;
                 if let Ok(Some((turn, env))) = provider.as_mut() {
                     turn.restart_continuation = run.restart_continuation_of.is_some();
+                    if turn.driver == crate::workspace::provider::CODEX {
+                        // Loading Claude's SDK for discovery sets its version in the
+                        // environment inherited by subsequent Codex app-servers.
+                        if self
+                            .provider_status
+                            .latest_row("claudeAgent")
+                            .is_some_and(|r| r["installed"] == true)
+                            && !env
+                                .iter()
+                                .any(|(name, _)| name == "CLAUDE_AGENT_SDK_VERSION")
+                        {
+                            env.push((
+                                "CLAUDE_AGENT_SDK_VERSION".into(),
+                                crate::provider_status::claude::SDK_VERSION.into(),
+                            ));
+                        }
+                        let row = self.provider_status.latest_row(&turn.instance_id);
+                        if let Some(model) = row
+                            .as_ref()
+                            .and_then(|r| r["models"].as_array())
+                            .and_then(|models| models.iter().find(|m| m["slug"] == turn.model))
+                        {
+                            turn.supports_audio_input = model["supportsAudioInput"] == true;
+                            if turn.reasoning_effort.is_none() {
+                                turn.reasoning_effort = model["capabilities"]["optionDescriptors"]
+                                    .as_array()
+                                    .and_then(|options| {
+                                        options.iter().find(|o| o["id"] == "reasoningEffort")
+                                    })
+                                    .and_then(|o| o["currentValue"].as_str())
+                                    .map(str::to_owned);
+                            }
+                        }
+                    }
                     if turn.driver == crate::workspace::provider::ACP_REGISTRY {
                         let roots = crate::acp_install::Roots {
                             caches: self.paths.caches.clone(),
@@ -748,11 +802,24 @@ impl crate::orchestration::CommandHost for AppState {
                         // it (`withMessageSenderNote`), ahead of its text.
                         let message = {
                             let store = self.store.read().await;
-                            crate::attachment_claims::run_message(&store, &run)
+                            let message = store.run_message(&run);
+                            if provider.driver == crate::workspace::provider::CODEX {
+                                provider.turn_trigger =
+                                    store.codex_turn_trigger(&run, message.as_ref());
+                            }
+                            message
                         };
                         if let Some(message) =
                             message.filter(|message| message["text"] == spec.prompt.as_str())
                         {
+                            if provider.driver == crate::workspace::provider::CODEX {
+                                if let Some(ids) =
+                                    message["delegatedCompletion"]["taskIds"].as_array()
+                                {
+                                    spec.prompt =
+                                        crate::orchestration::delegation::completion_text(ids);
+                                }
+                            }
                             spec.prompt = crate::thread_projection::with_message_sender_note(
                                 &message,
                                 &spec.prompt,
@@ -942,6 +1009,7 @@ impl std::ops::Deref for AppState {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .merge(provider_http::routes())
+        .route("/api/preview/open", post(environment_http::preview_open))
         .route("/api/preview/tunnel", get(crate::preview_tunnel::handler))
         .route("/api/projects", get(projects::snapshot))
         .route("/api/projects/mutate", post(projects::mutate_http))
@@ -1695,6 +1763,8 @@ where
             );
         }
     }
+    #[cfg(target_os = "linux")]
+    let _terminal_browser = crate::terminal_browser::listen(&state).ok();
     let stop_maintenance = tokio_util::sync::CancellationToken::new();
     let maintenance = tokio::spawn(crate::statev2::maintenance::run(
         state.paths.state_dir.clone(),
@@ -1979,6 +2049,20 @@ impl mcp_oauth::McpHost for AppState {
             crate::feedback::submit(&state, &input, caller).await
         })
     }
+    fn home_widget(
+        self: &Arc<Self>,
+        op: String,
+        args: serde_json::Value,
+        thread: Option<String>,
+    ) -> mcp_oauth::HostFuture<Result<serde_json::Value, String>> {
+        let state = self.clone();
+        Box::pin(async move {
+            state
+                .widget_operation(&op, &args, thread.as_deref())
+                .await
+                .map_err(|e| e["message"].as_str().unwrap_or_default().to_owned())
+        })
+    }
     fn workflow_tool(
         self: &Arc<Self>,
         input: serde_json::Value,
@@ -2080,6 +2164,9 @@ impl mcp_oauth::McpHost for AppState {
             async move { crate::delegated_worktree::check_base(&root, &title, &strategy).await },
         )
     }
+    fn default_worktree_base(self: &Arc<Self>, root: String) -> mcp_oauth::HostFuture<String> {
+        Box::pin(async move { crate::delegated_worktree::default_base(&root).await })
+    }
     fn checkout_branch(self: &Arc<Self>, root: String) -> mcp_oauth::HostFuture<Option<String>> {
         Box::pin(async move { crate::local_services::vcs::branch(&root).await })
     }
@@ -2116,10 +2203,11 @@ impl mcp_oauth::McpHost for AppState {
         self: &Arc<Self>,
         input: serde_json::Value,
     ) -> mcp_oauth::HostFuture<Result<serde_json::Value, String>> {
+        let settings = self.settings.clone();
         Box::pin(async move {
             // Agents' MCP calls have their own long budget, and an aborted
             // call stops git, so the clone runs without a deadline.
-            crate::source_control_clone::clone_json(&input, None)
+            crate::source_control_clone::clone_json(&settings, &input, None)
                 .await
                 .map_err(|refusal| match refusal {
                     crate::source_control_clone::CloneRefusal::Defect(defect) => defect,
@@ -2183,8 +2271,7 @@ impl mcp_oauth::McpHost for AppState {
         environment_id: String,
         tool: String,
         arguments: serde_json::Value,
-        limit: String,
-        sender: Option<String>,
+        headers: crate::mcp_oauth::PeerHeaders,
     ) -> Option<mcp_oauth::HostFuture<Result<serde_json::Value, (&'static str, String)>>> {
         let state = self.clone();
         Some(Box::pin(async move {
@@ -2195,8 +2282,7 @@ impl mcp_oauth::McpHost for AppState {
                     &environment_id,
                     &tool,
                     arguments,
-                    &limit,
-                    sender.as_deref(),
+                    &headers,
                 )
                 .await
         }))
@@ -2288,9 +2374,20 @@ impl mcp_oauth::McpHost for AppState {
     ) -> mcp_oauth::HostFuture<Option<crate::provider_rpc::Reply>> {
         let state = self.clone();
         Box::pin(async move {
-            if method == "pullRequests.diff" {
+            if matches!(
+                method.as_str(),
+                "pullRequests.diff" | "pullRequests.linkStack"
+            ) {
                 let cli = state.issues.lock().await.gh.clone();
-                return Some(crate::pull_requests::read(&state, &cli, "diff", &params).await);
+                return Some(
+                    crate::pull_requests::read(
+                        &state,
+                        &cli,
+                        &method["pullRequests.".len()..],
+                        &params,
+                    )
+                    .await,
+                );
             }
             if method == "issues.projectScopes" {
                 return Some(crate::issues::project_scopes(&state).await);
@@ -2453,6 +2550,7 @@ impl mcp_oauth::McpHost for AppState {
         theme_id: Option<String>,
         theme: Option<serde_json::Value>,
         appearance: Option<String>,
+        layout: Option<serde_json::Value>,
     ) -> mcp_oauth::HostFuture<Result<(), mcp_oauth::ThemeRefusal>> {
         let state = self.clone();
         Box::pin(async move {
@@ -2462,6 +2560,7 @@ impl mcp_oauth::McpHost for AppState {
                     theme_id.as_deref(),
                     theme.as_ref(),
                     appearance.as_deref(),
+                    layout.as_ref(),
                     |patch| {
                         state
                             .settings

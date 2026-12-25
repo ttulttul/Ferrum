@@ -743,6 +743,10 @@ def run_phase(name, phase, command, reference_root, directory, plan, *, enable_d
             )
             launcher = opened["agentDevice"]["command"]
             if Path(launcher).exists():
+                for parent in Path(launcher).parents:
+                    assert parent.stat().st_mode & 0o777 == 0o700, parent
+                    if parent.name == "device":
+                        break
                 # parity-env: the agent-device launcher a server wrote, which runs the fake agent-device
                 done = subprocess.run(
                     [launcher, "snapshot", "-i"], capture_output=True, text=True, timeout=60,

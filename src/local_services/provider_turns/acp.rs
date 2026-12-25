@@ -1628,9 +1628,16 @@ fn process_environment(provider: &ProviderTurn) -> Vec<(String, String)> {
 
 /// What a launch is keyed by: a turn launched otherwise needs a new agent.
 fn launch_key(spec: &TurnSpec, provider: &ProviderTurn) -> String {
+    let flavor = Flavor::of(provider);
+    let mut args = flavor.args(provider);
+    // The generated log filename belongs to the process. A new filename on
+    // the next turn must not discard the running Antigravity session.
+    if flavor == Flavor::Antigravity && matches!(&args[..], [.., flag, _] if flag == "--log-file") {
+        args.pop();
+    }
     json!([
         provider.binary_path,
-        Flavor::of(provider).args(provider),
+        args,
         provider.home_path,
         spec.env,
         spec.cwd,
@@ -1815,6 +1822,15 @@ async fn start(
         if agent.system_prompt_append {
             meta = Some(json!({"antigravity": {"systemPrompt": {
                 "append": crate::agent_instructions::pull_request_linking()}}}));
+        }
+        if agent
+            .agent_version
+            .as_deref()
+            .and_then(crate::provider_status::antigravity_text::runtime_version)
+            .is_some_and(|version| version >= (1, 5, 26))
+        {
+            meta.get_or_insert_with(|| json!({}))["antigravity"]["eagerMcpServers"] =
+                json!(["t3-code"]);
         }
         if agent.mcp_http {
             if let Some(server) = &provider.mcp {
@@ -2138,6 +2154,63 @@ struct Pending {
     rpc_id: Value,
     options: Vec<Value>,
     offered: Vec<&'static str>,
+}
+
+/// ACP may split an unnamed Markdown code block or inline span across a tool.
+fn inside_code(text: &str) -> bool {
+    let mut fence = None;
+    let mut ticks = 0;
+    for line in text.lines() {
+        let body = line.trim_start_matches(' ');
+        if line.len() - body.len() <= 3 {
+            if let Some(marker @ (b'~' | b'`')) = body.bytes().next() {
+                let width = body.bytes().take_while(|b| *b == marker).count();
+                let rest = &body[width..];
+                match fence {
+                    Some((ch, min))
+                        if marker == ch
+                            && width >= min
+                            && rest.trim_matches([' ', '\t']).is_empty() =>
+                    {
+                        fence = None;
+                        continue;
+                    }
+                    None if width >= 3 && (marker == b'~' || !rest.contains('`')) => {
+                        fence = Some((marker, width));
+                        ticks = 0;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if fence.is_some() {
+            continue;
+        }
+        if line.trim().is_empty() {
+            ticks = 0;
+            continue;
+        }
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' && ticks == 0 {
+                chars.next();
+            }
+            if ch != '`' {
+                continue;
+            }
+            let mut width = 1;
+            while chars.next_if_eq(&'`').is_some() {
+                width += 1;
+            }
+            if ticks == 0 {
+                ticks = width;
+            } else if ticks == width {
+                ticks = 0;
+            }
+        }
+    }
+    fence.is_some() || ticks != 0
 }
 
 /// First-person progress notes such as "Let me check" or "I'm running"
@@ -3329,14 +3402,13 @@ impl<'a> Turn<'a> {
         };
         let id = id.to_owned();
         let first = !self.tools.contains_key(&id);
-        // A new tool call closes only the text that names no message
-        // (`closeTextStreamsForNewTool`); a named message stays open across it.
+        // Only an unnamed stream in the middle of code spans a tool call.
         if first {
-            for stream in STREAMS {
+            for stream in ["assistant", "reasoning"] {
                 if self
                     .segments
                     .get(stream)
-                    .is_some_and(|s| s.source.is_none())
+                    .is_some_and(|s| s.source.is_some() || !inside_code(&s.text))
                 {
                     self.close_stream(stream);
                 }
@@ -3441,6 +3513,7 @@ impl<'a> Turn<'a> {
             "execute" => {
                 item.kind = "command_execution".into();
                 item.title = Some("Ran command".into());
+                item = item.command_description(tool.raw_input["description"].as_str());
                 item.fields
                     .insert("input".into(), json!(command.clone().unwrap_or_default()));
                 if let Some(output) = output.filter(|text| !text.is_empty()) {
@@ -3457,14 +3530,13 @@ impl<'a> Turn<'a> {
             "edit" | "delete" | "move" => {
                 item.kind = "file_change".into();
                 item.title = Some("Changed files".into());
-                let path = tool_path(tool);
-                item.fields.insert(
-                    "fileName".into(),
-                    json!(path
-                        .clone()
-                        .or_else(|| tool.title.clone())
-                        .unwrap_or_else(|| "File change".into())),
-                );
+                let name = tool_path(tool)
+                    .or_else(|| tool.title.clone())
+                    .unwrap_or_else(|| "File change".into());
+                if let Some(operation) = file_operation(tool, kind, &name) {
+                    item = item.with("operation", operation);
+                }
+                item.fields.insert("fileName".into(), json!(name));
                 if let Some(diff) = unified_diff(tool) {
                     item.fields.insert("diffStr".into(), json!(diff));
                 }
@@ -4040,6 +4112,37 @@ fn tool_command(tool: &Tool) -> Option<String> {
         })
 }
 
+fn file_operation<'a>(tool: &Tool, kind: &'a str, name: &str) -> Option<&'a str> {
+    if !tool.changed_paths.only_target(name) {
+        return None;
+    }
+    let mut diffs = tool
+        .content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["type"] == "diff");
+    let first = diffs.next();
+    if diffs.next().is_some() {
+        return None;
+    }
+    if kind != "edit" {
+        return Some(kind);
+    }
+    let diff = first?;
+    if diff["path"].as_str()?.trim() != name
+        || !diff["newText"].is_string()
+        || !diff["patch"].is_null()
+    {
+        return None;
+    }
+    Some(if diff["oldText"].is_null() {
+        "create"
+    } else {
+        "edit"
+    })
+}
+
 fn tool_path(tool: &Tool) -> Option<String> {
     for source in [&tool.raw_input, &tool.raw_output] {
         for key in ["path", "filePath", "file_path"] {
@@ -4281,6 +4384,31 @@ fn unified_diff(tool: &Tool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unnamed_text_only_continues_across_tools_inside_code() {
+        assert!(inside_code("  ~~~rust\nfn f() {}\n~~"));
+        assert!(!inside_code("```rust\na\n````"));
+        assert!(inside_code("a `` b `"));
+        assert!(!inside_code("a `` b ` c ``"));
+        assert!(!inside_code("a ` b\n\nplain"));
+        assert!(!inside_code(r"escaped \`"));
+    }
+
+    #[test]
+    fn operations_require_a_single_target_and_distinguish_empty_files() {
+        let mut tool = Tool {
+            content: json!([{"type":"diff","path":"a","newText":"x"}]),
+            ..Default::default()
+        };
+        tool.changed_paths.observe_content(&tool.content[0]);
+        assert_eq!(file_operation(&tool, "edit", "a"), Some("create"));
+        tool.content[0]["oldText"] = json!("");
+        assert_eq!(file_operation(&tool, "edit", "a"), Some("edit"));
+        tool.changed_paths
+            .observe_content(&json!({"type":"diff","path":"b"}));
+        assert_eq!(file_operation(&tool, "edit", "a"), None);
+    }
 
     #[test]
     fn a_permission_names_its_command_from_the_request_or_its_call() {

@@ -301,6 +301,7 @@ enum Source {
     Flag(&'static str),
     /// `search_text` for a message.
     SearchText,
+    CjkBigrams,
     /// `inline_work_output` for a turn item.
     InlineWorkOutput,
 }
@@ -452,6 +453,7 @@ const TABLES: &[Table] = &[
             ("created_at", Field("createdAt")),
             ("updated_at", Field("updatedAt")),
             ("search_text", SearchText),
+            ("cjk_bigrams", CjkBigrams),
         ],
     },
     Table {
@@ -681,6 +683,12 @@ fn value_of(
         SearchText => record["text"]
             .as_str()
             .and_then(search_text)
+            .map_or(Sql::Null, Sql::Text),
+        CjkBigrams if record["streaming"] == true => Sql::Null,
+        CjkBigrams => record["text"]
+            .as_str()
+            .filter(|s| !s.is_ascii())
+            .and_then(|s| crate::thread_search::cjk_pairs(search_text(s).as_deref().unwrap_or(s)))
             .map_or(Sql::Null, Sql::Text),
         InlineWorkOutput => {
             Sql::Integer(crate::deferred_work::inline_work_output(record, payload) as i64)
@@ -1059,7 +1067,7 @@ mod tests {
             "providerThreadId": null, "providerTurnId": null, "parentItemId": null, "ordinal": 1000001,
             "type": "user_message", "status": "completed", "updatedAt": "x"}]);
         first["messages"] = json!([{"id": "m", "threadId": "thread:w", "runId": "run:1", "nodeId": null,
-            "role": "user", "streaming": false, "createdAt": "x", "updatedAt": "x", "text": "see [a\\_b](file:///a_b)"}]);
+            "role": "user", "streaming": false, "createdAt": "x", "updatedAt": "x", "text": "東京駅 東京 한글 see [a\\_b](file:///a_b)"}]);
         let event = StoredEvent {
             sequence: 7,
             aggregate: "thread",
@@ -1094,7 +1102,18 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(search.as_deref(), Some("see [a_b](file:///a_b)"));
+        assert_eq!(
+            search.as_deref(),
+            Some("東京駅 東京 한글 see [a_b](file:///a_b)")
+        );
+        let pairs: String = conn
+            .query_row(
+                "SELECT cjk_bigrams FROM orchestration_v2_projection_messages",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pairs, "東京 京駅 한글");
         let ordinal: i64 = conn
             .query_row(
                 "SELECT ordinal FROM orchestration_v2_turn_item_positions",

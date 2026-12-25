@@ -352,8 +352,7 @@ impl crate::mcp_oauth::McpHost for ControlPlane {
         environment_id: String,
         tool: String,
         arguments: Value,
-        limit: String,
-        sender: Option<String>,
+        headers: crate::mcp_oauth::PeerHeaders,
     ) -> Option<crate::mcp_oauth::HostFuture<Result<Value, (&'static str, String)>>> {
         let plane = self.clone();
         Some(Box::pin(async move {
@@ -364,8 +363,7 @@ impl crate::mcp_oauth::McpHost for ControlPlane {
                     &environment_id,
                     &tool,
                     arguments,
-                    &limit,
-                    sender.as_deref(),
+                    &headers,
                 )
                 .await
         }))
@@ -925,6 +923,11 @@ impl ControlPlane {
         match provider {
             Some((mut provider, env)) => {
                 provider.restart_continuation = run.restart_continuation_of.is_some();
+                if provider.driver == crate::workspace::provider::CODEX {
+                    let store = self.store.read().await;
+                    provider.turn_trigger =
+                        store.codex_turn_trigger(run, store.run_message(run).as_ref());
+                }
                 spec.provider = Some(provider);
                 spec.env = env;
             }
@@ -1503,6 +1506,30 @@ impl ControlPlane {
     /// The methods this host answers itself.
     fn host_call(&self, method: &str, params: &Value, references: bool) -> Option<Call> {
         Some(match method {
+            // Only a native MCP host can create widgets. The embedded host
+            // has an empty collection, so edits match no elements.
+            "homeWidgets.subscribe" => Call::Stream(vec![json!([{"widgets":[]}])]),
+            "homeWidgets.applyEdits" => Call::result(Ok(json!({"applied":0}))),
+            "homeWidgets.delete" => {
+                let id = params["id"].as_str().unwrap_or_default().trim();
+                Call::result(Err(json!({"_tag":"HomeWidgetError","widgetId":id,
+                    "message":format!("No Home Screen widget has id {id}.")})))
+            }
+            // Never persist pasted plaintext in a control-plane document or
+            // return a path on the host that the workspace cannot access.
+            "secrets.storePasted" => Call::result(Err(crate::secret_requests::error_json(
+                crate::secret_requests::Failure::StoreFailed,
+                None,
+                None,
+            ))),
+            // No forge credentials or issue trackers are registered on this host.
+            "sourceControl.publishHost" => Call::result(Ok(json!({"host":null}))),
+            "issues.summaries" => Call::result(Err(
+                json!({"_tag":"IssueUnavailableError","reason":"tracker-unsupported"}),
+            )),
+            "pullRequests.artifacts" => Call::result(Err(
+                json!({"_tag":"PullRequestUnavailableError","reason":"provider-unsupported"}),
+            )),
             "server.probe" => Call::Done(Reply::Success(
                 json!({"serverTime": auth_service::iso(auth_service::now())}),
             )),
@@ -1826,6 +1853,7 @@ impl ControlPlane {
             "environment": self.descriptor(),
             "auth": self.auth.descriptor(),
             "cwd": WORKSPACE_ROOT,
+            "homeDirectory": "/home/t3",
             "hostname": self.config.label,
             "keybindingsConfigPath": keybindings_path,
             "keybindings": keybindings,
@@ -1849,6 +1877,7 @@ impl ControlPlane {
             "threadFindServerSkills",
             "secretProviderSettings",
             "secretReferences",
+            "pastedSecretFiles",
             "secretRequestReferences",
         ] {
             config[key] = true.into();
@@ -2199,6 +2228,13 @@ mod tests {
             runtime: runtime.clone(),
             workspace: RemoteWorkspace::default(),
         }
+    }
+
+    #[test]
+    fn workspace_config_names_the_home_containing_its_state() {
+        let config = plane().config_snapshot(&Value::Null, false).unwrap();
+        assert_eq!(config["homeDirectory"], "/home/t3");
+        assert!(STATE_DIR.starts_with(config["homeDirectory"].as_str().unwrap()));
     }
 
     #[test]
@@ -4552,7 +4588,10 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
         let run = &ended["runs"][0];
         let run_id = run["id"].as_str().unwrap();
         assert_eq!(run["status"], "failed");
-        assert_eq!(run["rootNodeId"], format!("node:run:{}:root", uri(run_id)));
+        assert_eq!(
+            run["rootNodeId"],
+            crate::provider_projection::attempt_ids(run_id, 1).1
+        );
         assert_eq!(
             ended["thread"]["activeProviderThreadId"],
             run["providerThreadId"]
@@ -4701,7 +4740,10 @@ xjwIHRE7S5fx9m9ZBJY9QKqAVZwYEwuHZpcikkHGCc4GH6/rRFHJN7BQ
         let ended = &reply[0]["exit"]["value"];
         let run = &ended["runs"][0];
         let thread_id = run["providerThreadId"].as_str().unwrap();
-        assert!(thread_id.starts_with("provider-thread:provider:codex:native-thread:pending"));
+        assert_eq!(
+            thread_id,
+            crate::provider_projection::pending_thread_id("codex", run["id"].as_str().unwrap())
+        );
         let thread = &ended["providerThreads"][0];
         assert_eq!(thread["id"], thread_id);
         assert_eq!(thread["status"], "not_loaded");

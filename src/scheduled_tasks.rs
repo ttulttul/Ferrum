@@ -474,6 +474,22 @@ async fn dispatch_claimed(state: Arc<AppState>, task: Value, started_ms: i64) ->
         Ok((thread_id, message_id)) => ("succeeded", None, Some(thread_id), Some(message_id)),
         Err(error) => ("failed", Some(error), None, None),
     };
+    let queued =
+        if let Some((thread_id, message_id)) = thread_id.as_deref().zip(message_id.as_deref()) {
+            state
+                .store
+                .read()
+                .await
+                .threads
+                .get(thread_id)
+                .is_some_and(|thread| {
+                    thread.runs.iter().any(|run| {
+                        run.status == "queued" && run.user_message_id.as_deref() == Some(message_id)
+                    })
+                })
+        } else {
+            false
+        };
     let recorded = {
         let mut database = state.scheduled_database.lock().await;
         let result = database.complete(
@@ -484,6 +500,7 @@ async fn dispatch_claimed(state: Arc<AppState>, task: Value, started_ms: i64) ->
             error.as_deref(),
             next.as_deref(),
             thread_id.as_deref().zip(message_id.as_deref()),
+            queued,
         );
         if let Err(error) = &result {
             tracing::warn!(%error, task_id = %id, "could not record scheduled task run");
@@ -677,6 +694,36 @@ async fn dispatch_to_thread(
     } else if thread_mode == "fresh_session" {
         dispatch["freshContext"] = Value::Bool(true);
     }
+    if active
+        && thread_mode == "continue"
+        && task["sendMode"] == "auto"
+        && !task["prompt"]
+            .as_str()
+            .unwrap_or_default()
+            .trim_start()
+            .starts_with('/')
+    {
+        let running = state
+            .store
+            .read()
+            .await
+            .threads
+            .get(&thread_id)
+            .and_then(|thread| {
+                thread
+                    .runs
+                    .iter()
+                    .find(|run| run.status == "running")
+                    .map(|run| run.wire_id())
+            });
+        if let Some(target) = running {
+            let mut steer = dispatch.clone();
+            steer["dispatchMode"] = json!({"type":"steer_active","targetRunId":target});
+            if orchestration::can_steer(&state, &thread_id, &steer).await {
+                dispatch = steer;
+            }
+        }
+    }
     orchestration::dispatch_orchestration_command(state, dispatch)
         .await
         .map_err(|error| dispatch_error(&error))?;
@@ -690,6 +737,7 @@ async fn record_provider_outcome(
     thread_id: String,
     message_id: String,
 ) {
+    let mut last_queued = None;
     for _ in 0..(24 * 60 * 60 * 20) {
         if state.stopping.load(std::sync::atomic::Ordering::SeqCst) {
             return;
@@ -717,6 +765,16 @@ async fn record_provider_outcome(
             tokio::time::sleep(RUN_OUTCOME_POLL).await;
             continue;
         };
+        let queued = status == "queued";
+        if last_queued != Some(queued) {
+            let mut database = state.scheduled_database.lock().await;
+            if let Ok(changed) = database.mark_queued(&task_id, &message_id, queued) {
+                last_queued = Some(queued);
+                if changed {
+                    let _ = state.scheduled_task_events.send(());
+                }
+            }
+        }
         if !matches!(
             status.as_str(),
             "completed" | "failed" | "cancelled" | "interrupted" | "rolled_back"

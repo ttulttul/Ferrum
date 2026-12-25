@@ -90,6 +90,7 @@ pub(crate) mod thread_handoff;
 mod thread_history;
 mod thread_launch;
 mod thread_projection;
+mod thread_wire;
 mod title_generation;
 mod tool_output_images;
 mod turn;
@@ -142,6 +143,8 @@ pub mod server_runtime;
 mod static_http;
 #[cfg(feature = "native")]
 mod storage_cleanup;
+#[cfg(feature = "native")]
+pub mod terminal_browser;
 #[cfg(feature = "native")]
 mod thread_search;
 #[cfg(feature = "native")]

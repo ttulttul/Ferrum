@@ -157,8 +157,14 @@ fn link_principal() -> Session {
 }
 
 /// One server-sent event per stream item.
-fn event(item: &Value) -> Bytes {
-    Bytes::from(format!("data: {item}\n\n"))
+fn event(item: &Value, retained: Option<&str>) -> Bytes {
+    let data = item.to_string();
+    if item["kind"] == "snapshot"
+        && retained.is_some_and(|hash| hash == crate::peer_thread_relay::snapshot_hash(&data))
+    {
+        return Bytes::from_static(b"data: {\"kind\":\"synchronized\"}\n\n");
+    }
+    Bytes::from(format!("data: {data}\n\n"))
 }
 
 /// `GET /api/links/thread/stream`: the owner's thread subscription with a bounded snapshot, the
@@ -173,7 +179,15 @@ async fn stream(
         Err(response) => return response,
     };
     let principal = link_principal();
-    let input = json!({"threadId": admitted.thread_id, "acceptBoundedSnapshot": true});
+    let mut input = json!({"threadId": admitted.thread_id, "acceptBoundedSnapshot": true});
+    for &(field, query) in crate::peer_thread_relay::STREAM_OPTIONS
+        .iter()
+        .chain(&[("acceptCompactIds", "compactIds")])
+    {
+        if params.get(query).is_some_and(|value| value == "1") {
+            input[field] = json!(true);
+        }
+    }
     let opened = match Subscription::open(
         &state.control,
         &principal,
@@ -197,7 +211,7 @@ async fn stream(
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(event)
+                .map(|item| event(item, params.get("ifSnapshotMatches").map(String::as_str)))
                 .collect::<Vec<_>>()
         };
         for batch in &opened.first {

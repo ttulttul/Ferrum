@@ -750,7 +750,7 @@ mod tests {
     async fn setup() -> (tempfile::TempDir, Arc<AppState>) {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::new(dir.path(), Vec::new()).await.unwrap();
-        // Linked environments are enabled by default in v0.1.16 unless restricted by managed policy.
+        // Linked environments are enabled by default unless restricted by managed policy.
         let _ = state.settings.update(&json!({ "patch": {} }), false);
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -780,6 +780,7 @@ mod tests {
             plan_only: false,
             thread: None,
             origin: None,
+            question_cursor: None,
             tool_exposure: super::ToolExposureMode::Full,
         }
     }
@@ -811,6 +812,7 @@ mod tests {
                 model_options: json!([]),
             }),
             origin: None,
+            question_cursor: None,
             tool_exposure: super::ToolExposureMode::Full,
         }
     }
@@ -984,6 +986,7 @@ mod tests {
             plan_only: false,
             thread: None,
             origin: None,
+            question_cursor: None,
             tool_exposure: super::ToolExposureMode::Full,
         };
         let denied = call(&state, &non_linked, "t3_thread_import", &payload).await;

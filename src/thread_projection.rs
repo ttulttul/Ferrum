@@ -459,7 +459,7 @@ impl Thread {
                     "status": status,
                     "queuePosition": null,
                     "requestedAt": iso(requested_at),
-                    "startedAt": if waiting || self.cancelled_before_start(run) {
+                    "startedAt": if waiting || self.cancelled_before_start(run) || self.failed_before_turn(run.id) {
                         Value::Null
                     } else {
                         iso(run.started_at).into()
@@ -872,7 +872,7 @@ impl Thread {
                 {
                     // On its first attempt's, after a steering restart.
                     let root = if started.steering_restarts > 0 {
-                        crate::provider_projection::attempt_ids(&started.wire_id(), 1).1
+                        self.saved_or_new_attempt_ids(&started.wire_id(), 1).1
                     } else {
                         ids.root_node
                     };
@@ -1576,19 +1576,37 @@ impl Thread {
             .max();
         // Only the newest window of the timeline, with a cursor to the turns before it, as the
         // reference's getThreadSnapshotWindow and buildBoundedThreadProjection give it.
-        let (bounded, history_cursor, has_more_history) = if windowed {
-            crate::thread_history::bounded_snapshot_of_window(&projection, sequence)
+        let defer = options["acceptDeferredWork"] == true;
+        let (bounded, history_cursor, has_more_history, gap) = if options["acceptHistoryGap"]
+            == true
+        {
+            if windowed {
+                crate::thread_history::snapshot_with_gap(&projection, true, sequence, &[], defer)
+            } else {
+                self.with_stored_turn_items(|items| {
+                    crate::thread_history::snapshot_with_gap(
+                        &projection,
+                        false,
+                        sequence,
+                        items,
+                        defer,
+                    )
+                })
+            }
         } else {
-            self.with_stored_turn_items(|items| {
-                crate::thread_history::bounded_snapshot(
-                    &projection,
-                    sequence,
-                    items,
-                    options["acceptDeferredWork"] == true,
-                )
-            })
+            let (bounded, cursor, more) = if windowed {
+                crate::thread_history::bounded_snapshot_of_window(&projection, sequence)
+            } else {
+                self.with_stored_turn_items(|items| {
+                    crate::thread_history::bounded_snapshot(&projection, sequence, items, defer)
+                })
+            };
+            (bounded, cursor, more, None)
         };
         projection = bounded;
+        if options["acceptCompactItemBodies"] == true {
+            crate::thread_wire::compact_projection(&mut projection);
+        }
         if options["acceptDedupedBodies"] == true {
             dedupe_bodies(&mut projection);
         }
@@ -1607,6 +1625,9 @@ impl Thread {
         // The reference's field order (ThreadStream.boundedSnapshotResponseFields).
         let mut item = json!({"kind":"snapshot","snapshotSequence":sequence,"projection":projection,
             "historyCursor":history_cursor,"hasMoreHistory":has_more_history,"latestLocalTurnOrdinal":latest_local_turn_ordinal});
+        if let Some(cursor) = gap {
+            item["historyGapCursor"] = json!(cursor);
+        }
         if omitted {
             item["turnItemsOmitLocalVisible"] = json!(true);
         }
@@ -1889,6 +1910,10 @@ pub(crate) fn wire_window_of(
         items.extend(records.cards.iter().map(crate::wire_items::wire_item));
     }
     projection[crate::thread_history::KEPT_FIELD] = records.kept.to_value();
+    if let Some((prompt, earlier)) = records.prompt {
+        projection[crate::thread_history::KEPT_FIELD]["prompt"] =
+            json!({"item":crate::wire_items::wire_item(&prompt),"earlier":earlier});
+    }
     projection
 }
 
@@ -1920,6 +1945,14 @@ fn stored_projection_owned(
     projection["thread"] = thread;
     sort_messages_by_turn_item_order(&mut projection, message_ordinals);
     if wire {
+        // The session schema supplies an empty list when compact storage omits it.
+        if let Some(sessions) = projection["providerSessions"].as_array_mut() {
+            for session in sessions.iter_mut().filter_map(Value::as_object_mut) {
+                session
+                    .entry("extensionStatuses")
+                    .or_insert_with(|| json!([]));
+            }
+        }
         // As the reference's snapshot window reads them: without a rolled
         // back run's items or input still waiting in the queue. (Only when
         // serving: the full projection is what the database holds.)
@@ -2394,7 +2427,7 @@ fn stored_provider(
             id,
         });
     }
-    // `provider-thread:provider:<driver>:native-thread:pending:<run id>`.
+    // Older ids embed the opening run. Compact ids use the persisted ordinal.
     let first_run = record["id"]
         .as_str()
         .and_then(|id| id.split_once(":native-thread:"))
@@ -2403,7 +2436,16 @@ fn stored_provider(
                 .decode_utf8_lossy()
                 .into_owned()
         })
-        .and_then(|rest| rest.strip_prefix("pending:").map(str::to_owned));
+        .and_then(|rest| rest.strip_prefix("pending:").map(str::to_owned))
+        .or_else(|| {
+            let ordinal = record["firstRunOrdinal"].as_u64()?;
+            projection["runs"]
+                .as_array()?
+                .iter()
+                .find(|run| run["ordinal"] == ordinal)?["id"]
+                .as_str()
+                .map(str::to_owned)
+        });
     let turns = projection["providerTurns"]
         .as_array()
         .into_iter()
@@ -2486,6 +2528,7 @@ fn stored_provider(
                 })
                 .flatten(),
             driver,
+            stored_id: record["id"].as_str().map(str::to_owned),
             first_run: crate::Run::uuid_for(&first_run),
             created_at: iso_millis(&record["createdAt"]),
             updated_at: iso_millis(&record["updatedAt"]),
@@ -2611,6 +2654,19 @@ mod stored_tests {
                 "updatedAt": "2026-01-01T00:00:05.000Z"}],
             "checkpoints": [], "checkpointScopes": [], "turnItems": []
         });
+        assert_eq!(
+            wire_projection("t", &projection)["providerSessions"][0]["extensionStatuses"],
+            json!([])
+        );
+        let mut compact = projection.clone();
+        let saved = "provider-thread:WhVBxFxPhFGF0RT1qjsZtU";
+        compact["runs"][0]["ordinal"] = json!(1);
+        compact["thread"]["activeProviderThreadId"] = json!(saved);
+        compact["providerThreads"][0]["id"] = json!(saved);
+        compact["providerTurns"][0]["providerThreadId"] = json!(saved);
+        let resumed = Thread::from_stored(compact, Some("/work"));
+        assert_eq!(resumed.provider_thread_id().as_deref(), Some(saved));
+        assert_eq!(resumed.provider.prior_turns, Some((1, 1)));
         let thread = Thread::from_stored(projection, Some("/work"));
         assert_eq!(thread.runs.len(), 1);
         assert_eq!(thread.runs[0].wire_id(), "run:thread:t:ordinal:1");

@@ -49,6 +49,7 @@ LISTED_TO = {
     "hiddenWithoutBackgroundWait": "threads that can wait",
     "hiddenFromThreads": "outside clients only",
     "hiddenWithoutForge": "a forge connected",
+    "hiddenWhileHomeWidgetsOff": "home_widgets flag on",
     "hiddenWhileFeedbackOff": "feedback on",
 }
 

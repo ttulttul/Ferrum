@@ -1,5 +1,6 @@
 //! The scheduled_tasks table in the pinned reference database. Run bookkeeping
 //! and webhook credentials share the task row. Only public task fields leave the server.
+mod widgets;
 use crate::asset_grant::encode_component;
 use rusqlite::{params, Connection, Row, TransactionBehavior};
 use serde_json::{json, Value};
@@ -91,6 +92,13 @@ impl Database {
             "lastRunAt":text("last_run_at")?, "lastRunStatus":text("last_run_status")?, "lastRunError":text("last_run_error")?,
             "runCount":row.get::<_,i64>("run_count")?
         });
+        task["sendMode"] = json!(text("send_mode")?);
+        if text("pending_outcome_message_id")?.is_some() {
+            task["lastRunInProgress"] = json!(true);
+        }
+        if row.get::<_, bool>("last_run_queued")? {
+            task["lastRunQueued"] = json!(true);
+        }
         if let Some(gate_script) = text("gate_script")? {
             task["gateScript"] = json!(gate_script);
         }
@@ -123,7 +131,7 @@ impl Database {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
             "UPDATE scheduled_tasks
-             SET last_run_at=?2,last_run_status='running',last_run_error=NULL,
+             SET last_run_at=?2,last_run_status='running',last_run_error=NULL,last_run_queued=0,
                  pending_outcome_thread_id=NULL,pending_outcome_message_id=NULL,updated_at=?2
              WHERE task_id=?1 AND enabled=1 AND next_run_at IS NOT NULL
                AND next_run_at <= ?2 AND last_run_status <> 'running'",
@@ -151,7 +159,7 @@ impl Database {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
             "UPDATE scheduled_tasks
-             SET last_run_at=?2,last_run_status='running',last_run_error=NULL,
+             SET last_run_at=?2,last_run_status='running',last_run_error=NULL,last_run_queued=0,
                  pending_outcome_thread_id=NULL,pending_outcome_message_id=NULL,updated_at=?2
              WHERE task_id=?1 AND enabled=1 AND updated_at=?3 AND next_run_at IS NOT NULL
                AND next_run_at <= ?2 AND last_run_status <> 'running'",
@@ -205,7 +213,7 @@ impl Database {
     ) -> anyhow::Result<bool> {
         let changed = self.conn.execute(
             "UPDATE scheduled_tasks
-             SET updated_at=?4,next_run_at=?5,last_run_status='failed',last_run_error=?6
+             SET updated_at=?4,next_run_at=?5,last_run_status='failed',last_run_queued=0,last_run_error=?6
              WHERE task_id=?1 AND enabled=1 AND updated_at=?2
                AND next_run_at=?3 AND last_run_status <> 'running'",
             params![
@@ -228,7 +236,7 @@ impl Database {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
             "UPDATE scheduled_tasks
-             SET last_run_at=?2,last_run_status='running',last_run_error=NULL,
+             SET last_run_at=?2,last_run_status='running',last_run_error=NULL,last_run_queued=0,
                  pending_outcome_thread_id=NULL,pending_outcome_message_id=NULL,updated_at=?2
              WHERE task_id=?1 AND last_run_status <> 'running'",
             params![id, now],
@@ -253,12 +261,13 @@ impl Database {
         error: Option<&str>,
         next_run_at: Option<&str>,
         pending_outcome: Option<(&str, &str)>,
+        queued: bool,
     ) -> anyhow::Result<bool> {
         let (pending_thread, pending_message) = pending_outcome.unzip();
         let changed = self.conn.execute(
             "UPDATE scheduled_tasks
              SET updated_at=?3,next_run_at=?4,last_run_status=?5,last_run_error=?6,
-                 pending_outcome_thread_id=?7,pending_outcome_message_id=?8,
+                 pending_outcome_thread_id=?7,pending_outcome_message_id=?8,last_run_queued=?9,
                  run_count=run_count+1
              WHERE task_id=?1 AND last_run_status='running' AND last_run_at=?2",
             params![
@@ -270,15 +279,29 @@ impl Database {
                 error,
                 pending_thread,
                 pending_message,
+                queued,
             ],
         )?;
         Ok(changed != 0)
     }
 
+    pub fn mark_queued(
+        &mut self,
+        id: &str,
+        message_id: &str,
+        queued: bool,
+    ) -> anyhow::Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE scheduled_tasks SET last_run_queued=?3
+            WHERE task_id=?1 AND pending_outcome_message_id=?2 AND last_run_queued<>?3",
+            params![id, message_id, queued],
+        )? != 0)
+    }
+
     pub fn clear_pending_outcome(&mut self, id: &str, message_id: &str) -> anyhow::Result<()> {
         self.conn.execute(
             "UPDATE scheduled_tasks
-             SET pending_outcome_thread_id=NULL, pending_outcome_message_id=NULL
+             SET last_run_queued=0,pending_outcome_thread_id=NULL, pending_outcome_message_id=NULL
              WHERE task_id=?1 AND pending_outcome_message_id=?2",
             params![id, message_id],
         )?;
@@ -392,8 +415,8 @@ fn write(conn: &Connection, task: &Value) -> rusqlite::Result<()> {
     conn.execute("INSERT INTO scheduled_tasks (
         task_id,title,prompt,enabled,schedule_json,project_id,thread_id,thread_mode,
         workspace_strategy_json,model_selection_json,runtime_mode,interaction_mode,created_by,creation_source,
-        created_at,updated_at,next_run_at,last_run_at,last_run_status,last_run_error,run_count,gate_script,webhook_token,webhook_secret)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
+        created_at,updated_at,next_run_at,last_run_at,last_run_status,last_run_error,run_count,gate_script,webhook_token,webhook_secret,send_mode,last_run_queued)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)
         ON CONFLICT(task_id) DO UPDATE SET
         title=excluded.title, prompt=excluded.prompt, enabled=excluded.enabled, schedule_json=excluded.schedule_json,
         project_id=excluded.project_id, thread_id=excluded.thread_id, thread_mode=excluded.thread_mode,
@@ -401,12 +424,12 @@ fn write(conn: &Connection, task: &Value) -> rusqlite::Result<()> {
         runtime_mode=excluded.runtime_mode, interaction_mode=excluded.interaction_mode, creation_source=excluded.creation_source,
         updated_at=excluded.updated_at, next_run_at=excluded.next_run_at, last_run_at=excluded.last_run_at,
         last_run_status=excluded.last_run_status,last_run_error=excluded.last_run_error,run_count=excluded.run_count,
-        gate_script=excluded.gate_script,webhook_token=excluded.webhook_token,webhook_secret=excluded.webhook_secret",
+        send_mode=COALESCE(?27,scheduled_tasks.send_mode),gate_script=excluded.gate_script,webhook_token=excluded.webhook_token,webhook_secret=excluded.webhook_secret",
         params![text("id"),text("title"),text("prompt"),task["enabled"].as_bool(),task["schedule"].to_string(),
             text("projectId"),text("threadId"),mode,task["workspaceStrategy"].to_string(),task["modelSelection"].to_string(),
             text("runtimeMode"),text("interactionMode"),text("createdBy"),text("creationSource"),text("createdAt"),text("updatedAt"),
             text("nextRunAt"),text("lastRunAt"),text("lastRunStatus"),text("lastRunError"),task["runCount"].as_i64(),
-            text("gateScript"),text("_webhookToken"),text("_webhookSecret")])?;
+            text("gateScript"),text("_webhookToken"),text("_webhookSecret"),text("sendMode").unwrap_or("queue"),task["lastRunQueued"]==true,text("sendMode")])?;
     Ok(())
 }
 
@@ -415,7 +438,7 @@ mod tests {
     use super::*;
 
     fn task(id: &str, created: &str) -> Value {
-        json!({"id":id,"title":id,"prompt":"fixture","enabled":false,"schedule":{"type":"interval","everyMs":60000},
+        json!({"sendMode":"queue","id":id,"title":id,"prompt":"fixture","enabled":false,"schedule":{"type":"interval","everyMs":60000},
                "projectId":"p","threadId":null,"threadMode":"fresh_session","workspaceStrategy":{"type":"root"},
                "modelSelection":{"instanceId":"codex","model":"fixture"},"runtimeMode":"auto","interactionMode":"default",
                "createdBy":"user","creationSource":"web","createdAt":created,"updatedAt":created,
@@ -432,6 +455,7 @@ mod tests {
         write(&conn, &original).unwrap();
         let mut legacy = task("c", newer);
         legacy.as_object_mut().unwrap().remove("threadMode");
+        legacy.as_object_mut().unwrap().remove("sendMode");
         legacy["threadId"] = json!("bound");
         let path = dir.path().join("scheduled-tasks.json");
         std::fs::write(
@@ -441,6 +465,7 @@ mod tests {
         .unwrap();
         let mut db = Database::open(dir.path(), None).unwrap();
         assert_eq!(db.get("a").unwrap().unwrap(), original);
+        assert_eq!(db.get("c").unwrap().unwrap()["sendMode"], "queue");
         assert_eq!(db.get("c").unwrap().unwrap()["threadMode"], "continue");
         assert_eq!(
             db.list()
@@ -487,6 +512,7 @@ mod tests {
                 None,
                 Some("2026-01-01T00:03:01.000Z"),
                 None,
+                false,
             )
             .unwrap());
         let stored = db.get("due").unwrap().unwrap();
@@ -569,8 +595,22 @@ mod tests {
                 None,
                 Some("2026-01-01T00:02:01.000Z"),
                 Some(("thread:t1", "message:m1")),
+                true,
             )
             .unwrap());
+        assert_eq!(
+            db.get("tracked").unwrap().unwrap()["lastRunInProgress"],
+            true
+        );
+        assert!(!db.mark_queued("tracked", "older", false).unwrap());
+        assert_eq!(db.get("tracked").unwrap().unwrap()["lastRunQueued"], true);
+        assert!(db.mark_queued("tracked", "message:m1", false).unwrap());
+        assert!(db
+            .get("tracked")
+            .unwrap()
+            .unwrap()
+            .get("lastRunQueued")
+            .is_none());
         let held_msg = "A previous occurrence is held in the thread queue. Resume or remove it to run this task again.";
         assert!(db
             .fail_gate(

@@ -39,7 +39,7 @@ CLIENT_PAIRING = "/api/peer-link/client-pairing"
 
 
 def set_linked_environments(home, enabled):
-    """Kept for callers that import it; linked environments is on by default in v0.1.16."""
+    """Kept for callers that import it; linked environments is on by default."""
     assert enabled, "use links_disabled_env() to turn linked environments off via managed policy"
 
 
@@ -126,13 +126,41 @@ def get(url, path, token=None, extra=None):
     return answer(*http(url, "GET", path, None, headers))
 
 
-def read_event(response):
+def event_data(response):
     """The next data event on an open stream; heartbeats are skipped."""
     while True:
         line = response.fp.readline().decode()
         assert line, "the stream ended before its next event"
         if line.startswith("data: "):
-            return shape(json.loads(line[len("data: "):]))
+            return line[len("data: "):].rstrip("\r\n")
+
+
+def read_event(response):
+    return shape(json.loads(event_data(response)))
+
+
+def reconnect(url, token, thread=THREAD, **wire):
+    """Hash each owner's exact wire bytes before parsing or masking any fields."""
+    parts = urlsplit(url)
+    def read(**options):
+        connection = http_client.HTTPConnection(parts.hostname, parts.port, timeout=20)
+        try:
+            query = urlencode(dict(thread=thread, **wire, **options))
+            connection.request("GET", f"/api/links/thread/stream?{query}",
+                               headers={"authorization": f"Bearer {token}", "accept": "text/event-stream"})
+            response = connection.getresponse()
+            assert response.status == 200, response.status
+            return event_data(response)
+        finally:
+            connection.close()
+
+    initial = read()
+    assert json.loads(initial)["kind"] == "snapshot"
+    digest = hashlib.sha256(initial.encode()).hexdigest()
+    hit = json.loads(read(ifSnapshotMatches=digest))
+    assert hit == {"kind": "synchronized"}, hit
+    assert read(ifSnapshotMatches="0" * 64) == initial
+    return json.loads(initial)
 
 
 def first_event(url, token, then=None):
@@ -216,6 +244,7 @@ def run(command, home):
         record["descriptor capabilities"] = {k: descriptor.get(k) for k in
                                              ("linkThreadStream", "linkClientPairing", "linkPairingForLink")}
 
+        record["stream: retained snapshot and stale hash"] = shape(reconnect(url, auto))
         record["stream: an auto link"] = first_event(url, auto)
         record["stream: a full-access link, then a rename"] = first_event(url, full, lambda: dispatch(url, cookie, {
             "type": "thread.metadata.update", "commandId": "rename", "threadId": THREAD, "title": "Renamed"}))

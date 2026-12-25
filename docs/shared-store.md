@@ -514,3 +514,18 @@ legacy (version 1) history.
      provider never took, and a Claude turn cut off while it waited for an approval all
      read as on the reference. `scripts/shared_store_parity_xfail.json` is now empty, and
      `client_thread_parity_xfail.json` loses the queued-attempt entries.
+
+## v0.1.17 upgrade verification
+
+The pinned database ends at migration 164. For a home at migration 135,
+stop both servers, back up the home, and start the pinned T3 Code server
+once to upgrade it. Ferrum checks the entire ledger on open and leaves
+older, newer and unrecognized databases untouched. To return to the old
+release, restore the matching backup with both servers stopped.
+
+The core shard runs `scripts/v0117_features_parity.py`. It creates a synthetic
+migration-135 database with the reference migrator, upgrades it with the same
+migrator, and compares the two servers on copies and on empty homes. It also
+checks a long turn with a separately loaded prompt. A client requesting
+`acceptHistoryGap` uses `historyGapCursor` to page between that prompt and
+the visible window. The ordinary history cursor still pages before the prompt.

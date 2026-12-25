@@ -1137,6 +1137,11 @@ async fn futures_join_all(checks: Vec<impl std::future::Future<Output = ()> + Se
 /// recurring checks.
 fn refresh_on_interval(driver: &str, row: Option<&Value>) -> bool {
     match (driver, row) {
+        ("codex", Some(row)) => {
+            row["auth"]["status"] != "unauthenticated"
+                && (row["status"] != "ready"
+                    || row["usageLimits"]["unavailable"]["reason"] == "probeFailed")
+        }
         ("opencode", Some(row)) => {
             row["enabled"] == true
                 && row["installed"] == true

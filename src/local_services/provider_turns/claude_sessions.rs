@@ -36,6 +36,7 @@ static WAKE_TOKENS: AtomicU64 = AtomicU64::new(1);
 pub(crate) struct Sessions {
     live: Mutex<HashMap<String, Live>>,
     missing: Mutex<HashSet<String>>,
+    retained_context: Mutex<HashSet<String>>,
     wakes: mpsc::UnboundedSender<ProviderWake>,
     wake_receiver: Mutex<Option<mpsc::UnboundedReceiver<ProviderWake>>>,
     /// What idle CLIs report as it arrives (a background subagent's child answering).
@@ -50,6 +51,7 @@ impl Default for Sessions {
         Sessions {
             live: Mutex::default(),
             missing: Mutex::default(),
+            retained_context: Mutex::default(),
             wakes,
             wake_receiver: Mutex::new(Some(receiver)),
             idle_events,
@@ -120,6 +122,22 @@ impl Sessions {
     /// Whether a running CLI holds `session` (which it may not have saved yet).
     pub(super) fn holds(&self, session: &str) -> bool {
         self.lock().contains_key(session)
+    }
+
+    // An interrupt or rewind closes the CLI here, but the adapter retains its query
+    // context until the next resume. A transcript may not have landed yet.
+    pub(super) fn retain_context(&self, id: &str) {
+        self.retained_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_owned());
+    }
+
+    pub(super) fn take_retained_context(&self, id: &str) -> bool {
+        self.retained_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
     }
 
     /// Remember that Claude Code could not find `session` to resume
@@ -225,7 +243,17 @@ impl Sessions {
 
     /// Close `session`'s CLI, if it runs (a detach).
     pub(crate) fn close(&self, session: &str) {
+        self.take_retained_context(session);
         if let Some(live) = self.lock().remove(session) {
+            live.idle.abort();
+            tokio::spawn(live.stop());
+        }
+    }
+
+    /// A rollback closes the old process but keeps its session for a cursor resume.
+    pub(super) fn rewind(&self, session: &str) {
+        if let Some(live) = self.lock().remove(session) {
+            self.retain_context(session);
             live.idle.abort();
             tokio::spawn(live.stop());
         }

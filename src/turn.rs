@@ -180,7 +180,10 @@ pub(crate) async fn launch<H: TurnHost>(
     };
     // Handoffs the resumed session has no room for go to a fresh one with
     // the thread's history (`handoff_budget_exhausted`).
-    if prepared_handoff.as_ref().is_some_and(|p| p.over_budget) {
+    // A rejected recording is persisted by Codex and would fail every later turn.
+    if prepared_handoff.as_ref().is_some_and(|p| p.over_budget)
+        || recovery.as_ref().is_some_and(|r| r.rejected_history)
+    {
         if let Some(fallback) = recovery.take() {
             if let Some(provider) = spec.provider.as_mut() {
                 provider.resume = None;

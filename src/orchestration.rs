@@ -15,6 +15,17 @@ pub(crate) use handoff::{handoff_request_cards, has_pending_runtime_request};
 mod secret_request;
 mod steer;
 
+pub(crate) async fn can_steer<H: CommandHost>(
+    state: &Arc<H>,
+    thread_id: &str,
+    command: &Value,
+) -> bool {
+    matches!(
+        steer::plan(state, thread_id, command).await,
+        Ok(steer::SteerPlan::Steer(_))
+    )
+}
+
 /// What command dispatch needs from the server beyond the control state.
 pub(crate) trait CommandHost:
     std::ops::Deref<Target = ControlState> + crate::workspace::MaybeSendSync + Sized
@@ -392,7 +403,7 @@ pub(crate) async fn delivery_steer_target<H: CommandHost>(
     thread_id: &str,
     completion: &Value,
 ) -> Option<steer::Target> {
-    let running = {
+    {
         let store = state.store.read().await;
         let thread = store.threads.get(thread_id)?;
         let tasks = thread.stored_row()["subagents"].clone();
@@ -408,6 +419,17 @@ pub(crate) async fn delivery_steer_target<H: CommandHost>(
         if !always {
             return None;
         }
+    }
+    notification_steer_target(state, thread_id).await
+}
+
+async fn notification_steer_target<H: CommandHost>(
+    state: &Arc<H>,
+    thread_id: &str,
+) -> Option<steer::Target> {
+    let running = {
+        let store = state.store.read().await;
+        let thread = store.threads.get(thread_id)?;
         let run = thread.runs.iter().find(|run| run.status == "running")?;
         let ids = thread.provider_run_ids(run)?;
         let capabilities: Value =
@@ -1995,6 +2017,30 @@ async fn apply_command<H: CommandHost>(
                 Some(completion) => delivery_steer_target(&state, thread_id, completion).await,
                 None => None,
             };
+            // A linked task asking a question is still running. Deliver the
+            // notification without acknowledging a completion or waking twice.
+            let notice = &command["notification"];
+            if command["creationSource"] == "server"
+                && notice["source"]["kind"] == "delegated_task"
+                && notice["outcome"] == "updated"
+            {
+                if let Some(target) = notification_steer_target(&state, thread_id).await {
+                    let delivery = steer::Delivery {
+                        text: text.clone(),
+                        notification: notice.clone(),
+                        wire: json!({"createdBy":command["createdBy"],"creationSource":command["creationSource"],"notification":notice}),
+                    };
+                    return steer::steer_with(
+                        state.clone(),
+                        receipt,
+                        thread_id,
+                        command,
+                        target,
+                        Some(delivery),
+                    )
+                    .await;
+                }
+            }
             // A delegated task delivery says what each task found.
             let mut wire = None;
             let mut wake_started = None;
@@ -2732,6 +2778,7 @@ async fn apply_command<H: CommandHost>(
                     }
                     "thread.pin" => {
                         patch.insert("pinned".into(), true.into());
+                        patch.insert("snoozed_until".into(), Value::Null);
                         // Pinning wakes a snoozed thread, as unsnoozing does.
                         if !existing_row["snoozedUntil"].is_null() {
                             row["lastSnoozeWakeAt"] = at.clone();
@@ -2811,6 +2858,9 @@ async fn apply_command<H: CommandHost>(
                                 row["title"] = title.clone();
                                 row["titleRenamed"] = false.into();
                                 patch.insert("title".into(), title.clone());
+                            } else if existing_row["titleRenamed"] != true {
+                                // A settled seed can be replaced later, unlike a user title.
+                                row["titleRenamed"] = false.into();
                             }
                             if let Some(outcome) = command.get("outcome") {
                                 // `{...outcome, requestId, completedAt}`.
@@ -3176,6 +3226,31 @@ async fn apply_command<H: CommandHost>(
                 patch.insert("row".into(), row);
                 let reason = detach_reason(command_type, command, &existing_row);
                 if let Some(reason) = reason {
+                    // Detaching a live session can leave its started turn without a terminal event.
+                    let blocked = match command_type {
+                        "thread.runtime-mode.set" => Some("change the runtime mode"),
+                        "thread.metadata.update"
+                            if command.get("expectedWorktreePath").is_none()
+                                && command.get("continuation").is_none() =>
+                        {
+                            Some("switch worktrees")
+                        }
+                        _ => None,
+                    };
+                    if let Some(action) = blocked {
+                        let store = state.store.read().await;
+                        if store.threads.get(thread_id).is_some_and(|thread| {
+                            thread.provider.session_live()
+                                && thread.runs.iter().any(|run| {
+                                    matches!(run.status.as_str(), "starting" | "running")
+                                        && !thread.provider.terminals.contains_key(&run.id)
+                                })
+                        }) {
+                            return Err(anyhow::anyhow!(
+                                "Thread {thread_id} has an active turn. Stop the current turn to {action}."
+                            ));
+                        }
+                    }
                     if reason == PROVIDER_CHANGED && thread_has_active_run(&state, thread_id).await
                     {
                         return Err(anyhow::anyhow!(format!(
@@ -3721,7 +3796,16 @@ async fn apply_command<H: CommandHost>(
                     "No orchestration projection exists for thread {source_thread_id}."
                 )));
             };
-            if source_point == "latest_stable"
+            if command["sideChat"] == true {
+                if source.row["lineage"]["sideChat"] == true {
+                    anyhow::bail!("A side chat cannot start another side chat.");
+                }
+                if source.row["lineage"]["relationshipToParent"] == "subagent"
+                    || source.row["delegatedFrom"].is_object()
+                {
+                    anyhow::bail!("A subagent cannot start a side chat.");
+                }
+            } else if source_point == "latest_stable"
                 && !source.runs.iter().any(|run| run.status == "completed")
             {
                 return Err(anyhow::anyhow!(
@@ -5352,6 +5436,7 @@ mod queue_race_tests {
             let mut store = host.store.write().await;
             let thread = store.threads.get_mut("thread:fs").unwrap();
             thread.provider.thread = Some(crate::provider_state::ThreadRecord {
+                stored_id: None,
                 first_run: run2_id,
                 driver: "claudeAgent".into(),
                 native_id: Some("native-1".into()),

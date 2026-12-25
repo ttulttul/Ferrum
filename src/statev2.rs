@@ -576,11 +576,11 @@ mod tests {
     }
 
     #[test]
-    fn the_pinned_ledger_ends_at_135() {
+    fn the_pinned_ledger_ends_at_164() {
         let migrations = supported_migrations();
-        assert_eq!(migrations.len(), 135);
+        assert_eq!(migrations.len(), 164);
         assert_eq!(migrations[0], (1, "OrchestrationEvents".to_string()));
-        assert_eq!(supported_head(), 135);
+        assert_eq!(supported_head(), 164);
     }
 
     #[test]
@@ -602,6 +602,9 @@ mod tests {
         assert!(objects
             .iter()
             .any(|(_, name, _)| name == "orchestration_v2_message_search_data"));
+        assert!(objects
+            .iter()
+            .any(|(_, name, _)| name == "orchestration_v2_message_cjk_search_data"));
         let last: i64 = conn
             .query_row(
                 "SELECT last_sequence FROM orchestration_v2_projection_metadata WHERE projection_name = 'thread-projections'",
@@ -634,11 +637,11 @@ mod tests {
     fn refuses_other_migration_heads_without_writing() {
         for (statement, expected) in [
             (
-                "DELETE FROM effect_sql_migrations WHERE migration_id = 135",
+                "DELETE FROM effect_sql_migrations WHERE migration_id = 164",
                 "older",
             ),
             (
-                "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (136, 'Future')",
+                "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (165, 'Future')",
                 "newer",
             ),
             (
