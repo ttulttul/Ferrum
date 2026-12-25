@@ -293,6 +293,27 @@ def run(command, home, legacy):
             dispatch = "orchestration.dispatchCommand"
             if not restart:
                 seed(url, cookie, workspace)
+                local = dict(enabled=True, transport=dict(type="stdio", command="echo", args=[], env=[]))
+                owned = dict(enabled=True, transport=dict(type="stdio", command="echo", args=[],
+                             env=[dict(name="EXAMPLE", value="synthetic-marker", sensitive=True)]))
+                overrides = {PROJECT: dict(mcpServers={"owned": owned, "global": {"enabled": False}})}
+                updated = call("server.updateSettings", dict(patch=dict(
+                    mcpServers={"global": local}, projectSettingsOverrides=overrides)))
+                assert "synthetic-marker" not in json.dumps(updated)
+                assert "synthetic-marker" not in (db.parent / "settings.json").read_text()
+                observations["handoff"] = call("threadHandoff.options", dict(threadId=THREAD))
+                observations["gateway"] = call("mcpGateway.servers", dict(projectId=PROJECT))
+                assert [s["name"] for s in observations["gateway"]["servers"]] == ["owned"]
+                observations["gateway errors"] = [
+                    rpc_exit(url, cookie, "mcpGateway.signIn.start", dict(server="global", projectId=PROJECT)),
+                    rpc_exit(url, cookie, "mcpGateway.signOut", dict(server="global", removingFrom=PROJECT)),
+                    rpc_exit(url, cookie, "mcpGateway.signOut", dict(server="owned", projectId=PROJECT, removingFrom=None)),
+                ]
+                assert all(e["_tag"] == "Failure" for e in observations["gateway errors"])
+                call("server.updateSettings", dict(patch=dict(
+                    removeProjectMcpServer=dict(projectId=PROJECT, name="owned"))))
+                observations["removed"] = call("mcpGateway.servers", dict(projectId=PROJECT))
+                assert observations["removed"]["servers"] == []
                 observations["linked snapshot"] = reconnect(url, link(url, cookie, "auto"), THREAD)["kind"]
                 tool, names = mcp_session(url, cookie)
                 enabled = sorted(n for n in names() if n.startswith("t3_widget_"))

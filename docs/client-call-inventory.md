@@ -20,11 +20,11 @@ lists the `client_rpc_parity.py` cases that call it through the reference client
 
 | Kind | Calls | Used by the client | Mobile only | Server-only / unused | Existing parity | Client harness | Either |
 |---|---|---|---|---|---|---|---|
-| rpc | 246 | 244 | 0 | 2 | 165 | 84 | 188 |
+| rpc | 246 | 244 | 0 | 2 | 169 | 84 | 192 |
 | rpc-stream | 35 | 34 | 0 | 1 | 23 | 24 | 30 |
 | http | 70 | 54 | 1 | 15 | 42 | 15 | 42 |
 | http-raw | 7 | 7 | 0 | 0 | 7 | 3 | 7 |
-| **all** | 358 | 339 | 1 | 18 | 237 | 126 | 267 |
+| **all** | 358 | 339 | 1 | 18 | 241 | 126 | 271 |
 
 Newly covered by the client harness (no earlier parity script): 30. Calls with a known Rust gap (an expected failure in `scripts/client_rpc_parity_xfail.json`): 0.
 
@@ -81,10 +81,10 @@ model providers, T3 Connect relay, voice models, simulators, a browser), are des
 | `mcpApps.toolInfo` | user action | `packages/client-runtime/src/state/mcpApps.ts:17`<br>`packages/client-runtime/src/state/mcpApps.ts:22` | McpAppToolInfoInput | McpAppToolInfo | session (orchestration:read) | client | rpc_edge_parity.py | — |
 | `mcpApps.updateModelContext` | user action | `packages/client-runtime/src/state/mcpApps.ts:30` | McpAppUpdateModelContextInput | void | session (orchestration:operate) | client | rpc_edge_parity.py | — |
 | `mcpGateway.serverIcons` | user action | `packages/client-runtime/src/state/server.ts:1547` | Struct{} | McpServerIcons | session (orchestration:read) | client | validation only | — |
-| `mcpGateway.servers` | user action | `packages/client-runtime/src/state/server.ts:1535` | McpGatewayServersInput | McpGatewayServers | session (orchestration:read) | client | validation only | — |
+| `mcpGateway.servers` | user action | `packages/client-runtime/src/state/server.ts:1535` | McpGatewayServersInput | McpGatewayServers | session (orchestration:read) | client | v0117_features_parity.py | — |
 | `mcpGateway.signIn.complete` | user action | `packages/client-runtime/src/state/server.ts:1561` | McpGatewaySignInCompleteInput | ProviderMcpSignInCompleteResult | session (providers:manage) | client | validation only | — |
-| `mcpGateway.signIn.start` | user action | `packages/client-runtime/src/state/server.ts:1557` | McpGatewayServerInput | McpGatewaySignInStartResult | session (providers:manage) | client | validation only | — |
-| `mcpGateway.signOut` | user action | `packages/client-runtime/src/state/server.ts:1566` | McpGatewaySignOutInput | Schema.Void | session (providers:manage) | client | validation only | — |
+| `mcpGateway.signIn.start` | user action | `packages/client-runtime/src/state/server.ts:1557` | McpGatewayServerInput | McpGatewaySignInStartResult | session (providers:manage) | client | v0117_features_parity.py | — |
+| `mcpGateway.signOut` | user action | `packages/client-runtime/src/state/server.ts:1566` | McpGatewaySignOutInput | Schema.Void | session (providers:manage) | client | v0117_features_parity.py | — |
 | `orchestration.dispatchCommand` | user action | `packages/client-runtime/src/operations/commands.ts:369`<br>`packages/client-runtime/src/operations/commands.ts:372`<br>(+1) | OrchestrationV2RpcSchemas.dispatchCommand.input | OrchestrationV2RpcSchemas.dispatchCommand.output | session (orchestration:operate) | client | attachment_flows_parity.py, attachment_tools_parity.py, checkpoint_rewind_parity.py, checkpoint_rollback_parity.py, ci_rerun_parity.py, client_initial_sync_parity.py, client_thread_parity.py, device_tools_parity.py, feedback_parity.py, forge_write_parity.py, html_render_parity.py, link_request_parity.py, long_thread_parity.py, managed_policy_parity.py, mcp_parity.py, orchestration_parity.py, parity-fixtures.json, peer_forwarding_parity.py, peer_link_routes_parity.py, preview_provider_parity.py, preview_session_parity.py, run_output_parity.py, scheduled_run_now_parity.py, secret_request_parity.py, shared_store_parity.py, storage_cleanup_parity.py, swap_back_kill_parity.py, thread_activity_parity.py, thread_blocked_wait_parity.py, thread_launch_parity.py, thread_launch_shutdown_parity.py, thread_queue_ops_parity.py, thread_queue_parity.py, thread_send_modes_parity.py, v0116_features_parity.py, v0117_features_parity.py, workers_initial_sync_parity.py | 17 case(s) |
 | `orchestration.forceStopThread` | user action | `packages/client-runtime/src/state/orchestration.ts:209` | OrchestrationV2RpcSchemas.forceStopThread.input | OrchestrationV2RpcSchemas.forceStopThread.output | session (orchestration:operate) | client | orchestration_parity.py, v0116_features_parity.py | 1 case(s) |
 | `orchestration.getArchivedShellSnapshot` | user action | `packages/client-runtime/src/state/orchestration.ts:243`<br>`packages/client-runtime/src/state/orchestration.ts:245` | OrchestrationV2RpcSchemas.getArchivedShellSnapshot.input | OrchestrationV2RpcSchemas.getArchivedShellSnapshot.output | session (orchestration:read) | client | provider-parity.json | 1 case(s) |
@@ -253,7 +253,7 @@ model providers, T3 Connect relay, voice models, simulators, a browser), are des
 | `terminal.write` | open project/thread | `packages/client-runtime/src/state/terminal.ts:298` | TerminalWriteInput | void | session (terminal:operate) | client | auth_parity.py, host-parity.json, provider-parity.json, v0117_features_parity.py | 2 case(s) |
 | `threadHandoff.adopt` | user action | `packages/client-runtime/src/state/peerLinks.ts:198` | Struct{threadId} | Struct{} | session (orchestration:operate) | client | validation only | — |
 | `threadHandoff.cancel` | user action | `packages/client-runtime/src/state/peerLinks.ts:227` | Struct{threadId,turnItemId,handoffId} | Struct{} | session (orchestration:operate) | client | validation only | — |
-| `threadHandoff.options` | user action | `packages/client-runtime/src/state/peerLinks.ts:205` | Struct{threadId} | Struct{options,scratch} | session (orchestration:read) | client | validation only | — |
+| `threadHandoff.options` | user action | `packages/client-runtime/src/state/peerLinks.ts:205` | Struct{threadId} | Struct{options,scratch} | session (orchestration:read) | client | v0117_features_parity.py | — |
 | `threadHandoff.start` | user action | `packages/client-runtime/src/state/peerLinks.ts:211` | Struct{threadId,environmentId,projectId,turnItemId} | OrchestrationV2ThreadHandoff | session (orchestration:operate) | client | validation only | — |
 | `threads.moveWorkspace` | user action | `packages/client-runtime/src/state/projectCommands.ts:240` | Struct{threadId,target} | Struct{projectId,cwd} | session (orchestration:operate) | client | v0117_features_parity.py | — |
 | `tools.agentMcpServers` | user action | `packages/client-runtime/src/state/server.ts:1553` | Struct{} | AgentMcpServers | session (providers:manage) | client | validation only | — |

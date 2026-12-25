@@ -42,6 +42,8 @@ const PROJECT_FIELDS: &[&str] = &[
     "continueThreadsAfterServerUpdate",
     "responseStreamingMode",
     "speechProjectCustomWords",
+    "mcpServers",
+    "disabledSkills",
     "providerInstances",
 ];
 fn fields(value: &Value) -> impl Iterator<Item = (&String, &Value)> {
@@ -567,6 +569,28 @@ fn apply_patch(current: &Value, patch: &Value) -> Result<Value, String> {
         || LEGACY_PROJECT.iter().any(|(k, _)| patch.get(k).is_some())
     {
         next["projectSettingsOverrides"] = projects_patch(current, patch);
+    }
+    if let Some(entries) = patch["mcpServers"].as_object() {
+        let mut servers = object(&current["mcpServers"]);
+        for (name, config) in entries {
+            if config.is_null() {
+                servers.shift_remove(name);
+            } else {
+                servers.insert(name.clone(), config.clone());
+            }
+        }
+        next["mcpServers"] = servers.into();
+    }
+    let remove = &patch["removeProjectMcpServer"];
+    if let (Some(project), Some(name)) = (remove["projectId"].as_str(), remove["name"].as_str()) {
+        if let Some(servers) = next
+            .get_mut("projectSettingsOverrides")
+            .and_then(|projects| projects.get_mut(project))
+            .and_then(|entry| entry.get_mut("mcpServers"))
+            .and_then(Value::as_object_mut)
+        {
+            servers.shift_remove(name);
+        }
     }
     let (bg, resolved) = background(current, patch);
     next["backgroundActivityProfile"] = json!(base(&bg));

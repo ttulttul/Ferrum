@@ -294,6 +294,20 @@ pub(crate) fn check(
             return Err(Reply::defect(defect));
         }
     }
+    if method.starts_with("mcpGateway.") && method != "mcpGateway.serverIcons" {
+        if let Some(id) = params.get("projectId") {
+            if let Some(defect) = trimmed_non_blank_defect(id, "projectId", None) {
+                return Err(Reply::defect(defect));
+            }
+        }
+        if method == "mcpGateway.signOut" && !params["removingFrom"].is_null() {
+            if let Some(defect) =
+                trimmed_non_blank_defect(&params["removingFrom"], "removingFrom", None)
+            {
+                return Err(Reply::defect(defect));
+            }
+        }
+    }
     if method == "mcpGateway.signIn.complete" {
         if let Some(defect) =
             trimmed_non_blank_defect(&params["callbackUrl"], "callbackUrl", Some(16_384))

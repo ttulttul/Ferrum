@@ -3351,7 +3351,11 @@ mod native {
                 .unwrap_or_else(|| transport.clone())
         }
 
-        fn environment_servers(&self, state: &AppState) -> Result<EnvironmentServers, Value> {
+        fn configured_servers(
+            &self,
+            state: &AppState,
+            project: Option<&str>,
+        ) -> Result<EnvironmentServers, Value> {
             let tools = state.settings.mcp_tools_settings().map_err(|e| {
                 json!({
                     "_tag": "ServerSettingsError",
@@ -3361,10 +3365,12 @@ mod native {
                 })
             })?;
             let enabled = tools["mcpGatewayEnabled"].as_bool().unwrap_or(false);
-            let mut servers: Vec<EnvironmentServerEntry> = tools["mcpServers"]
+            let scope = project.map_or(&tools, |id| &tools["projectSettingsOverrides"][id]);
+            let mut servers: Vec<EnvironmentServerEntry> = scope["mcpServers"]
                 .as_object()
                 .into_iter()
                 .flatten()
+                .filter(|(_, config)| config["transport"].is_object())
                 .map(|(name, config)| {
                     let switched_on = config["enabled"].as_bool().unwrap_or(true);
                     let saved_transport = config["transport"].clone();
@@ -3377,7 +3383,13 @@ mod native {
             Ok((enabled, servers))
         }
 
-        fn project_uses(&self, current_tools: &Value, name: &str, transport: &Value) -> bool {
+        fn other_config_uses(
+            &self,
+            current_tools: &Value,
+            name: &str,
+            transport: &Value,
+            excluded_project: Option<&str>,
+        ) -> bool {
             if transport["type"] != "http" {
                 return false;
             }
@@ -3389,7 +3401,9 @@ mod native {
                 .as_object()
                 .into_iter()
                 .flatten()
+                .filter(|(id, _)| Some(id.as_str()) != excluded_project)
                 .map(|(_, v)| v)
+                .chain(excluded_project.map(|_| current_tools))
             {
                 let Some(own) = overrides
                     .get("mcpServers")
@@ -3465,7 +3479,7 @@ mod native {
             // beforeServerSaved: clear any leftover grant at a newly taken address.
             if let Some(after_t) = after.filter(|t| t["type"] == "http") {
                 let unchanged = before.is_some_and(|b| self.same_address(b, after_t));
-                if !unchanged && !self.project_uses(&current, name, after_t) {
+                if !unchanged && !self.other_config_uses(&current, name, after_t, None) {
                     let expanded = self.expand_transport(after_t);
                     if self.holds_token(name, &expanded) {
                         self.oauth_sign_out(name, &expanded).await.map_err(|e| {
@@ -3500,7 +3514,7 @@ mod native {
             if let Some(before_t) = before.filter(|t| t["type"] == "http") {
                 let changed = after.is_none_or(|a| !self.same_address(before_t, a));
                 if changed {
-                    if !self.project_uses(&current, name, before_t) {
+                    if !self.other_config_uses(&current, name, before_t, None) {
                         let expanded = self.expand_transport(before_t);
                         self.oauth_sign_out(name, &expanded).await.map_err(|e| {
                             (
@@ -3519,8 +3533,11 @@ mod native {
             Ok(saved)
         }
 
-        pub(crate) async fn rpc_gateway_servers(&self, state: &AppState) -> Reply {
-            let (enabled, servers) = match self.environment_servers(state) {
+        pub(crate) async fn rpc_gateway_servers(&self, state: &AppState, params: &Value) -> Reply {
+            let project = params["projectId"]
+                .as_str()
+                .map(crate::settings::schema::trim);
+            let (enabled, servers) = match self.configured_servers(state, project) {
                 Ok(v) => v,
                 Err(error) => return Reply::Failure(json!({ "_tag": "Fail", "error": error })),
             };
@@ -3571,11 +3588,15 @@ mod native {
                 .buffered(4)
                 .collect()
                 .await;
-            Reply::Success(json!({ "enabled": enabled, "servers": listed }))
+            let mut result = json!({ "enabled": enabled, "servers": listed });
+            if let Some(id) = project {
+                result["projectId"] = json!(id);
+            }
+            Reply::Success(result)
         }
 
         pub(crate) async fn rpc_gateway_server_icons(&self, state: &AppState) -> Reply {
-            let (_, servers) = match self.environment_servers(state) {
+            let (_, servers) = match self.configured_servers(state, None) {
                 Ok(v) => v,
                 Err(error) => return Reply::Failure(json!({ "_tag": "Fail", "error": error })),
             };
@@ -3595,16 +3616,28 @@ mod native {
             Reply::Success(json!({ "icons": icons }))
         }
 
-        fn gateway_server(&self, state: &AppState, name: &str) -> Result<Value, Reply> {
+        fn gateway_server(
+            &self,
+            state: &AppState,
+            name: &str,
+            project: Option<&str>,
+        ) -> Result<Value, Reply> {
             let (enabled, servers) = self
-                .environment_servers(state)
+                .configured_servers(state, project.map(crate::settings::schema::trim))
                 .map_err(|_| sign_in_fail(name, "Couldn't read this environment's settings."))?;
             let Some((_, transport, switched_on, _)) =
                 servers.into_iter().find(|(n, _, _, _)| n == name)
             else {
                 return Err(sign_in_fail(
                     name,
-                    format!("{name} isn't one of this environment's servers."),
+                    format!(
+                        "{name} isn't one of this {}'s servers.",
+                        if project.is_some() {
+                            "project"
+                        } else {
+                            "environment"
+                        }
+                    ),
                 ));
             };
             match unavailable_reason(enabled, switched_on, &transport) {
@@ -3627,7 +3660,7 @@ mod native {
         ) -> Reply {
             let server =
                 crate::settings::schema::trim(params["server"].as_str().unwrap_or_default());
-            let transport = match self.gateway_server(state, server) {
+            let transport = match self.gateway_server(state, server, params["projectId"].as_str()) {
                 Ok(t) => t,
                 Err(reply) => return reply,
             };
@@ -3648,7 +3681,7 @@ mod native {
                 crate::settings::schema::trim(params["server"].as_str().unwrap_or_default());
             let callback_url =
                 crate::settings::schema::trim(params["callbackUrl"].as_str().unwrap_or_default());
-            let transport = match self.gateway_server(state, server) {
+            let transport = match self.gateway_server(state, server, params["projectId"].as_str()) {
                 Ok(t) => t,
                 Err(reply) => return reply,
             };
@@ -3663,19 +3696,24 @@ mod native {
         pub(crate) async fn rpc_gateway_sign_out(&self, state: &AppState, params: &Value) -> Reply {
             let server =
                 crate::settings::schema::trim(params["server"].as_str().unwrap_or_default());
-            let (_, servers) = match self.environment_servers(state) {
-                Ok(v) => v,
-                Err(_) => {
-                    return sign_in_fail(server, "Couldn't read this environment's settings.")
-                }
+            let Ok(tools) = state.settings.mcp_tools_settings() else {
+                return sign_in_fail(server, "Couldn't read this environment's settings.");
             };
-            let Some((_, transport, _, _)) = servers.into_iter().find(|(n, _, _, _)| n == server)
-            else {
-                return sign_in_fail(
-                    server,
-                    format!("{server} isn't one of this environment's servers."),
-                );
-            };
+            // Explicit null removes the environment entry even from a project view.
+            let removing = params.get("removingFrom");
+            let project = removing
+                .unwrap_or(&params["projectId"])
+                .as_str()
+                .map(crate::settings::schema::trim);
+            let scope = project.map_or(&tools, |id| &tools["projectSettingsOverrides"][id]);
+            let saved = &scope["mcpServers"][server]["transport"];
+            if !saved.is_object() {
+                return sign_in_fail(server, format!("{server} isn't configured here."));
+            }
+            if removing.is_some() && self.other_config_uses(&tools, server, saved, project) {
+                return Reply::Success(Value::Null);
+            }
+            let transport = self.expand_transport(saved);
             match self.oauth_sign_out(server, &transport).await {
                 Ok(()) => {
                     self.server_changed(server);
@@ -3966,7 +4004,9 @@ mod native {
         params: &Value,
     ) -> Option<Reply> {
         match method {
-            "mcpGateway.servers" => Some(state.mcp_gateway.rpc_gateway_servers(state).await),
+            "mcpGateway.servers" => {
+                Some(state.mcp_gateway.rpc_gateway_servers(state, params).await)
+            }
             "mcpGateway.serverIcons" => {
                 Some(state.mcp_gateway.rpc_gateway_server_icons(state).await)
             }
