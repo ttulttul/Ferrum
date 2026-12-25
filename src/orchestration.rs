@@ -3226,6 +3226,31 @@ async fn apply_command<H: CommandHost>(
                 patch.insert("row".into(), row);
                 let reason = detach_reason(command_type, command, &existing_row);
                 if let Some(reason) = reason {
+                    // Detaching a live session can leave its started turn without a terminal event.
+                    let blocked = match command_type {
+                        "thread.runtime-mode.set" => Some("change the runtime mode"),
+                        "thread.metadata.update"
+                            if command.get("expectedWorktreePath").is_none()
+                                && command.get("continuation").is_none() =>
+                        {
+                            Some("switch worktrees")
+                        }
+                        _ => None,
+                    };
+                    if let Some(action) = blocked {
+                        let store = state.store.read().await;
+                        if store.threads.get(thread_id).is_some_and(|thread| {
+                            thread.provider.session_live()
+                                && thread.runs.iter().any(|run| {
+                                    matches!(run.status.as_str(), "starting" | "running")
+                                        && !thread.provider.terminals.contains_key(&run.id)
+                                })
+                        }) {
+                            return Err(anyhow::anyhow!(
+                                "Thread {thread_id} has an active turn. Stop the current turn to {action}."
+                            ));
+                        }
+                    }
                     if reason == PROVIDER_CHANGED && thread_has_active_run(&state, thread_id).await
                     {
                         return Err(anyhow::anyhow!(format!(

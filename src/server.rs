@@ -802,15 +802,13 @@ impl crate::orchestration::CommandHost for AppState {
                         // it (`withMessageSenderNote`), ahead of its text.
                         let message = {
                             let store = self.store.read().await;
-                            store.run_message(&run)
+                            let message = store.run_message(&run);
+                            if provider.driver == crate::workspace::provider::CODEX {
+                                provider.turn_trigger =
+                                    store.codex_turn_trigger(&run, message.as_ref());
+                            }
+                            message
                         };
-                        if provider.driver == crate::workspace::provider::CODEX
-                            && !provider.restart_continuation
-                        {
-                            provider.turn_trigger = message
-                                .as_ref()
-                                .and_then(crate::provider_state::codex_turn_trigger);
-                        }
                         if let Some(message) =
                             message.filter(|message| message["text"] == spec.prompt.as_str())
                         {

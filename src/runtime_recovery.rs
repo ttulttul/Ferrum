@@ -803,6 +803,16 @@ fn note(thread: &Thread, source: &Run) -> (Vec<Value>, bool) {
     (work, settled)
 }
 
+/// A note about cancelled background work starts a prompted turn. Other
+/// restart continuations resume the interrupted turn without a new trigger.
+pub(crate) fn is_note_continuation(thread: &Thread, source_id: Uuid) -> bool {
+    thread
+        .runs
+        .iter()
+        .find(|run| run.id == source_id)
+        .is_some_and(|source| note(thread, source).1)
+}
+
 fn command(thread: &Thread, source: &Run, message_id: &str) -> Value {
     let (work, settled) = note(thread, source);
     let text = if work.is_empty() {
@@ -1266,6 +1276,7 @@ mod tests {
         let commands = continuations(&store, &json!({}), "2026-01-01T00:00:00Z");
         assert_eq!(commands.len(), 1);
         let text = commands[0].command["text"].as_str().unwrap();
+        assert!(is_note_continuation(thread, commands[0].source));
         assert_eq!(text, format!("{NOTE_HEADING}\n- shell: sleep 60"));
         assert_eq!(
             commands[0].command["notification"]["summary"],

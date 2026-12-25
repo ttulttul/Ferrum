@@ -617,6 +617,21 @@ pub struct Store {
     pub(crate) stored_source: Option<std::sync::Arc<dyn crate::stored_projection::Hydrate>>,
 }
 impl Store {
+    pub(crate) fn codex_turn_trigger(
+        &self,
+        run: &crate::Run,
+        message: Option<&serde_json::Value>,
+    ) -> Option<String> {
+        if let Some(source) = run.restart_continuation_of {
+            return crate::runtime_recovery::is_note_continuation(
+                self.threads.get(&run.thread_id)?,
+                source,
+            )
+            .then(|| "automation".into());
+        }
+        crate::provider_state::codex_turn_trigger(message?)
+    }
+
     /// `run`'s message as the thread's projection shows it.
     pub(crate) fn run_message(&self, run: &crate::Run) -> Option<serde_json::Value> {
         let message_id = run.user_message_id.as_deref()?;
