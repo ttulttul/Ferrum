@@ -1574,6 +1574,16 @@ def live_summary(live):
     return out
 
 
+def steer_cancellation_race(reference, rust):
+    """Only the adjacent swap observed after an interrupt on 60731df4."""
+    prefix = ["event turn-item.updated run_interrupt_request", "event provider-turn.updated"]
+    pair = ["event turn-item.updated user_message", "event provider-session.updated"]
+    for i in range(2, len(reference) - 1):
+        if reference[i - 2:i + 2] == prefix + pair:
+            return rust == reference[:i] + pair[::-1] + reference[i + 2:]
+    return False
+
+
 def live_content(live):
     """What streamed in after the dispatch, record by record: a provider session's or thread's
     statuses in order, repeats collapsed, and the status any other record ends in. A record is named by its event type, its kind (a turn item's type) and the
@@ -2547,7 +2557,7 @@ def queued_child_followup(original, rust):
     return first == second
 
 
-def compare_turn(original, rust):
+def compare_turn(original, rust, scenario=None):
     """Problems with Rust's provider turn as the reference client sees it, by check name."""
     problems = {}
     status = [original.get("status"), rust.get("status")]
@@ -2637,7 +2647,10 @@ def compare_turn(original, rust):
                 problems[reply] = [f"original {live[0].get(reply)}", f"rust     {live[1].get(reply)}"]
         summaries = [live_summary(side) for side in live]
         if summaries[0] != summaries[1]:
-            problems["live"] = [f"original {summaries[0]}", f"rust     {summaries[1]}"]
+            check = "live"
+            if scenario == "claude steer then stop" and steer_cancellation_race(*summaries):
+                check = "live steer cancellation order"
+            problems[check] = [f"original {summaries[0]}", f"rust     {summaries[1]}"]
         # Each record's own transitions, whatever order the servers' batches put them in.
         contents = [live_content(side) for side in live]
         if contents[0] != contents[1]:
@@ -2948,7 +2961,7 @@ def provider_turns(args, credentials):
             for name, outcome in outcomes.items():
                 slug = scenario["name"].replace(" ", "-")
                 (args.dump / f"turn-{slug}-{name}.json").write_text(json.dumps(outcome, indent=2, sort_keys=True))
-        problems = compare_turn(outcomes["original"], outcomes["rust"])
+        problems = compare_turn(outcomes["original"], outcomes["rust"], scenario["name"])
         if "agent mcp" in problems:
             print_mcp_diagnostics(outcomes, fake_hosts, stderr_paths)
         expected = set(xfail.get(scenario["name"], {}))
