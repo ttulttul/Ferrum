@@ -242,9 +242,6 @@
   "muse failed turn with a running tool": {
     "live": "The reference persists the session's ready update independently of the turn stream. For this short failed turn it publishes ready between the running turn and the active thread. Ferrum reports the active thread at admission and ready when the adapter reports the failure."
   },
-  "claude missing": {
-    "live failure session order": "Racy: in eight pinned 60731df4 runs the reference emitted the third consecutive ready update before the failed attempt twice and after the idle thread six times. Rust emitted it after the idle thread all eight times. Only this move before checkpoint capture qualifies, with the full event count preserved."
-  },
   "claude missing from the login shell": {
     "live": "Racy: only where the provider session's last update lands differs. Rust writes it before the run's failure (every round); the reference writes a session update as soon as its adapter emits it, outside its provider commit batch, so it lands before the failure or after the thread's last update by timing. Seen matching in 9 and differing in 9 of 18 pinned local rounds on main 03319441, and differing in 2 of about 100 CI runs (main 60337ddb and ddd9b252, thread shards). \"live content\" (#399) checks the session's transitions, and they match."
   }

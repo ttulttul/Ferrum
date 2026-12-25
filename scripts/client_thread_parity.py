@@ -1560,7 +1560,7 @@ def rendered_turn(projection):
     }
 
 
-def live_summary(live):
+def live_summary(live, *, startup=False):
     """What streamed in after the dispatch: item kinds and event types in order, repeats collapsed."""
     out = []
     for item in (live or {}).get("items", []):
@@ -1569,9 +1569,44 @@ def live_summary(live):
         label = item["kind"] if item["kind"] != "event" else f"event {item['event'].get('type')}"
         if item["kind"] == "event" and item["event"].get("type") == "turn-item.updated":
             label += f" {item['event'].get('payload', {}).get('type')}"
+        if startup and label == "event provider-session.updated":
+            label += f" {item['event']['payload'].get('startupPhase')}"
         if not out or out[-1] != label:
             out.append(label)
     return out
+
+
+def missing_claude_startup(live, reference):
+    """Check the full startup trace before live_summary collapses adjacent updates.
+
+    ClaudeAdapter restores launch in openQueryRuntime's finalizer. Its session write
+    can reach subscribers just after the reference's failure batch, even though
+    updatedAt precedes completedAt. Require that causal order and the exact batch.
+    Ferrum publishes synchronously and must restore launch before the failure.
+    """
+    items = [item for item in live["items"] if item.get("dispatched")]
+    events = [item.get("event", {}) for item in items]
+    sessions = [i for i, event in enumerate(events) if event.get("type") == "provider-session.updated"]
+    phases = [events[i]["payload"].get("startupPhase") for i in sessions]
+    if phases != ["launch", "launch", "mcp", "launch"]:
+        raise ValueError(f"unexpected startup phases {phases}")
+    start = sessions[2] + 1
+    restore = sessions[3]
+    failure = start + 1 if restore == start else start
+    batch = events[failure:failure + 5]
+    if [event.get("type") for event in batch] != [
+        "run-attempt.updated", "turn-item.updated", "run.updated", "node.updated", "provider-thread.updated"
+    ] or batch[0]["payload"].get("status") != "failed":
+        raise ValueError("expected the failed turn batch after MCP registration")
+    updated = events[restore]["payload"].get("updatedAt")
+    completed = batch[0]["payload"].get("completedAt")
+    if not updated or not completed or updated > completed:
+        raise ValueError("launch was not restored before the failure")
+    if restore != start:
+        if not reference or restore != failure + len(batch):
+            raise ValueError("unexpected launch delivery order")
+        items.insert(start, items.pop(restore))
+    return live_summary({"items": items}, startup=True)
 
 
 def steer_cancellation_race(reference, rust):
@@ -1581,33 +1616,6 @@ def steer_cancellation_race(reference, rust):
     for i in range(2, len(reference) - 1):
         if reference[i - 2:i + 2] == prefix + pair:
             return rust == reference[:i] + pair[::-1] + reference[i + 2:]
-    return False
-
-
-def missing_claude_race(reference, rust):
-    """Check the uncollapsed events so losing a repeated ready update still fails."""
-    def events(side):
-        result = []
-        for item in side.get("items", []):
-            if not item.get("dispatched"):
-                continue
-            event = item.get("event") or {}
-            payload = event.get("payload") or {}
-            result.append((event.get("type", item["kind"]), payload.get("status"), payload.get("type")))
-        return result
-
-    ready = ("provider-session.updated", "ready", None)
-    failure = [("run-attempt.updated", "failed", None), ("turn-item.updated", "failed", "error"),
-               ("run.updated", "failed", None), ("node.updated", "failed", None),
-               ("provider-thread.updated", "idle", None)]
-    before, after = events(reference), events(rust)
-    checkpoint = ("checkpoint.captured", "ready", None)
-    early = [ready] * 3 + failure + [checkpoint]
-    late = [ready] * 2 + failure + [ready, checkpoint]
-    for start in range(len(before) - len(early) + 1):
-        end = start + len(early)
-        if before[start:end] == early:
-            return after == before[:start] + late + before[end:]
     return False
 
 
@@ -2672,13 +2680,19 @@ def compare_turn(original, rust, scenario=None):
             outcomes = [None if side.get(reply) is None else sorted(side[reply]) for side in live]
             if outcomes[0] != outcomes[1]:
                 problems[reply] = [f"original {live[0].get(reply)}", f"rust     {live[1].get(reply)}"]
-        summaries = [live_summary(side) for side in live]
+        if scenario == "claude missing":
+            try:
+                summaries = [missing_claude_startup(live[0], reference=True),
+                             missing_claude_startup(live[1], reference=False)]
+            except ValueError as error:
+                problems["startup"] = [str(error)]
+                summaries = [live_summary(side, startup=True) for side in live]
+        else:
+            summaries = [live_summary(side) for side in live]
         if summaries[0] != summaries[1]:
             check = "live"
             if scenario == "claude steer then stop" and steer_cancellation_race(*summaries):
                 check = "live steer cancellation order"
-            elif scenario == "claude missing" and missing_claude_race(*live):
-                check = "live failure session order"
             problems[check] = [f"original {summaries[0]}", f"rust     {summaries[1]}"]
         # Each record's own transitions, whatever order the servers' batches put them in.
         contents = [live_content(side) for side in live]

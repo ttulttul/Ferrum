@@ -1,7 +1,34 @@
-"""Guard the timing-dependent event orders in the Claude fixtures."""
+"""Guard the timing-dependent Claude event sequences."""
 import unittest
 
-from client_thread_parity import missing_claude_race, steer_cancellation_race
+from client_thread_parity import missing_claude_startup, steer_cancellation_race
+
+
+class MissingClaudeTest(unittest.TestCase):
+    def test_only_the_reference_can_deliver_an_earlier_restore_after_failure(self):
+        def event(kind, **payload):
+            return dict(dispatched=True, kind="event", event=dict(type=kind, payload=payload))
+
+        def session(phase, at):
+            return event("provider-session.updated", startupPhase=phase, updatedAt=at)
+
+        opening = [session("launch", 1), event("node.updated"), session("launch", 2), session("mcp", 3)]
+        restore = session("launch", 4)
+        failed = [event("run-attempt.updated", status="failed", completedAt=5),
+                  event("turn-item.updated", type="error"), event("run.updated"),
+                  event("node.updated"), event("provider-thread.updated")]
+        normal = opening + [restore] + failed
+        late = opening + failed + [restore]
+        expected = missing_claude_startup({"items": normal}, reference=False)
+        self.assertEqual(expected, missing_claude_startup({"items": normal}, reference=True))
+        self.assertEqual(expected, missing_claude_startup({"items": late}, reference=True))
+        with self.assertRaises(ValueError):
+            missing_claude_startup({"items": late}, reference=False)
+        for invalid in (opening + failed, opening + failed + [session("launch", 6)],
+                        opening + [restore] + failed[::-1], normal + [restore],
+                        opening + failed + [event("checkpoint.captured"), restore]):
+            with self.assertRaises(ValueError):
+                missing_claude_startup({"items": invalid}, reference=True)
 
 
 class SteerCancellationTest(unittest.TestCase):
@@ -19,28 +46,6 @@ class SteerCancellationTest(unittest.TestCase):
         self.assertFalse(steer_cancellation_race(reference, start + [session] + end))
         self.assertFalse(steer_cancellation_race(reference, rust + [message]))
         self.assertFalse(steer_cancellation_race(reference, start + [session, message] + end[::-1]))
-
-
-class MissingClaudeTest(unittest.TestCase):
-    def test_only_the_last_ready_update_can_move_across_failure(self):
-        def live(events):
-            return {"items": [{"kind": "event", "dispatched": True,
-                               "event": {"type": name, "payload": {"status": status, "type": kind}}}
-                              for name, status, kind in events]}
-
-        ready = ("provider-session.updated", "ready", None)
-        failure = [("run-attempt.updated", "failed", None), ("turn-item.updated", "failed", "error"),
-                   ("run.updated", "failed", None), ("node.updated", "failed", None),
-                   ("provider-thread.updated", "idle", None)]
-        end = [("checkpoint.captured", "ready", None)]
-        reference = live([ready] * 3 + failure + end)
-        rust = [ready] * 2 + failure + [ready] + end
-        self.assertTrue(missing_claude_race(reference, live(rust)))
-        self.assertFalse(missing_claude_race(live(rust), reference))
-        self.assertFalse(missing_claude_race(reference, live(rust[1:])))
-        self.assertFalse(missing_claude_race(reference, live(rust[:-2] + end)))
-        self.assertFalse(missing_claude_race(reference, live(rust[:-2] + end + [ready])))
-        self.assertFalse(missing_claude_race(reference, live(rust[:-2] + [("provider-session.updated", "failed", None)] + end)))
 
 
 if __name__ == "__main__":
