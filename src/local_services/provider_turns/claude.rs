@@ -58,7 +58,7 @@ pub(super) async fn run(
         // CLI holds its session even before saving it.
         if !sessions.holds(&id)
             && (sessions.is_missing(&id)
-                || !sessions.take_interrupted(&id)
+                || !sessions.take_retained_context(&id)
                     && matches!(
                         transcript_state(&spec, &provider, &id).await,
                         Transcript::Empty | Transcript::Missing
@@ -686,7 +686,7 @@ impl<'a> Attempt<'a> {
         let keep = matches!(&outcome, Outcome::Ended(end) if end.status != TurnStatus::Interrupted);
         if !keep {
             if let Some(id) = &attempt.session {
-                sessions.interrupted(id);
+                sessions.retain_context(id);
             }
         }
         let cli_gone = attempt.session.is_none() || !keep || !attempt.cli.alive();

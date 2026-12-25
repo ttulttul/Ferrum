@@ -1945,6 +1945,14 @@ fn stored_projection_owned(
     projection["thread"] = thread;
     sort_messages_by_turn_item_order(&mut projection, message_ordinals);
     if wire {
+        // The session schema supplies an empty list when compact storage omits it.
+        if let Some(sessions) = projection["providerSessions"].as_array_mut() {
+            for session in sessions.iter_mut().filter_map(Value::as_object_mut) {
+                session
+                    .entry("extensionStatuses")
+                    .or_insert_with(|| json!([]));
+            }
+        }
         // As the reference's snapshot window reads them: without a rolled
         // back run's items or input still waiting in the queue. (Only when
         // serving: the full projection is what the database holds.)
@@ -2646,6 +2654,10 @@ mod stored_tests {
                 "updatedAt": "2026-01-01T00:00:05.000Z"}],
             "checkpoints": [], "checkpointScopes": [], "turnItems": []
         });
+        assert_eq!(
+            wire_projection("t", &projection)["providerSessions"][0]["extensionStatuses"],
+            json!([])
+        );
         let mut compact = projection.clone();
         let saved = "provider-thread:WhVBxFxPhFGF0RT1qjsZtU";
         compact["runs"][0]["ordinal"] = json!(1);
