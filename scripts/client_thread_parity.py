@@ -2094,14 +2094,26 @@ def follow_up_turn(args, url, cookie, text, model=None):
     models = model if isinstance(model, list) else [model] * len(texts)
     for index, (one, selection) in enumerate(zip(texts, models)):
         suffix = "" if index == 0 else f"-{index + 1}"
+        message_id = f"message:follow-up{suffix}"
         runs = len(thread_projection(url, cookie).get("runs", []))
         rpc(url, cookie, "orchestration.dispatchCommand", {
             "type": "message.dispatch", "commandId": f"follow-up-message{suffix}", "threadId": THREAD,
-            "messageId": f"message:follow-up{suffix}", "text": one, "attachments": [],
+            "messageId": message_id, "text": one, "attachments": [],
             **({"modelSelection": selection} if selection else {}),
             "createdBy": "user", "creationSource": "web", "dispatchMode": {"type": "start_immediately"}})
-        wait_for(url, cookie, lambda p: len(p.get("runs", [])) > runs
-                 and not any(r.get("status") in ACTIVE_RUN for r in p.get("runs", [])), 40)
+
+        # A switch can queue this message. Before another switch, also wait
+        # for the checkpoint so both adapters receive the same settled history.
+        def finished(projection):
+            rows = projection.get("runs", [])
+            return (len(rows) > runs and not any(r.get("status") in ACTIVE_RUN for r in rows)
+                    and any(r.get("userMessageId") == message_id
+                            and r.get("status") in {"completed", "failed", "interrupted", "cancelled"}
+                            and (index + 1 == len(texts) or r.get("checkpointId"))
+                            for r in rows))
+
+        if not finished(wait_for(url, cookie, finished, 40)):
+            raise RuntimeError(f"follow-up {message_id} did not settle")
     after = run_client(args, url, cookie, {"threadId": THREAD, "inspect": True})
     return {step: value for step, value in after["steps"].items() if "live" not in step}
 
