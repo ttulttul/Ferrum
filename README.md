@@ -4,40 +4,40 @@ The Rust server against the pinned reference, measured by scripts/perf_compare.p
 
 ## Latest
 
-Commit `dc01c9f3c1db`, reference `2e830d77`, 2026-12-09T00:47:30Z, Intel(R) Xeon(R) 6975P-C (4 CPUs), Linux 7.0.0-1018-aws.
+Commit `008621ef796f`, reference `60731df4`, 2026-12-25T14:15:50Z, AMD EPYC 7763 64-Core Processor (4 CPUs), Linux 7.0.0-1020-azure.
 
 Ratio: how many times smaller, faster or lighter the Rust server is (the reference's median over Rust's, or Rust's over the reference's for turns per second). Medians, with the range in brackets.
 
 | Measure | Rust | Reference | Ratio |
 | --- | ---: | ---: | ---: |
-| Installed size | 76.3 MiB | 203 MiB | **2.7×** |
-| Start to first RPC | 58.7 ms <sub>(56.4–66.1)</sub> | 2001 ms <sub>(1991–2040)</sub> | **34.1×** |
-| Memory at idle (RSS) | 42.0 MiB <sub>(41.4–42.6)</sub> | 511 MiB <sub>(509–515)</sub> | **12.2×** |
-| CPU while idle (per 10 s) | 10.0 ms <sub>(0.00–10.0)</sub> | 20.0 ms <sub>(20.0–290)</sub> | **2.0×** |
-| CPU while idle, large database with clients (per 10 s) | 15.0 ms <sub>(10.0–20.0)</sub> | 30.0 ms <sub>(20.0–40.0)</sub> | **2.0×** |
-| Memory at idle, large database | 175 MiB <sub>(168–183)</sub> | 515 MiB <sub>(513–516)</sub> | **2.9×** |
-| Peak memory, 3 clients opening long threads | 492 MiB | 1092 MiB | **2.2×** |
-| GET / p99 while 3 clients open long threads | 1.78 ms | 35.3 ms | **19.8×** |
-| Peak memory, Codex turns | 62.0 MiB <sub>(61.7–62.1)</sub> | 650 MiB <sub>(642–651)</sub> | **10.5×** |
-| Peak memory, Claude turns | 58.7 MiB <sub>(57.6–59.4)</sub> | 655 MiB <sub>(651–656)</sub> | **11.2×** |
-| Codex turns per second | 5.68 /s <sub>(5.67–5.71)</sub> | 7.36 /s <sub>(7.24–7.36)</sub> | **0.8×** |
-| Claude turns per second | 4.48 /s <sub>(4.30–4.57)</sub> | 5.87 /s <sub>(5.79–5.87)</sub> | **0.8×** |
-| CPU per Codex turn | 214 ms <sub>(211–214)</sub> | 220 ms <sub>(218–224)</sub> | **1.0×** |
-| CPU per Claude turn | 299 ms <sub>(291–312)</sub> | 297 ms <sub>(293–298)</sub> | **1.0×** |
-| server.getConfig p50 | 2.92 ms <sub>(2.85–2.94)</sub> | 3.92 ms <sub>(3.83–3.92)</sub> | **1.3×** |
-| server.getConfig p95 | 3.25 ms <sub>(3.04–3.29)</sub> | 4.59 ms <sub>(4.52–4.67)</sub> | **1.4×** |
-| server.getSettings p50 | 0.43 ms <sub>(0.43–0.44)</sub> | 0.58 ms <sub>(0.57–0.60)</sub> | **1.4×** |
-| server.getSettings p95 | 0.46 ms <sub>(0.45–0.53)</sub> | 0.80 ms <sub>(0.74–0.81)</sub> | **1.8×** |
-| orchestration.subscribeShell p50 | 1.50 ms <sub>(1.47–1.62)</sub> | 2.90 ms <sub>(2.88–2.95)</sub> | **1.9×** |
-| orchestration.subscribeShell p95 | 1.79 ms <sub>(1.78–1.81)</sub> | 4.89 ms <sub>(4.84–5.46)</sub> | **2.7×** |
-| orchestration.subscribeThread p50 | 4.95 ms <sub>(4.90–4.97)</sub> | 11.4 ms <sub>(11.4–11.6)</sub> | **2.3×** |
-| orchestration.subscribeThread p95 | 5.47 ms <sub>(5.37–5.51)</sub> | 13.5 ms <sub>(13.4–13.8)</sub> | **2.5×** |
-| orchestration.getThreadProjection p50 | 4.38 ms <sub>(4.26–4.40)</sub> | 9.58 ms <sub>(9.40–9.59)</sub> | **2.2×** |
-| orchestration.getThreadProjection p95 | 4.58 ms <sub>(4.40–4.68)</sub> | 10.6 ms <sub>(10.4–10.8)</sub> | **2.3×** |
-| orchestration.getTurnDiff p50 | 1.01 ms <sub>(1.01–1.02)</sub> | 14.2 ms <sub>(14.1–14.5)</sub> | **14.1×** |
-| orchestration.getTurnDiff p95 | 1.18 ms <sub>(1.08–1.20)</sub> | 16.2 ms <sub>(15.9–16.4)</sub> | **13.8×** |
+| Installed size | 85.6 MiB | 503 MiB | **5.9×** |
+| Start to first RPC | 109 ms <sub>(104–118)</sub> | 2835 ms <sub>(2828–2843)</sub> | **25.9×** |
+| Memory at idle (RSS) | 46.7 MiB <sub>(45.9–47.0)</sub> | 445 MiB <sub>(444–447)</sub> | **9.5×** |
+| CPU while idle (per 10 s) | 10.0 ms <sub>(0.00–20.0)</sub> | 20.0 ms <sub>(20.0–20.0)</sub> | **2.0×** |
+| CPU while idle, large database with clients (per 10 s) | 15.0 ms <sub>(10.0–20.0)</sub> | 25.0 ms <sub>(20.0–30.0)</sub> | **1.7×** |
+| Memory at idle, large database | 173 MiB <sub>(158–188)</sub> | 446 MiB <sub>(445–447)</sub> | **2.6×** |
+| Peak memory, 3 clients opening long threads | 324 MiB | 493 MiB | **1.5×** |
+| GET / p99 while 3 clients open long threads | 1.87 ms | 36.7 ms | **19.6×** |
+| Peak memory, Codex turns | 65.8 MiB <sub>(65.5–66.9)</sub> | 581 MiB <sub>(578–583)</sub> | **8.8×** |
+| Peak memory, Claude turns | 63.4 MiB <sub>(63.4–64.2)</sub> | 587 MiB <sub>(585–591)</sub> | **9.3×** |
+| Codex turns per second | 4.18 /s <sub>(4.03–4.20)</sub> | 4.86 /s <sub>(4.82–4.88)</sub> | **0.9×** |
+| Claude turns per second | 3.26 /s <sub>(3.24–3.30)</sub> | 4.41 /s <sub>(4.38–4.43)</sub> | **0.7×** |
+| CPU per Codex turn | 290 ms <sub>(287–304)</sub> | 330 ms <sub>(326–331)</sub> | **1.1×** |
+| CPU per Claude turn | 347 ms <sub>(343–350)</sub> | 363 ms <sub>(362–364)</sub> | **1.0×** |
+| server.getConfig p50 | 3.83 ms <sub>(3.75–3.84)</sub> | 5.27 ms <sub>(5.27–5.37)</sub> | **1.4×** |
+| server.getConfig p95 | 3.95 ms <sub>(3.83–3.96)</sub> | 6.57 ms <sub>(6.27–6.61)</sub> | **1.7×** |
+| server.getSettings p50 | 0.59 ms <sub>(0.58–0.60)</sub> | 0.67 ms <sub>(0.67–0.68)</sub> | **1.1×** |
+| server.getSettings p95 | 0.62 ms <sub>(0.62–0.63)</sub> | 0.84 ms <sub>(0.78–0.92)</sub> | **1.4×** |
+| orchestration.subscribeShell p50 | 1.87 ms <sub>(1.83–1.90)</sub> | 3.80 ms <sub>(3.77–3.89)</sub> | **2.0×** |
+| orchestration.subscribeShell p95 | 1.95 ms <sub>(1.93–2.05)</sub> | 5.63 ms <sub>(5.40–6.11)</sub> | **2.9×** |
+| orchestration.subscribeThread p50 | 5.88 ms <sub>(5.79–5.88)</sub> | 11.3 ms <sub>(11.1–11.7)</sub> | **1.9×** |
+| orchestration.subscribeThread p95 | 6.02 ms <sub>(6.01–6.10)</sub> | 13.6 ms <sub>(13.5–13.9)</sub> | **2.3×** |
+| orchestration.getThreadProjection p50 | 5.43 ms <sub>(5.35–5.45)</sub> | 10.1 ms <sub>(9.57–10.1)</sub> | **1.9×** |
+| orchestration.getThreadProjection p95 | 5.57 ms <sub>(5.43–5.82)</sub> | 11.4 ms <sub>(11.1–11.5)</sub> | **2.0×** |
+| orchestration.getTurnDiff p50 | 1.74 ms <sub>(1.73–1.76)</sub> | 23.8 ms <sub>(23.7–24.2)</sub> | **13.7×** |
+| orchestration.getTurnDiff p95 | 1.79 ms <sub>(1.79–1.84)</sub> | 26.7 ms <sub>(26.6–28.1)</sub> | **14.9×** |
 
-Installed size: Rust is one binary (76.3 MiB). The reference is Node (143.4 MiB), its bundle (23.1 MiB) and 21 external packages (143.2 MiB), 309.6 MiB in all; the table leaves out the 106.7 MiB of packages for features Rust lacks (local speech-to-text, Cursor turns).
+Installed size: Rust is one binary (85.6 MiB). The reference is Node (145.8 MiB), its bundle (15.2 MiB) and 40 external packages (444.1 MiB), 605.1 MiB in all; the table leaves out the 102.0 MiB of packages for features Rust lacks (local speech-to-text, Cursor turns).
 
 Startup: 5 runs per server after one warm-up; idle measured over 10 s after 3 s. Latency: 3 servers each, 200 calls per RPC after 20 warm-up calls. Turns: 8 threads at once, 5 turns each, 3 runs.
 
@@ -47,6 +47,7 @@ Ratios (Rust against the reference, higher is better for Rust) by commit, newest
 
 | Date | Commit | Installed size | Start to first RPC | Memory at idle (RSS) | CPU while idle (per 10 s) | CPU while idle, large database with clients (per 10 s) | Memory at idle, large database | Peak memory, 3 clients opening long threads | GET / p99 while 3 clients open long threads | Peak memory, Codex turns | Peak memory, Claude turns | Codex turns per second | Claude turns per second | CPU per Codex turn | CPU per Claude turn |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-25 | `008621ef` | 5.9× | 25.9× | 9.5× | 2.0× | 1.7× | 2.6× | 1.5× | 19.6× | 8.8× | 9.3× | 0.9× | 0.7× | 1.1× | 1.0× |
 | 2026-12-09 | `dc01c9f3` | 2.7× | 34.1× | 12.2× | 2.0× | 2.0× | 2.9× | 2.2× | 19.8× | 10.5× | 11.2× | 0.8× | 0.8× | 1.0× | 1.0× |
 | 2026-12-02 | `c2578209` | 2.7× | 34.4× | 12.2× | 3.0× | 11.7× | 3.5× | 2.6× | 19.8× | 10.6× | 10.9× | 1.0× | 0.9× | 1.3× | 1.1× |
 | 2026-12-01 | `bc1c686c` | 2.7× | 28.4× | 12.1× | – | 1.5× | 2.8× | 3.1× | 15.7× | 10.8× | 10.8× | 1.0× | 1.0× | 1.4× | 1.3× |
