@@ -127,6 +127,10 @@ Ferrum is benchmarked against the pinned reference on the same machine with the 
 
 The pinned release and the parity suites cover the following features.
 
+#### Projects and integrations
+- GitHub account selection follows repository, owner and host settings. Clients can page through pull request artifacts and query GitLab publish hosts and linked issue summaries.
+- The native server handles Home Screen widget subscriptions and edits, pasted secrets and browser preview requests. The embedded control plane has no native widget creator, credential store or forge integration.
+
 #### AI provider turns
 - **Codex & Claude Code:** Launching sessions, streaming responses, tool calls, approvals (`allow`, `allow for session`, `decline`, `approval-required`, `auto-accept-edits`), user-input questions, and text steering. Codex reports the runtime modes allowed by managed sandbox settings and sends validated audio files to models that support them. After Codex rejects an overlong recording, the next turn restores context in a fresh session. Claude Code also recovers context when the saved transcript is missing. Each thread keeps its Claude CLI running across turns, and an instance's Codex turns share one app-server. When Claude Code starts a turn on its own between turns, the thread gets a continuation run naming the finished background command or monitor output.
 - **Legacy Grok Build ACP:** Existing threads remain readable. Both servers reject new turns on these threads before launching a CLI.
