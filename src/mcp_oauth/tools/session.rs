@@ -188,8 +188,7 @@ pub(super) async fn send_to_user<S: McpHost>(host: &S, caller: &Caller, a: &Valu
 }
 
 /// `t3_background_wait`: marks background work the thread's provider runs as
-/// awaited. Codex cannot; this server's Claude sessions report no background
-/// work, so no task id matches one.
+/// awaited, so a restart that cuts it off wakes the thread. Codex cannot.
 pub(super) async fn background_wait<S: McpHost>(host: &S, caller: &Caller, a: &Value) -> Outcome {
     thread_scope(caller)?;
     threads::writing_caller(host, caller).await?;
@@ -253,8 +252,46 @@ pub(super) async fn background_wait<S: McpHost>(host: &S, caller: &Caller, a: &V
     if awaited && needs_user_action && !matches!(driver.as_str(), "claudeAgent") {
         return Err(refusal("user_action_unsupported"));
     }
-    if awaited {
+    let (run_id, tasks, matched) = {
+        let store = host.control_state().store.read().await;
+        let thread = find_thread(&store, &thread.id)?;
+        let running = thread.provider.background_tasks();
+        let matched: Vec<String> = ids
+            .iter()
+            .filter(|id| {
+                running
+                    .iter()
+                    .any(|(task, _)| task["taskId"] == id.as_str())
+            })
+            .cloned()
+            .collect();
+        let tasks: Vec<Value> = running
+            .iter()
+            .map(|(task, _)| {
+                let mut task = task.clone();
+                if matched.iter().any(|id| task["taskId"] == id.as_str()) {
+                    task["awaited"] = json!(awaited);
+                }
+                task
+            })
+            .collect();
+        (running.first().map(|(_, run)| *run), tasks, matched)
+    };
+    if awaited && matched.is_empty() {
         return Err(refusal("unmatched"));
     }
-    Ok(json!({"matched": [], "unmatched": ids}))
+    if let Some(run_id) = run_id.filter(|_| !matched.is_empty()) {
+        host.control_state()
+            .commit(crate::Event::RunProvider {
+                run_id,
+                thread_id: thread.id.clone(),
+                event: crate::workspace::ProviderEvent::BackgroundTasks { tasks },
+                visible_text: None,
+                position: None,
+            })
+            .await
+            .map_err(|error| failure("orchestration_error", &error.to_string()))?;
+    }
+    let unmatched: Vec<&String> = ids.iter().filter(|id| !matched.contains(id)).collect();
+    Ok(json!({"matched": matched, "unmatched": unmatched}))
 }

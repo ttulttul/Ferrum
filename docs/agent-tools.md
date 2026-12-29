@@ -178,8 +178,8 @@ when the themes directory changes. Parity: the same two suites.
 ### 4. Calling session
 
 Served: Listing by caller, `tool_search` and the deferred listing, `send_to_user`,
-`t3_background_wait`. Rust's Claude sessions report no background work, so `t3_background_wait`
-matches no task id; Codex cannot mark work as awaited, as in the reference. Parity: the scenario
+`t3_background_wait`, which marks a Claude session's background task as awaited: a restart that
+cuts it off then wakes the thread. Codex cannot mark work as awaited, as in the reference. Parity: the scenario
 `codex thread tools` (including a deferring session) and `scripts/mcp_parity.py` (thread-only tools
 refused to a client).
 

@@ -204,6 +204,26 @@ fn item_work(driver: &str, record: &crate::provider_state::ItemRecord) -> Option
     }
 }
 
+/// The work a provider thread's background task stands for
+/// (`cancelledRosterTaskWork`).
+fn task_work(task: &Value) -> Value {
+    let id = task["taskId"].as_str().unwrap_or_default();
+    let label = match compact_label(task["description"].as_str(), MAX_LABEL_LENGTH) {
+        Some(description) => format!("{description} (id {id})"),
+        None => id.to_owned(),
+    };
+    let mut work = json!({
+        "kind": if task["kind"] == "monitor" { "monitor" } else { "shell" },
+        "label": compact_label(Some(&label), MAX_LABEL_LENGTH)
+            .unwrap_or_else(|| "background task".into()),
+        "id": id,
+    });
+    if task["awaited"] == true {
+        work["awaited"] = json!(true);
+    }
+    work
+}
+
 /// Shells and monitors wake a turn only when it said it waits on them
 /// (`isAwaitedWork`).
 fn awaited(work: &Value) -> bool {
@@ -371,6 +391,13 @@ fn reconcile_thread(
             }
         }
     }
+    work.extend(
+        thread
+            .provider
+            .background_tasks()
+            .iter()
+            .map(|(task, _)| task_work(task)),
+    );
     let background: Vec<(Uuid, Vec<Value>)> = match view.latest_started() {
         Some(note_run) if !work.is_empty() && thread.provider.runs.contains_key(&note_run.id) => {
             vec![(note_run.id, merge_work(&note_run.background_work, &work))]
@@ -430,6 +457,7 @@ fn reconcile_thread(
         && requeued.is_empty()
         && resent.is_empty()
         && stale_items.is_empty()
+        && background.is_empty()
         && continued.is_none()
         && !session_open
     {
@@ -519,14 +547,16 @@ fn continuation_source<'a>(view: &View<'a>, now_iso: &str) -> Option<&'a Run> {
 /// Whether the thread has background work its agent waits on, still
 /// running (`hasOpenAwaitedWork`).
 fn open_awaited_work(thread: &Thread) -> bool {
-    thread.runs.iter().any(|run| {
-        thread.provider.runs.get(&run.id).is_some_and(|record| {
-            record.items.iter().any(|item| {
-                item_open(thread, run, item)
-                    && item_work(&record.driver, item).is_some_and(|w| awaited(&w))
+    let task_awaited = |(task, _): &(Value, Uuid)| task["awaited"] == true;
+    thread.provider.background_tasks().iter().any(task_awaited)
+        || thread.runs.iter().any(|run| {
+            thread.provider.runs.get(&run.id).is_some_and(|record| {
+                record.items.iter().any(|item| {
+                    item_open(thread, run, item)
+                        && item_work(&record.driver, item).is_some_and(|w| awaited(&w))
+                })
             })
         })
-    })
 }
 
 /// Archived, deleted, settled or snoozed: a restart does not wake it.
@@ -1282,6 +1312,94 @@ mod tests {
             commands[0].command["notification"]["summary"],
             STOPPED_SUMMARY
         );
+    }
+
+    /// A settled Claude turn whose session still runs a background command.
+    fn claude_thread_with_task(marks: &[Value]) -> Thread {
+        let mut first = run("completed");
+        first.finished_at = Some(12);
+        let id = first.id;
+        let mut a = thread(vec![first]);
+        let task = json!({"taskId": "b1", "kind": "command", "description": "Wait for the deploy"});
+        let mut events = vec![
+            ProviderEvent::ProviderThread {
+                driver: "claudeAgent".into(),
+                native_thread_id: "session-1".into(),
+                resumed: false,
+                model: None,
+                opencode2: None,
+                native_title: None,
+                native_updated_at: None,
+                context_usage: None,
+                session_started: None,
+            },
+            ProviderEvent::ProviderTurn {
+                native_turn_id: Some("turn-1".into()),
+                native_turn_ref: None,
+                conversation_head: None,
+                status: TurnStatus::Running,
+                model: None,
+                session: None,
+                history_injected: false,
+            },
+            ProviderEvent::BackgroundTasks {
+                tasks: vec![task.clone()],
+            },
+        ];
+        for mark in marks {
+            let mut marked = task.clone();
+            marked["awaited"] = mark.clone();
+            events.push(ProviderEvent::BackgroundTasks {
+                tasks: vec![marked],
+            });
+        }
+        // The session lists its tasks again, without the mark.
+        events.push(ProviderEvent::BackgroundTasks { tasks: vec![task] });
+        events.push(ProviderEvent::TurnTerminal {
+            status: TurnStatus::Completed,
+            failure: None,
+            thread_disposition: ThreadDisposition::Reusable,
+            driver: None,
+            closing: Vec::new(),
+        });
+        for event in events {
+            a.provider.apply(id, &event, 11);
+        }
+        a
+    }
+
+    #[test]
+    fn a_restart_wakes_a_claude_thread_that_waits_on_a_background_task() {
+        // A kill leaves only the startup to reconcile; a stop does it first.
+        for trigger in ["startup", "shutdown"] {
+            let mut store = store(claude_thread_with_task(&[json!(true)]));
+            let events = reconcile(&store, trigger, 20, "2026-01-01T00:00:00Z", &json!({}));
+            apply(&mut store, events);
+            let thread = &store.threads["thread:a"];
+            assert!(thread.provider.background_tasks().is_empty());
+            let commands = continuations(&store, &json!({}), "2026-01-01T00:00:00Z");
+            assert_eq!(commands.len(), 1, "{trigger}");
+            assert_eq!(
+                commands[0].command["text"],
+                format!("{NOTE_HEADING}\n- shell: Wait for the deploy (id b1)")
+            );
+            // The next start finds nothing more to do.
+            let again = reconcile(&store, "startup", 30, "2026-01-01T00:00:00Z", &json!({}));
+            assert!(again.is_empty(), "{trigger}");
+        }
+    }
+
+    #[test]
+    fn a_background_task_nobody_waits_on_wakes_nothing() {
+        for marks in [vec![], vec![json!(true), json!(false)]] {
+            let mut store = store(claude_thread_with_task(&marks));
+            let events = reconcile(&store, "startup", 20, "2026-01-01T00:00:00Z", &json!({}));
+            apply(&mut store, events);
+            let thread = &store.threads["thread:a"];
+            assert!(thread.provider.background_tasks().is_empty());
+            assert_eq!(thread.runs[0].background_work.len(), 1);
+            assert!(continuations(&store, &json!({}), "2026-01-01T00:00:00Z").is_empty());
+        }
     }
 
     #[test]

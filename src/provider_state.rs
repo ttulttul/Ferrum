@@ -670,16 +670,26 @@ impl ProviderState {
             // A task keeps the run it first appeared under; a new one is this run's.
             ProviderEvent::BackgroundTasks { tasks } => {
                 if let Some(thread) = self.thread.as_mut() {
-                    let owners: HashMap<&Value, Uuid> = thread
+                    let known: HashMap<&Value, (bool, Uuid)> = thread
                         .background_tasks
                         .iter()
-                        .map(|(task, owner)| (&task["taskId"], *owner))
+                        .map(|(task, owner)| (&task["taskId"], (task["awaited"] == true, *owner)))
                         .collect();
                     let tasks: Vec<(Value, Uuid)> = tasks
                         .iter()
                         .map(|task| {
-                            let owner = owners.get(&task["taskId"]).copied().unwrap_or(run);
-                            (task.clone(), owner)
+                            let (was_awaited, owner) =
+                                known.get(&task["taskId"]).copied().unwrap_or((false, run));
+                            // The session's list does not know what `t3_background_wait`
+                            // marked: only an explicit `false` clears the mark.
+                            let awaited = task["awaited"].as_bool().unwrap_or(was_awaited);
+                            let mut task = task.clone();
+                            if awaited {
+                                task["awaited"] = serde_json::json!(true);
+                            } else if let Some(fields) = task.as_object_mut() {
+                                fields.remove("awaited");
+                            }
+                            (task, owner)
                         })
                         .collect();
                     if tasks != thread.background_tasks {
@@ -852,6 +862,14 @@ impl ProviderState {
             thread.status = "idle";
             thread.updated_at = at;
         }
+    }
+
+    /// The background tasks the provider thread runs now, each with the run it
+    /// first appeared under.
+    pub(crate) fn background_tasks(&self) -> &[(Value, Uuid)] {
+        self.thread
+            .as_ref()
+            .map_or(&[], |thread| &thread.background_tasks)
     }
 
     /// Clears pending background work tasks (matching `thread.background-work.settle`),

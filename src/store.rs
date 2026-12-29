@@ -1292,6 +1292,7 @@ impl Store {
                     if !cut.is_empty() {
                         thread.status = "cancelled".into();
                     }
+                    thread.provider.settle_background_work(at, None);
                     thread.provider.stop_session(at);
                 }
             }
